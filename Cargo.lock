@@ -1784,6 +1784,7 @@ version = "0.1.0"
 dependencies = [
  "omoplata-algebra",
  "omoplata-identity",
+ "proptest",
  "tempfile",
  "thiserror",
 ]

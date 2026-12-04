@@ -580,3 +580,66 @@ fn member_conflict_value_rides_through_next_merge() {
     assert!(b.merged.contains("n: u64"), "disjoint edit must land");
     assert!(b.merged.contains("<<<<<<<"), "value preserved");
 }
+
+// --- carried_value_count: file-type-agnostic conflict values (#36) ---------
+
+#[test]
+fn carried_value_count_counts_line_driver_conflicts_in_non_rust_files() {
+    let out = line("a\nb\nc\n", "a\nB1\nc\n", "a\nB2\nc\n");
+    assert_eq!(out.conflicts.len(), 1);
+    assert_eq!(crate::carried_value_count("notes.txt", &out.merged), 1);
+}
+
+#[test]
+fn carried_value_count_counts_rust_values() {
+    let text = "fn foo() -> i32 {\n<<<<<<< left\n    1\n=======\n    2\n>>>>>>> right\n}\n";
+    assert_eq!(crate::carried_value_count("lib.rs", text), 1);
+}
+
+#[test]
+fn carried_value_count_falls_back_for_unparseable_rust() {
+    // Not valid Rust even with the left variant chosen; the value still counts.
+    let text = "fn foo( {\n<<<<<<< left\n    1\n=======\n    2\n>>>>>>> right\n";
+    assert_eq!(crate::carried_value_count("lib.rs", text), 1);
+}
+
+#[test]
+fn count_marker_blocks_ignores_stray_marker_lines() {
+    // A Markdown setext heading and a lone start marker in prose are not values.
+    let md = "Title\n=======\n\nSee `<<<<<<<` below.\n<<<<<<< only a start\ntext\n";
+    assert_eq!(crate::count_marker_blocks(md), 0);
+    assert_eq!(crate::carried_value_count("README.md", md), 0);
+}
+
+#[test]
+fn count_marker_blocks_counts_diff3_style_and_any_label() {
+    let text = "x\n<<<<<<< HEAD\na\n||||||| base\nb\n=======\nc\n>>>>>>> theirs\ny\n\
+                <<<<<<< left\nd\n=======\ne\n>>>>>>> right\n";
+    assert_eq!(crate::count_marker_blocks(text), 2);
+}
+
+mod carried_props {
+    use proptest::prelude::*;
+
+    use crate::{LineDriver, MergeDriver, MergeInput};
+
+    fn lines() -> impl Strategy<Value = String> {
+        proptest::collection::vec("[a-c]{1,2}", 0..6)
+            .prop_map(|v| v.into_iter().map(|l| format!("{l}\n")).collect::<String>())
+    }
+
+    proptest! {
+        /// Every conflict the line driver produces from marker-free inputs is
+        /// counted as exactly one carried value: the policy counter never
+        /// under-reports what a merge rendered (no silent wrong answers).
+        #[test]
+        fn line_driver_conflicts_are_all_counted(
+            base in lines(), left in lines(), right in lines()
+        ) {
+            let out = LineDriver::new()
+                .merge(&MergeInput { base: &base, left: &left, right: &right, path: "f.txt" })
+                .unwrap();
+            prop_assert_eq!(crate::count_marker_blocks(&out.merged), out.conflicts.len());
+        }
+    }
+}

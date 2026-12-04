@@ -143,6 +143,34 @@ pub enum OpKind {
         /// The tip after the switch (the checkout target).
         to: CommitId,
     },
+    /// Resolve one carried conflict value (§5.4) into a new commit (issue #33,
+    /// ADR-0011).
+    ///
+    /// The transaction-time record of `omo resolve apply`: the value at
+    /// `path` (inside `definition`, when known) in `reconciled/<queue>` was
+    /// replaced by the resolver's `choice`, and the resolved tree became the
+    /// tip of a fresh resolution `change`, ready to land through the queue.
+    ///
+    /// Invertible on its own like [`Commit`](OpKind::Commit) (I7): it names the
+    /// change's prior tip (`parent`, always `None` for a fresh resolution
+    /// change) and the new `tree`; when folded it points the change's ref at
+    /// `tree`, and undoing it drops that insert.
+    Resolve {
+        /// The queue whose reconciled head carried the value.
+        queue: String,
+        /// Tree-relative path of the file that carried the value.
+        path: String,
+        /// The definition containing the value, when known.
+        definition: Option<String>,
+        /// How it was resolved: `take onto`, `take mine`, or `edit`.
+        choice: String,
+        /// The resolution change whose tip this sets.
+        change: ChangeId,
+        /// The change's tip before this operation (`None` when fresh).
+        parent: Option<CommitId>,
+        /// The resolved tree, as a [`CommitId`].
+        tree: CommitId,
+    },
     /// Invert the operation at transaction time `target_seq`.
     ///
     /// This is how undo (and, when `target_seq` names another `Undo`, redo) is
@@ -207,6 +235,20 @@ impl OpKind {
                     .as_ref()
                     .map_or_else(|| "∅".to_owned(), ToString::to_string);
                 format!("switch [{workspace}] {change} {from} -> {to}")
+            }
+            OpKind::Resolve {
+                queue,
+                path,
+                definition,
+                choice,
+                change,
+                tree,
+                ..
+            } => {
+                let at = definition
+                    .as_ref()
+                    .map_or_else(|| path.clone(), |d| format!("{path} {d}"));
+                format!("resolve [{queue}] {at} ({choice}) {change} -> {tree}")
             }
             OpKind::Undo { target_seq } => format!("undo #{target_seq}"),
         }
@@ -397,6 +439,11 @@ impl OpLog {
                 // Deactivating it restores `from` via the prior active op (I7).
                 OpKind::Switch { change, to, .. } => {
                     refs.insert(change.to_string(), to.clone());
+                }
+                // A `Resolve` points the resolution change's ref at the
+                // resolved tree; undoing it drops the insert (I7).
+                OpKind::Resolve { change, tree, .. } => {
+                    refs.insert(change.to_string(), tree.clone());
                 }
                 OpKind::SetPhase { .. } | OpKind::Undo { .. } => {}
             }
@@ -735,6 +782,48 @@ mod tests {
             loaded.operations()[1].kind,
             OpKind::Rebase { conflicts: 1, .. }
         ));
+    }
+
+    #[test]
+    fn resolve_op_folds_round_trips_and_undo_drops_the_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oplog.jsonl");
+        let mut log = OpLog::new();
+        log.set_ref("reconciled/trunk", Some(commit("carrying")), None);
+        log.append(
+            OpKind::Resolve {
+                queue: "trunk".into(),
+                path: "lib.rs".into(),
+                definition: Some("greeting".into()),
+                choice: "take onto".into(),
+                change: ChangeId::new("resolve/trunk/1"),
+                parent: None,
+                tree: commit("resolved"),
+            },
+            None,
+        );
+        assert_eq!(
+            log.refs_now().get("resolve/trunk/1"),
+            Some(&commit("resolved"))
+        );
+        let summary = log.operations()[1].kind.summary();
+        assert!(
+            summary.contains("resolve [trunk] lib.rs greeting (take onto)"),
+            "{summary}"
+        );
+
+        log.save(&path).unwrap();
+        let mut loaded = OpLog::load(&path).unwrap();
+        assert_eq!(loaded.operations(), log.operations());
+
+        // PROOF OBLIGATION (I7): undoing the resolve removes the change's tip
+        // and leaves the carrying reconciled head untouched.
+        loaded.undo().unwrap();
+        assert_eq!(loaded.refs_now().get("resolve/trunk/1"), None);
+        assert_eq!(
+            loaded.refs_now().get("reconciled/trunk"),
+            Some(&commit("carrying"))
+        );
     }
 
     #[test]

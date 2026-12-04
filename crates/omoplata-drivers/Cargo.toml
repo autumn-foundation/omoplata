@@ -11,3 +11,6 @@ thiserror = { workspace = true }
 tempfile = "3"
 omoplata-algebra = { workspace = true }
 omoplata-identity = { workspace = true }
+
+[dev-dependencies]
+proptest = "1"

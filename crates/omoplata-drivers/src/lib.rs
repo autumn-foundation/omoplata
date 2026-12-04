@@ -66,6 +66,7 @@
 mod error;
 mod line;
 mod mergiraf;
+pub mod resolve;
 pub mod rust;
 
 pub use error::DriverError;
@@ -165,6 +166,58 @@ pub fn select_driver(path: &str) -> Box<dyn MergeDriver> {
     } else {
         Box::new(LineDriver::new())
     }
+}
+
+/// Count the **conflict values** a file of any type carries (§5.4).
+///
+/// This is the counter queue policy uses (`carried=refused`), so it must not
+/// be Rust-only: a line-driver or Mergiraf conflict in a `.txt`, `.toml` or
+/// `.md` file is just as much a carried value as one in a `.rs` file.
+///
+/// * `.rs` files count via [`rust::conflict_values`] (definition-attributed).
+///   If the Rust pass cannot attribute them (malformed structure, or the
+///   sanitized source does not parse), the lenient marker count below is used
+///   instead, so an unparseable file never reports zero values it has.
+/// * Every other file counts well-formed `<<<<<<<` / `=======` / `>>>>>>>`
+///   blocks with [`count_marker_blocks`]. Stray marker-like lines (a Markdown
+///   setext underline `=======`, a lone `<<<<<<<` in prose) are not values.
+#[must_use]
+pub fn carried_value_count(path: &str, text: &str) -> usize {
+    if has_extension(path, "rs") {
+        if let Some(values) = rust::conflict_values(text) {
+            return values.len();
+        }
+    }
+    count_marker_blocks(text)
+}
+
+/// Count well-formed conflict marker blocks in `text`: a line starting with
+/// `<<<<<<<`, later a line exactly `=======`, later a line starting with
+/// `>>>>>>>` (leading whitespace allowed, any label). Lines that do not
+/// complete a block are ignored rather than treated as an error, because a
+/// non-code file may legitimately contain one of those lines on its own.
+#[must_use]
+pub fn count_marker_blocks(text: &str) -> usize {
+    #[derive(Clone, Copy)]
+    enum State {
+        Outside,
+        Left,
+        Right,
+    }
+    let mut state = State::Outside;
+    let mut count = 0usize;
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with("<<<<<<<") {
+            state = State::Left;
+        } else if t.trim_end() == "=======" && matches!(state, State::Left) {
+            state = State::Right;
+        } else if t.starts_with(">>>>>>>") && matches!(state, State::Right) {
+            count += 1;
+            state = State::Outside;
+        }
+    }
+    count
 }
 
 /// Whether `path`'s final extension equals `ext` (ASCII, case-sensitive).

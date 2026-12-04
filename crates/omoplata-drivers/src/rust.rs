@@ -168,13 +168,13 @@ impl MergeDriver for RustStructuralDriver {
 
 /// One `<<<<<<<` / `=======` / `>>>>>>>` marker block found in an input side:
 /// its exact original text and its two variants as line vectors.
-struct MarkerBlock {
+pub(crate) struct MarkerBlock {
     /// The block's exact original text (markers included, no trailing `\n`).
-    original: String,
+    pub(crate) original: String,
     /// Lines of the left variant.
-    left: Vec<String>,
+    pub(crate) left: Vec<String>,
     /// Lines of the right variant.
-    right: Vec<String>,
+    pub(crate) right: Vec<String>,
 }
 
 /// The label-free marker prefixes. Rendering uses the algebra's labeled
@@ -191,7 +191,7 @@ const END_PREFIX: &str = ">>>>>>>";
 /// `None`. Markers are recognized line-wise: a line *starting with*
 /// `<<<<<<<` / `>>>>>>>` (any label), and a line exactly `=======` (the
 /// separator carries no label).
-fn scan_marker_blocks(text: &str) -> Option<Vec<(usize, usize, MarkerBlock)>> {
+pub(crate) fn scan_marker_blocks(text: &str) -> Option<Vec<(usize, usize, MarkerBlock)>> {
     let mut blocks = Vec::new();
     let mut pos = 0usize;
     let mut cur: Option<(usize, Vec<String>, Option<Vec<String>>)> = None;
@@ -849,6 +849,9 @@ pub struct ConflictValue {
     pub definition: Option<String>,
     /// 1-based line of the `<<<<<<<` marker in the original text.
     pub line: usize,
+    /// 1-based line of the closing `>>>>>>>` marker in the original text, so
+    /// `line..=end_line` is the value's full span.
+    pub end_line: usize,
     /// The left variant's lines.
     pub left: Vec<String>,
     /// The right variant's lines.
@@ -880,9 +883,11 @@ pub fn conflict_values(source: &str) -> Option<Vec<ConflictValue>> {
             .max_by_key(|d| d.byte_range.start)
             .map(|d| d.path.clone());
         let line = source[..bstart].matches('\n').count() + 1;
+        let end_line = line + block.original.matches('\n').count();
         out.push(ConflictValue {
             definition,
             line,
+            end_line,
             left: block.left,
             right: block.right,
         });

@@ -8,7 +8,10 @@ use std::path::PathBuf;
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 
+mod exit;
 mod git_bridge;
+mod report;
+mod resolve;
 mod sync;
 use omoplata_algebra::{
     diff, dynamic_validate, kernel, merge3, rebase, Admission, Conflict, Doc, Validated,
@@ -131,18 +134,36 @@ enum Command {
         #[arg(long, value_name = "CMD")]
         validate: Option<String>,
     },
-    /// List the conflict values carried by a file (§5.4: conflicts are
-    /// first-class, queryable values).
+    /// List conflict values (§5.4: conflicts are first-class, queryable
+    /// values) in a working file, or repo-wide in the landed queue heads.
     ///
-    /// Scans the file for `<<<<<<<` / `=======` / `>>>>>>>` marker blocks and
-    /// pins each to the definition containing it (Rust files; other files are
-    /// scanned without definition pinning). Prints one line per value:
-    /// `<definition> line <n>: <l> line(s) left | <r> line(s) right`.
-    /// Exits 0 when the file carries no values, 2 when it carries some, and
-    /// non-zero with an error for a malformed marker structure.
+    /// With just a `<path>`, scans that file for `<<<<<<<` / `=======` /
+    /// `>>>>>>>` marker blocks and pins each to the definition containing it
+    /// (Rust files; other files are scanned without definition pinning).
+    ///
+    /// With `--repo` or `--queue`, scans the landed state instead: every
+    /// `reconciled/<queue>` head (or just `--queue`'s), materialized from the
+    /// object store, so no workspace is needed. A `<path>` then filters to that
+    /// tree-relative file.
+    ///
+    /// Prints one line per value:
+    /// `[<queue>] <file> <definition> lines <a>-<b>: <l> line(s) onto | <r>
+    /// line(s) mine`. Exit codes: 0 no values, 3 values present, 2 usage or
+    /// runtime error (including malformed markers). `--json` prints the values
+    /// as data instead.
     Conflicts {
-        /// The file to scan.
-        path: PathBuf,
+        /// The file to scan (a working file, or with `--repo`/`--queue` a
+        /// tree-relative path inside the landed heads).
+        path: Option<PathBuf>,
+        /// Only scan this queue's reconciled head (implies repository mode).
+        #[arg(long)]
+        queue: Option<String>,
+        /// Print machine-readable JSON on stdout.
+        #[arg(long)]
+        json: bool,
+        /// Repository directory (scans the landed queue heads).
+        #[arg(long)]
+        repo: Option<PathBuf>,
     },
     /// Kernel admission of a three-way merge (§3 P1, §6 invariant I8).
     ///
@@ -337,6 +358,10 @@ enum Command {
         /// Queue to land into (defaults to `trunk`).
         #[arg(long, default_value = "trunk")]
         queue: String,
+        /// Print a machine-readable JSON report on stdout, including the
+        /// carried conflict-value count of the reconciled head.
+        #[arg(long)]
+        json: bool,
         /// Repository directory (defaults to current directory).
         #[arg(long)]
         repo: Option<PathBuf>,
@@ -352,7 +377,8 @@ enum Command {
     /// values** (§5.4) rather than refusing the reconciliation. The merged tree
     /// is written to a `reconciled/<queue>` head you can `omo switch` onto. A
     /// strict queue still refuses to keep carried values; a permissive one keeps
-    /// them for later resolution. Exit 0 clean, 2 if it carries conflict values.
+    /// them for later resolution. Exit 0 clean, 3 if it carries conflict
+    /// values, 2 on error.
     Reconcile {
         /// Submission ID(s) to reconcile against the queue base.
         #[arg(required = true)]
@@ -360,6 +386,9 @@ enum Command {
         /// Queue whose landed state is the shared base (defaults to `trunk`).
         #[arg(long, default_value = "trunk")]
         queue: String,
+        /// Print a machine-readable JSON report on stdout.
+        #[arg(long)]
+        json: bool,
         /// Repository directory (defaults to current directory).
         #[arg(long)]
         repo: Option<PathBuf>,
@@ -383,6 +412,18 @@ enum Command {
         /// Repository directory (defaults to current directory).
         #[arg(long)]
         repo: Option<PathBuf>,
+    },
+    /// Resolve carried conflict values in a queue's landed state (§5.4,
+    /// ADR-0011).
+    ///
+    /// `list` enumerates every carried value repo-wide; `show` prints the
+    /// base, onto (landed mainline) and mine (incoming change) versions of one
+    /// value; `apply` replaces it with a chosen side or an edit, records a
+    /// `resolve` operation, lands the result through the queue, and verifies
+    /// from a fresh materialization that the value is gone.
+    Resolve {
+        #[command(subcommand)]
+        action: resolve::ResolveCommand,
     },
     /// Manage named landing queues and their policies (ADR-0009).
     Queue {
@@ -797,7 +838,7 @@ fn main() {
         Ok(code) => code,
         Err(e) => {
             eprintln!("error: {e:#}");
-            2
+            exit::ERROR
         }
     };
     // Flush buffered stdout before exiting so piped output is not lost.
@@ -821,7 +862,12 @@ fn run() -> anyhow::Result<i32> {
             right,
             validate,
         } => cmd_merge_file(base, left, right, validate),
-        Command::Conflicts { path } => cmd_conflicts(path),
+        Command::Conflicts {
+            path,
+            queue,
+            json,
+            repo,
+        } => resolve::cmd_conflicts(path, repo, queue.as_deref(), json),
         Command::Admit { base, left, right } => cmd_admit(base, left, right),
         Command::Rebase { base, mine, onto } => cmd_rebase(base, mine, onto),
         Command::Autorebase {
@@ -869,8 +915,19 @@ fn run() -> anyhow::Result<i32> {
             repo,
         } => cmd_submit(repo, id, title, changes, author, pending).map(|()| 0),
         Command::Approve { id, by, repo } => cmd_approve(repo, id, by).map(|()| 0),
-        Command::Land { ids, queue, repo } => cmd_land(repo, ids, queue).map(|()| 0),
-        Command::Reconcile { ids, queue, repo } => cmd_reconcile(repo, ids, queue),
+        Command::Land {
+            ids,
+            queue,
+            json,
+            repo,
+        } => cmd_land(repo, ids, queue, json),
+        Command::Reconcile {
+            ids,
+            queue,
+            json,
+            repo,
+        } => cmd_reconcile(repo, ids, queue, json),
+        Command::Resolve { action } => resolve::run(action),
         Command::Backport { id, to, repo } => cmd_backport(repo, id, to).map(|()| 0),
         Command::Queue { action } => match action {
             QueueCommand::Add {
@@ -1410,13 +1467,87 @@ fn cmd_approve(repo: Option<PathBuf>, id: String, by: Option<String>) -> anyhow:
 /// `public/<change>` refs for `trunk` and `public/<queue>/<change>` for other
 /// queues — the same change may therefore land in several queues (the
 /// backport story) without forking its identity.
-fn cmd_land(repo: Option<PathBuf>, ids: Vec<String>, queue: String) -> anyhow::Result<()> {
+fn cmd_land(
+    repo: Option<PathBuf>,
+    ids: Vec<String>,
+    queue: String,
+    json: bool,
+) -> anyhow::Result<i32> {
     let repo = Repository::open(resolve(repo)?)?;
-    let registry = QueueRegistry::load(QueueRegistry::path_in(&repo))?;
+    let report = land_core(&repo, &ids, &queue)?;
+    if json {
+        report::print_json(&report::LandJson::from(&report))?;
+    } else {
+        print_land_text(&report);
+    }
+    Ok(exit::OK)
+}
+
+/// What a successful landing did: the per-submission results, the reconciled
+/// head it advanced, and the backport offers. Built by [`land_core`] and
+/// printed as text or JSON by its callers.
+pub(crate) struct LandReport {
+    /// The queue landed into.
+    pub(crate) queue: String,
+    /// `(submission, message)` per landed submission, in order.
+    pub(crate) landed: Vec<(String, String)>,
+    /// The reconciliation the landing advanced `reconciled/<queue>` to.
+    pub(crate) rec: Reconciliation,
+    /// The P9 validation verdict, when the queue configures a validator.
+    pub(crate) validated: Option<bool>,
+    /// `(submission, sibling queue)` backport offers.
+    pub(crate) backports: Vec<(String, String)>,
+}
+
+/// Print a [`LandReport`] in the human format: results on stdout, the
+/// reconciled summary and backport offers on stderr.
+fn print_land_text(report: &LandReport) {
+    let rec = &report.rec;
+    if let [(id, message)] = report.landed.as_slice() {
+        println!("landed submission {id}: {message}");
+    } else {
+        println!(
+            "landed {} submission(s) on queue {}, reconciled into reconciled/{} ({})",
+            report.landed.len(),
+            report.queue,
+            report.queue,
+            rec.tip
+        );
+        for (id, message) in &report.landed {
+            println!("  landed {id}: {message}");
+        }
+    }
+    let clean = rec.files - rec.conflicted.len();
+    eprintln!(
+        "reconciled/{}: {clean} file(s) merged clean, {} carrying {} conflict value(s)",
+        report.queue,
+        rec.conflicted.len(),
+        rec.carried
+    );
+    if rec.carried > 0 {
+        eprintln!(
+            "reconciled/{}: list them with `omo conflicts --queue {}`, resolve with `omo resolve`",
+            report.queue, report.queue
+        );
+    }
+    for (id, sibling) in &report.backports {
+        eprintln!("backport available: omo backport {id} --to {sibling}");
+    }
+}
+
+/// Land `ids` through `queue`: gate, reconcile, and advance the queue in one
+/// locked transaction. Shared by `omo land` and `omo resolve apply`.
+pub(crate) fn land_core(
+    repo: &Repository,
+    ids: &[String],
+    queue: &str,
+) -> anyhow::Result<LandReport> {
+    let queue = queue.to_owned();
+    let registry = QueueRegistry::load(QueueRegistry::path_in(repo))?;
     let policy = registry.resolve(&queue)?;
     let subs: Vec<Submission> = ids
         .iter()
-        .map(|id| load_submission(&repo, &SubmissionId::new(id)))
+        .map(|id| load_submission(repo, &SubmissionId::new(id)))
         .collect::<anyhow::Result<_>>()?;
 
     // The approval gate needs no content — check it before paying for
@@ -1433,13 +1564,13 @@ fn cmd_land(repo: Option<PathBuf>, ids: Vec<String>, queue: String) -> anyhow::R
         }
     }
 
-    if let Ok(reg) = WorkspaceRegistry::load(WorkspaceRegistry::path_in(&repo)) {
-        let _ = OpLog::mutate_locked(&repo, |op_log| {
+    if let Ok(reg) = WorkspaceRegistry::load(WorkspaceRegistry::path_in(repo)) {
+        let _ = OpLog::mutate_locked(repo, |op_log| {
             for sub in &subs {
                 for change_id in &sub.changes {
                     for ws in reg.workspaces() {
                         if &ws.change == change_id || ws.name == change_id.as_str() {
-                            let _ = auto_snapshot(&repo, op_log, ws);
+                            let _ = auto_snapshot(repo, op_log, ws);
                         }
                     }
                 }
@@ -1449,7 +1580,7 @@ fn cmd_land(repo: Option<PathBuf>, ids: Vec<String>, queue: String) -> anyhow::R
     }
 
     let mut cg = ChangeGraph::new();
-    let log = OpLog::load(oplog_path(&repo))?;
+    let log = OpLog::load(oplog_path(repo))?;
     let refs = log.refs_now();
     let mut sub_tips: Vec<(SubmissionId, Vec<ObjectId>)> = Vec::new();
     for sub in &subs {
@@ -1474,7 +1605,7 @@ fn cmd_land(repo: Option<PathBuf>, ids: Vec<String>, queue: String) -> anyhow::R
     // Observe the gate facts against the materialized content (the stored
     // trees, not whatever the working copy has drifted to since). Support is
     // computed relative to the target queue's current landed state.
-    let gates = observe_batch_gates(&repo, &registry, &refs, &policy.name, &sub_tips, &policy)?;
+    let gates = observe_batch_gates(repo, &registry, &refs, &policy.name, &sub_tips, &policy)?;
     if policy.validate.is_some() {
         match gates.validated {
             Some(true) => eprintln!("queue {}: validation PASSED", policy.name),
@@ -1495,7 +1626,14 @@ fn cmd_land(repo: Option<PathBuf>, ids: Vec<String>, queue: String) -> anyhow::R
     // *structurally* — sharper than the definition-support batch check: two
     // line-disjoint edits to one definition merge, incompatible ones become
     // conflict values (§5.4) instead of refusing the batch.
-    let rec = reconcile_core(&repo, &registry, &log, &policy, &subs)?;
+    let rec = reconcile_core(
+        repo,
+        &registry,
+        &log,
+        &policy,
+        &subs,
+        &std::collections::BTreeMap::new(),
+    )?;
     if rec.carried > 0 && !policy.allow_carried {
         anyhow::bail!(
             "queue {} refuses carried conflict values ({} after reconciling the landing); \
@@ -1512,7 +1650,7 @@ fn cmd_land(repo: Option<PathBuf>, ids: Vec<String>, queue: String) -> anyhow::R
         carried_values: gates.carried_values,
         validated: gates.validated,
     };
-    let results = OpLog::mutate_locked(&repo, |op_log| {
+    let results = OpLog::mutate_locked(repo, |op_log| {
         let mut out = Vec::with_capacity(subs.len());
         for sub in &subs {
             out.push(land_submission_in_queue(
@@ -1523,31 +1661,6 @@ fn cmd_land(repo: Option<PathBuf>, ids: Vec<String>, queue: String) -> anyhow::R
         Ok(out)
     })?;
 
-    if let [result] = results.as_slice() {
-        println!(
-            "landed submission {}: {}",
-            result.submission_id, result.message
-        );
-    } else {
-        println!(
-            "landed {} submission(s) on queue {}, reconciled into reconciled/{} ({})",
-            results.len(),
-            policy.name,
-            policy.name,
-            rec.tip
-        );
-        for result in &results {
-            println!("  landed {}: {}", result.submission_id, result.message);
-        }
-    }
-    let clean = rec.files - rec.conflicted.len();
-    eprintln!(
-        "reconciled/{}: {clean} file(s) merged clean, {} carrying {} conflict value(s)",
-        policy.name,
-        rec.conflicted.len(),
-        rec.carried
-    );
-
     // Mechanical backport offers (ADR-0009): every sibling queue this landing
     // did not target. The offer is advisory; `omo backport` carries the
     // approval forward with a certificate when content is unchanged.
@@ -1556,12 +1669,28 @@ fn cmd_land(repo: Option<PathBuf>, ids: Vec<String>, queue: String) -> anyhow::R
         siblings.push("trunk".to_owned());
     }
     siblings.retain(|n| n != &policy.name);
-    for sub in &subs {
-        for sibling in &siblings {
-            eprintln!("backport available: omo backport {} --to {sibling}", sub.id);
-        }
-    }
-    Ok(())
+    let backports = subs
+        .iter()
+        .flat_map(|sub| {
+            siblings
+                .iter()
+                .map(move |sibling| (sub.id.to_string(), sibling.clone()))
+        })
+        .collect();
+
+    Ok(LandReport {
+        queue: policy.name.clone(),
+        landed: results
+            .iter()
+            .map(|r| (r.submission_id.to_string(), r.message.clone()))
+            .collect(),
+        rec,
+        validated: policy
+            .validate
+            .as_ref()
+            .map(|_| gates.validated == Some(true)),
+        backports,
+    })
 }
 
 /// `omo reconcile <id...>` — fold several submissions into one merged tree
@@ -1576,19 +1705,19 @@ fn cmd_land(repo: Option<PathBuf>, ids: Vec<String>, queue: String) -> anyhow::R
 /// definitions combine and edits to the *same* definition surface as conflict
 /// values (§5.4) instead of refusing. The reconciled tree is written to a
 /// `reconciled/<queue>` head (switch onto it with `omo switch`), subject to the
-/// queue's carried-conflict rule. Returns exit 2 when the result carries
-/// conflict values (landable, resolve later), 0 when clean.
+/// queue's carried-conflict rule. Returns exit 3 ([`exit::CARRIED`]) when the
+/// result carries conflict values (landable, resolve later), 0 when clean.
 /// The result of folding a set of submissions into one merged tree against a
 /// queue's landed base (ADR-0010, Phase 3).
-struct Reconciliation {
+pub(crate) struct Reconciliation {
     /// The merged tree's object id.
-    tip: ObjectId,
+    pub(crate) tip: ObjectId,
     /// How many files the merged tree contains.
-    files: usize,
+    pub(crate) files: usize,
     /// Total conflict values (§5.4) the merged content carries.
-    carried: usize,
+    pub(crate) carried: usize,
     /// The paths whose merge produced a conflict.
-    conflicted: Vec<String>,
+    pub(crate) conflicted: Vec<String>,
 }
 
 /// Fold `subs` through the Tier-2 structural driver against `queue`'s current
@@ -1603,6 +1732,7 @@ fn reconcile_core(
     log: &OpLog,
     policy: &QueuePolicy,
     subs: &[Submission],
+    base_queues: &std::collections::BTreeMap<ChangeId, String>,
 ) -> anyhow::Result<Reconciliation> {
     let scratch = repo
         .control_dir()
@@ -1653,13 +1783,16 @@ fn reconcile_core(
 
                 // The change's true base: the queue's landed state as of its
                 // first snapshot (its authoring time). Falls back to the current
-                // head for a change with no recorded commit.
+                // head for a change with no recorded commit. A backport names
+                // the *source* queue it was authored against instead, so the
+                // three-way is a cherry-pick onto the target head (#36).
+                let base_queue = base_queues.get(change_id).unwrap_or(&policy.name);
                 let base = match change_first_commit_seq(log, change_id) {
                     Some(seq) => materialize_trunk(
                         repo,
                         registry,
                         &log.refs_at(seq),
-                        &policy.name,
+                        base_queue,
                         &scratch.join(format!("base-{change_seq}")),
                     )?,
                     None => acc.clone(),
@@ -1669,6 +1802,17 @@ fn reconcile_core(
                 for (path, version) in &content {
                     let base_text = base.get(path).map_or("", String::as_str);
                     let left = acc.get(path).map_or("", String::as_str);
+                    // Trivial three-way cases need no driver: when only one
+                    // side changed, the result is exactly that side (byte for
+                    // byte — a resolution landing onto the head it resolved
+                    // must not be re-rendered).
+                    if left == base_text || left == version.as_str() {
+                        acc.insert(path.clone(), version.clone());
+                        continue;
+                    }
+                    if version == base_text {
+                        continue;
+                    }
                     let out = select_driver(path).merge(&MergeInput {
                         base: base_text,
                         left,
@@ -1677,6 +1821,16 @@ fn reconcile_core(
                     })?;
                     if !out.conflicts.is_empty() {
                         conflicted.insert(path.clone());
+                        // Remember base/onto/mine for `omo resolve show`.
+                        resolve::record_provenance(
+                            repo,
+                            &policy.name,
+                            change_id,
+                            path,
+                            base_text,
+                            left,
+                            &out.merged,
+                        );
                     }
                     acc.insert(path.clone(), out.merged);
                 }
@@ -1693,14 +1847,12 @@ fn reconcile_core(
         }
         let tip = omoplata_work::snapshot(repo, &base_dir)?;
 
-        let mut carried = 0usize;
-        for (path, text) in &acc {
-            if path.ends_with(".rs") {
-                if let Some(values) = omoplata_drivers::rust::conflict_values(text) {
-                    carried += values.len();
-                }
-            }
-        }
+        // Every file type counts (#36): a line-driver conflict in a `.txt`
+        // is as much a carried value as a structural one in a `.rs`.
+        let carried: usize = acc
+            .iter()
+            .map(|(path, text)| omoplata_drivers::carried_value_count(path, text))
+            .sum();
         Ok(Reconciliation {
             tip,
             files: acc.len(),
@@ -1720,7 +1872,9 @@ fn reconcile_core(
 /// current head".
 fn change_first_commit_seq(log: &OpLog, change: &ChangeId) -> Option<u64> {
     log.operations().iter().find_map(|op| match &op.kind {
-        OpKind::Commit { change: c, .. } if c == change => Some(op.seq),
+        OpKind::Commit { change: c, .. } | OpKind::Resolve { change: c, .. } if c == change => {
+            Some(op.seq)
+        }
         _ => None,
     })
 }
@@ -1777,7 +1931,12 @@ fn write_reconciled_head(op_log: &mut OpLog, queue: &str, tip: &ObjectId) {
     );
 }
 
-fn cmd_reconcile(repo: Option<PathBuf>, ids: Vec<String>, queue: String) -> anyhow::Result<i32> {
+fn cmd_reconcile(
+    repo: Option<PathBuf>,
+    ids: Vec<String>,
+    queue: String,
+    json: bool,
+) -> anyhow::Result<i32> {
     let repo = Repository::open(resolve(repo)?)?;
     let registry = QueueRegistry::load(QueueRegistry::path_in(&repo))?;
     let policy = registry.resolve(&queue)?;
@@ -1787,7 +1946,14 @@ fn cmd_reconcile(repo: Option<PathBuf>, ids: Vec<String>, queue: String) -> anyh
         .collect::<anyhow::Result<_>>()?;
 
     let log = OpLog::load(oplog_path(&repo))?;
-    let rec = reconcile_core(&repo, &registry, &log, &policy, &subs)?;
+    let rec = reconcile_core(
+        &repo,
+        &registry,
+        &log,
+        &policy,
+        &subs,
+        &std::collections::BTreeMap::new(),
+    )?;
 
     // A strict queue keeps no carried values; a permissive one does (§5.4).
     if rec.carried > 0 && !policy.allow_carried {
@@ -1804,6 +1970,19 @@ fn cmd_reconcile(repo: Option<PathBuf>, ids: Vec<String>, queue: String) -> anyh
         Ok(())
     })?;
 
+    let code = if rec.carried > 0 {
+        exit::CARRIED
+    } else {
+        exit::OK
+    };
+    if json {
+        report::print_json(&report::ReconcileJson {
+            queue: &policy.name,
+            submissions: subs.iter().map(|s| s.id.to_string()).collect(),
+            reconciled: report::ReconciledJson::new(&policy.name, &rec),
+        })?;
+        return Ok(code);
+    }
     let clean = rec.files - rec.conflicted.len();
     println!(
         "reconciled {} submission(s) on {} into reconciled/{} ({}): \
@@ -1817,7 +1996,8 @@ fn cmd_reconcile(repo: Option<PathBuf>, ids: Vec<String>, queue: String) -> anyh
     );
     for path in &rec.conflicted {
         println!(
-            "  conflict values in {path} (resolve with `omo merge-file` / edit, then re-land)"
+            "  conflict values in {path} (list with `omo conflicts --queue {}`, resolve with `omo resolve`)",
+            policy.name
         );
     }
     if rec.carried > 0 {
@@ -1826,7 +2006,7 @@ fn cmd_reconcile(repo: Option<PathBuf>, ids: Vec<String>, queue: String) -> anyh
             policy.name, rec.carried
         );
     }
-    Ok(i32::from(rec.carried > 0) * 2)
+    Ok(code)
 }
 
 /// `omo backport <id> --to <queue>` — land an already-landed submission into a
@@ -1869,6 +2049,8 @@ fn cmd_backport(repo: Option<PathBuf>, id: String, to: String) -> anyhow::Result
     let mut cg = ChangeGraph::new();
     let mut tips: Vec<ObjectId> = Vec::new();
     let mut certificates: Vec<ApprovalCertificate> = Vec::new();
+    let mut source_queues: std::collections::BTreeMap<ChangeId, String> =
+        std::collections::BTreeMap::new();
     for change_id in &sub.changes {
         let tip = refs.get(change_id.as_str()).ok_or_else(|| {
             anyhow::anyhow!("change {change_id} has no snapshot; nothing to backport")
@@ -1879,6 +2061,7 @@ fn cmd_backport(repo: Option<PathBuf>, id: String, to: String) -> anyhow::Result
                  backport carries an existing landing's approval forward"
             );
         };
+        source_queues.insert(change_id.clone(), source_queue.clone());
         let proof_witness = if &landed_tip == tip {
             format!(
                 "identity: content byte-identical to the tip reviewed and landed in {source_queue}"
@@ -1933,7 +2116,6 @@ fn cmd_backport(repo: Option<PathBuf>, id: String, to: String) -> anyhow::Result
     for cert in &certificates {
         sub.add_certificate(cert.clone());
     }
-    save_submission(&repo, &sub)?;
 
     let sub_tips = vec![(sub.id.clone(), tips)];
     let batch = observe_batch_gates(&repo, &registry, &refs, &policy.name, &sub_tips, &policy)?;
@@ -1948,9 +2130,36 @@ fn cmd_backport(repo: Option<PathBuf>, id: String, to: String) -> anyhow::Result
         }
     }
 
+    // A backport is a way into the target queue like any landing (#36): fold
+    // it onto the target's merged trunk as a cherry-pick (base = the source
+    // queue as the change was authored against it), refuse on a strict queue
+    // if that would leave conflict values, and advance `reconciled/<to>`.
+    let rec = reconcile_core(
+        &repo,
+        &registry,
+        &log,
+        &policy,
+        std::slice::from_ref(&sub),
+        &source_queues,
+    )?;
+    if rec.carried > 0 && !policy.allow_carried {
+        anyhow::bail!(
+            "queue {} refuses carried conflict values ({} after reconciling the backport); \
+             backport to a permissive queue or resolve the conflicting definition(s) first: {}",
+            policy.name,
+            rec.carried,
+            rec.conflicted.join(", ")
+        );
+    }
+
     let result = OpLog::mutate_locked(&repo, |op_log| {
-        land_submission_in_queue(&sub, &policy, &gates, &mut cg, op_log)
+        let landed = land_submission_in_queue(&sub, &policy, &gates, &mut cg, op_log)?;
+        write_reconciled_head(op_log, &policy.name, &rec.tip);
+        Ok(landed)
     })?;
+    // Persist the certificates only once the backport has landed, so a refused
+    // backport mutates nothing.
+    save_submission(&repo, &sub)?;
     let commutation = certificates
         .iter()
         .filter(|c| !c.proof_witness.starts_with("identity"))
@@ -1958,10 +2167,12 @@ fn cmd_backport(repo: Option<PathBuf>, id: String, to: String) -> anyhow::Result
     let identity = certificates.len() - commutation;
     println!(
         "backported {}: {} (approval by {reviewer} carried forward under {} certificate(s): \
-         {identity} identity, {commutation} commutation)",
+         {identity} identity, {commutation} commutation); reconciled/{} advanced to {}",
         result.submission_id,
         result.message,
-        certificates.len()
+        certificates.len(),
+        policy.name,
+        rec.tip
     );
     for cert in &certificates {
         eprintln!("  {}: {}", cert.change_id, cert.proof_witness);
@@ -2231,16 +2442,14 @@ fn observe_batch_gates(
 
         // 3. Carried values and validation over the submission content only
         //    (not the base overlay).
+        //    Every file type counts (#36), not only Rust; non-UTF-8 files
+        //    cannot hold text markers and are skipped.
         let mut carried_values = 0usize;
         for file in files_under(&content_dir) {
-            if !file.extension().is_some_and(|e| e == "rs") {
+            let Ok(text) = std::fs::read_to_string(&file) else {
                 continue;
-            }
-            let text = std::fs::read_to_string(&file)
-                .with_context(|| format!("reading {}", file.display()))?;
-            let values = omoplata_drivers::rust::conflict_values(&text)
-                .with_context(|| format!("{}: malformed conflict markers", file.display()))?;
-            carried_values += values.len();
+            };
+            carried_values += omoplata_drivers::carried_value_count(&file.to_string_lossy(), &text);
         }
 
         let validated = match &policy.validate {
@@ -2765,6 +2974,7 @@ fn land_pushed(
         &log,
         &policy,
         std::slice::from_ref(submission),
+        &std::collections::BTreeMap::new(),
     )?;
     if rec.carried > 0 && !policy.allow_carried {
         anyhow::bail!(
@@ -2879,7 +3089,13 @@ fn cmd_ref_set(repo: Option<PathBuf>, name: String, commit: String) -> anyhow::R
 fn cmd_ref_list(repo: Option<PathBuf>) -> anyhow::Result<()> {
     let repo = Repository::open(resolve(repo)?)?;
     let log = OpLog::load(oplog_path(&repo))?;
-    for (name, commit) in log.refs_now() {
+    let refs = log.refs_now();
+    if refs.is_empty() {
+        // An explicit marker (on stderr, so stdout stays parseable) instead of
+        // silence, which reads as a hang in captured logs (#35).
+        eprintln!("(no refs)");
+    }
+    for (name, commit) in refs {
         println!("{name} {commit}");
     }
     Ok(())
@@ -2889,6 +3105,9 @@ fn cmd_ref_list(repo: Option<PathBuf>) -> anyhow::Result<()> {
 fn cmd_op_log(repo: Option<PathBuf>) -> anyhow::Result<()> {
     let repo = Repository::open(resolve(repo)?)?;
     let log = OpLog::load(oplog_path(&repo))?;
+    if log.operations().is_empty() {
+        eprintln!("(no operations)");
+    }
     for op in log.operations().iter().rev() {
         match &op.note {
             Some(note) => println!("#{} {} [{note}]", op.seq, op.kind.summary()),
@@ -3424,15 +3643,16 @@ fn cmd_merge_file(
     // (§5.4, P3: "rebase maps over conflicts"). The merge is mergeable — the
     // rest of the file integrated structurally — but the output is not a
     // candidate final document, so the kernel and validator are not run.
-    // Exit 2 distinguishes "landable, carrying unresolved values" from both
-    // success (0) and fresh conflict (1); `omo conflicts` lists the values.
+    // Exit 3 distinguishes "landable, carrying unresolved values" from success
+    // (0), fresh conflict (1) and usage/runtime errors (2); `omo conflicts`
+    // lists the values.
     if k > 0 {
         print!("{}", out.merged);
         eprintln!(
             "{} merge: 0 new conflict(s), {k} carried forward (values ride through; resolve later)",
             out.driver
         );
-        return Ok(2);
+        return Ok(exit::CARRIED);
     }
 
     eprintln!("{} merge: {n} conflict(s)", out.driver);
@@ -3542,33 +3762,6 @@ fn render_semantic_conflict(conflict: &Conflict) -> String {
     lines.push(">>>>>>> right".to_owned());
     // Trailing newline so the block reads cleanly on a terminal.
     format!("{}\n", lines.join("\n"))
-}
-
-/// `omo conflicts <path>` — list the conflict values a file carries (§5.4).
-///
-/// Each value is pinned to the definition containing it (via the same
-/// sanitize-then-parse pass the structural driver uses). Exit 0 = no values,
-/// 2 = values present, error on malformed marker structure.
-fn cmd_conflicts(path: PathBuf) -> anyhow::Result<i32> {
-    let text =
-        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let values = omoplata_drivers::rust::conflict_values(&text)
-        .with_context(|| format!("{}: malformed conflict markers", path.display()))?;
-    if values.is_empty() {
-        println!("no conflict values");
-        return Ok(0);
-    }
-    for v in &values {
-        let definition = v.definition.as_deref().unwrap_or("(between definitions)");
-        println!(
-            "{definition}  line {}: {} line(s) left | {} line(s) right",
-            v.line,
-            v.left.len(),
-            v.right.len()
-        );
-    }
-    eprintln!("{} conflict value(s) carried", values.len());
-    Ok(2)
 }
 
 /// `omo admit <base> <left> <right>` — trusted kernel admission (§3 P1, §6 I8).

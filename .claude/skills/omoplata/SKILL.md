@@ -101,7 +101,7 @@ omo reconcile sub-a sub-b            # merge both against the queue base into on
 Different definitions of one file combine cleanly; edits to the *same* definition
 ride through as **conflict values** (§5.4), not a refusal — where git rejects a
 non-fast-forward, omoplata merges. It writes a `reconciled/<queue>` head you can
-`omo switch` onto; exit 2 means it carries conflict values (landable, resolve
+`omo switch` onto; exit 3 means it carries conflict values (landable, resolve
 later), and a strict queue refuses to keep them. Back to the local swarm:
 
 ```sh
@@ -146,7 +146,8 @@ through the trusted kernel, which independently re-derives the merge and
 - **0** — clean *and* kernel-admitted. Use the output.
 - **1** — an honest conflict (driver conflict, or kernel downgrade). The output
   has `<<<<<<<` markers; resolve them.
-- **2** — clean merge, but it **carries** pre-existing conflict values that rode
+- **2** — the command failed (usage or runtime error). Never "values present".
+- **3** — clean merge, but it **carries** pre-existing conflict values that rode
   through untouched definitions (§5.4). It is landable; the values are resolved
   later. `stderr` says `N carried forward`.
 
@@ -158,8 +159,24 @@ structurally-clean-but-broken merge (e.g. two agents adding a same-named method)
 before it lands.
 
 `omo conflicts <file>` lists the conflict values a file carries, each pinned to
-its definition. Exit 0 = none, 2 = some. Use it to find what still needs
-resolving after conflicts rode through.
+its definition. Exit 0 = none, 3 = some, 2 = error. `omo conflicts --repo .`
+(or `omo resolve list`) lists the values carried by every landed
+`reconciled/<queue>` head without a workspace; add `--json` in scripts. After
+`omo land`, read `omo land --json` → `.reconciled.carried` instead of parsing
+stderr.
+
+To resolve a carried value in a queue's landed state, don't hand-edit a
+switched workspace — use the verb:
+
+```sh
+omo resolve show src/lib.rs --def greeting      # base / onto / mine, labeled
+omo resolve apply src/lib.rs --def greeting --take mine   # or --take onto, or --with fixed.rs
+```
+
+`apply` records a `resolve` op, lands a `resolve/<queue>/<seq>` change through
+the queue's gates, and verifies the value is gone from a fresh materialization.
+An empty resolution needs `--allow-delete`; `--pending` submits for review
+instead of landing.
 
 `omo rebase` / `omo autorebase` replay a change onto an advancing base and carry
 conflicts forward as values instead of blocking.

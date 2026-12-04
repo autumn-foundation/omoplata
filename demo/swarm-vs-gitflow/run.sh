@@ -230,7 +230,7 @@ EOF
 mkdir -p "$R3/final/src" && cp "$HERE/base/Cargo.toml" "$R3/final/" && cp "$R3/trunk.rs" "$R3/final/src/lib.rs"
 if (cd "$R3/final" && cargo test -q >/dev/null 2>&1); then r3final=PASS; else r3final=FAIL; fi
 echo "resolved last; final tests: $r3final"
-tally+=("R3   conflict rides through a later landing (exit 2, carried), queryable via 'omo conflicts', resolved last; tests: $r3final")
+tally+=("R3   conflict rides through a later landing (exit 3, carried), queryable via 'omo conflicts', resolved last; tests: $r3final")
 
 # --------------------------------------------------------- contention at n=10
 say "Contention: 10 concurrent writers against one shared repo"
