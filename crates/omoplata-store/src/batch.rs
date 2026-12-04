@@ -1,4 +1,4 @@
-//! Batched object writes with one durability barrier per batch (ADR-0011).
+//! Batched object writes with one durability barrier per batch (ADR-0012).
 //!
 //! [`Repository::write_object`] is crash-atomic and durable *per object*: it
 //! stages to a temp file, `fsync`s it, `rename`s it into place, and `fsync`s the

@@ -1,4 +1,4 @@
-# ADR-0011: The git round trip on real repositories
+# ADR-0012: The git round trip on real repositories
 
 **Status:** accepted. Implements issues #30, #31, #32 and #34.
 

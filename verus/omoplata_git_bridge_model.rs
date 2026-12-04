@@ -1,4 +1,4 @@
-// Machine-checked model of the git round-trip state machines (ADR-0011).
+// Machine-checked model of the git round-trip state machines (ADR-0012).
 //
 // This file is verified by the Verus binary (see `verus/verify.sh`), NOT by
 // plain `cargo`; like the algebra model it lives outside the cargo workspace.

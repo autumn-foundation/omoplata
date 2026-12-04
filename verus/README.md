@@ -24,7 +24,7 @@ checked only by the Verus binary via `verify.sh` (locally, or the isolated
 
 `omoplata_git_bridge_model.rs` — verified as **`17 verified, 0 errors`**, also
 with no `assume` / `admit` / `external_body`. It models the two state machines
-of the git round trip (ADR-0011):
+of the git round trip (ADR-0012):
 
 | Invariant | Theorem | Status |
 |-----------|---------|--------|

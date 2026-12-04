@@ -1,4 +1,4 @@
-//! The git ↔ omo working-model bridge (issues #32 and #34, ADR-0011).
+//! The git ↔ omo working-model bridge (issues #32 and #34, ADR-0012).
 //!
 //! Import used to stop at the object store: the imported history had no refs,
 //! no op-log entries, and no omo id anyone could name, so no workspace could

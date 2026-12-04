@@ -195,7 +195,7 @@ impl Repository {
     }
 
     /// Start an [`ObjectBatch`]: many object writes behind one durability
-    /// barrier (ADR-0011).
+    /// barrier (ADR-0012).
     ///
     /// Use this instead of [`write_object`](Self::write_object) when writing
     /// more than a handful of objects at once, such as a git import. Objects

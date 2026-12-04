@@ -55,7 +55,7 @@ jobs:
   # R1b — Verus machine-checked algebra invariants (design doc §6).
   # This job builds the Verus toolchain from source and machine-checks the
   # verified models in `verus/` (I1b diff round-trip; I10 disjoint commutation;
-  # B1 batched object publication; G1-G5 git bridge, ADR-0011).
+  # B1 batched object publication; G1-G5 git bridge, ADR-0012).
   #
   # It is DELIBERATELY isolated: no `needs:` and nothing `needs:` it, so a Verus
   # regression never gates build/test/dynamic-validation. It is also SLOW —

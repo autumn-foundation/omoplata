@@ -434,7 +434,7 @@ pub fn land_submission_in_queue(
         let ref_name = queue_ref(&policy.name, change_id);
         let old_ref = op_log.refs_now().get(&ref_name).cloned();
         let tip = change_graph.tip(change_id).cloned();
-        // The submission id lets the git bridge title the commit (ADR-0011).
+        // The submission id lets the git bridge title the commit (ADR-0012).
         let note = if policy.name == "trunk" {
             format!("land change {change_id} via submission {}", submission.id)
         } else {
