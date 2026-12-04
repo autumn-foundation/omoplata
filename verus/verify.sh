@@ -24,11 +24,12 @@ if ! command -v "$VERUS_BIN" >/dev/null 2>&1 && [ ! -x "$VERUS_BIN" ]; then
   exit 127
 fi
 
-model="$here/omoplata_algebra_model.rs"
 echo "== verus $("$VERUS_BIN" --version 2>/dev/null | tr '\n' ' ')"
 echo "== z3   ${VERUS_Z3_PATH:-<bundled>}"
-echo "== checking $model"
 
-# --verify-root: this is a standalone file, not a crate.
-"$VERUS_BIN" "$model"
-echo "verus: all theorems verified (I1b round-trip; I10 disjoint commutation)"
+# Each model is a standalone file, not a crate.
+for model in "$here/omoplata_algebra_model.rs" "$here/omoplata_resolve_model.rs"; do
+  echo "== checking $model"
+  "$VERUS_BIN" "$model"
+done
+echo "verus: all theorems verified (I1b round-trip; I10 disjoint commutation; R1-R4 resolution splice)"

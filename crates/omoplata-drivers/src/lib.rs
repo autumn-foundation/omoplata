@@ -66,6 +66,7 @@
 mod error;
 mod line;
 mod mergiraf;
+pub mod resolve;
 pub mod rust;
 
 pub use error::DriverError;

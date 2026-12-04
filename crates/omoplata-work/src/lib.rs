@@ -46,6 +46,7 @@
 mod autorebase;
 mod error;
 mod oplog;
+mod provenance;
 mod queue;
 mod remote;
 mod revset;
@@ -55,6 +56,9 @@ mod workspace;
 pub use autorebase::{ChangeHistory, RebaseEngine, RebaseOutcome, RebaseRecord, StackItem};
 pub use error::WorkError;
 pub use oplog::{OpKind, OpLog, Operation};
+pub use provenance::{
+    load_provenance, provenance_dir, save_provenance, value_key, ConflictProvenance,
+};
 pub use queue::{
     land_batch_in_queue, land_submission, land_submission_in_queue, queue_ref, rust_support,
     BatchGates, LandResult, QueueGates, QueuePolicy, QueueRegistry, WHOLE_FILE_SUPPORT,

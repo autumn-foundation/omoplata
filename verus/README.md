@@ -47,6 +47,20 @@ value layer.
   `disjoint_commutes_both_orders`). This module is their machine-checked
   companion and a differential oracle for the same algorithm shape.
 
+`omoplata_resolve_model.rs` — verified as **`13 verified, 0 errors`**, also with
+no `assume` / `admit` / `external_body`. It models the splice that `omo resolve
+apply` performs on a carried conflict value (issue #33, ADR-0011):
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **R1** locality: only the value's block changes; text after it only shifts | `r1_locality` | fully proven |
+| **R2** exactly one value removed; every other value survives | `r2_one_value_removed` | fully proven |
+| **R3** either side of a well-formed block is a marker-free resolution | `r3_sides_are_marker_free`, `take_side_removes_one` | fully proven |
+| **R4** an empty resolution is admitted only when explicitly allowed | `accept_resolution` (exec) | fully proven |
+
+The shipping `omoplata_drivers::resolve::resolve_value` is its tested twin
+(unit tests check R1-R4 on concrete whole-definition and line-granular values).
+
 ## Running the proofs
 
 ```bash

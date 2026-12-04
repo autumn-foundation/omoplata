@@ -68,7 +68,7 @@ replays **without resolving the genuine conflict first**:
 1. agents 3, 1, 2 land clean;
 2. agent-5's landing produces the genuine conflict — the conflicted output is
    adopted as trunk, *unresolved*;
-3. agent-4 lands **on top of the conflicted trunk**: exit 2,
+3. agent-4 lands **on top of the conflicted trunk**: exit 3,
    `0 new conflict(s), 1 carried forward` — his feature integrates
    structurally around the conflict, which rides through byte-identically;
 4. `omo conflicts trunk.rs` pins the value: `priority_of line 16`;
