@@ -21,6 +21,19 @@
 //! oid) — [`crate::export::export_repo`] reconstructs from those, not from the
 //! omoplata trees.
 //!
+//! ## Shallow clones (issue #30)
+//! A commit listed in `<git-dir>/shallow` is a **boundary**: its parents were
+//! never fetched. Like git, import treats it as a root. It still round-trips
+//! through I9 with its parent links intact, but the walk does not follow them,
+//! and [`GitImport::shallow`] records it so export can write the same
+//! `shallow` file back. A missing parent of a commit that is *not* a listed
+//! boundary is real damage and fails with [`GitError::MissingParent`].
+//!
+//! ## Durability cost (issue #31)
+//! Every blob and tree goes through one [`omoplata_store::ObjectBatch`], so the
+//! import pays one durability barrier at the end instead of two flushes per
+//! object.
+//!
 //! ## Packfiles
 //! Both loose objects and packed objects (from `objects/pack/*.pack`, including
 //! `OFS_DELTA`/`REF_DELTA` deltas) are decoded and merged into one oid-keyed
@@ -28,10 +41,10 @@
 //! loose one. A reachable object absent from both sources is a genuine
 //! corruption and fails with [`GitError::MissingObject`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
-use omoplata_store::{Blob, EntryKind, Object, ObjectId, Repository, Tree};
+use omoplata_store::{Blob, EntryKind, Object, ObjectBatch, ObjectId, Repository, Tree};
 
 use crate::error::GitError;
 use crate::gate::verify_repo;
@@ -40,6 +53,7 @@ use crate::loose::walk_loose;
 use crate::object::{encode, GitCommit, GitObject, GitOid};
 use crate::pack::read_all_packs;
 use crate::refs::read_refs;
+use crate::shallow::read_shallow;
 
 /// The result of importing a git repository into an omoplata store.
 #[derive(Debug, Clone)]
@@ -65,6 +79,9 @@ pub struct GitImport {
     pub commits: usize,
     /// Number of annotated-tag objects reachable and recorded.
     pub tags: usize,
+    /// Shallow boundary commits that were reached and imported as roots
+    /// (issue #30). Empty for a complete repository.
+    pub shallow: BTreeSet<GitOid>,
 }
 
 impl GitImport {
@@ -72,6 +89,52 @@ impl GitImport {
     #[must_use]
     pub fn mapping_count(&self) -> usize {
         self.oid_map.len()
+    }
+
+    /// The commit a ref target ultimately names: `oid` itself for a commit, or
+    /// the commit an annotated tag (or chain of tags) points at. `None` when
+    /// the target is not a commit that was imported (e.g. a tag of a blob).
+    #[must_use]
+    pub fn peel_to_commit(&self, oid: GitOid) -> Option<GitOid> {
+        let mut current = oid;
+        // A tag chain longer than the object count would be a cycle.
+        for _ in 0..=self.git_objects.len() {
+            match self.git_objects.get(&current)? {
+                GitObject::Commit(_) => return Some(current),
+                GitObject::Tag(tag) => current = tag.object,
+                GitObject::Tree(_) | GitObject::Blob(_) => return None,
+            }
+        }
+        None
+    }
+
+    /// Whether `ancestor` is `descendant` or reachable from it through parent
+    /// links recorded in [`Self::commit_dag`]. A shallow boundary ends a path.
+    #[must_use]
+    pub fn is_ancestor(&self, ancestor: GitOid, descendant: GitOid) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![descendant];
+        while let Some(oid) = stack.pop() {
+            if oid == ancestor {
+                return true;
+            }
+            if !seen.insert(oid) {
+                continue;
+            }
+            if let Some(commit) = self.commit_dag.get(&oid) {
+                stack.extend(commit.parents.iter().copied());
+            }
+        }
+        false
+    }
+
+    /// The omoplata id of a git commit: the id of its root tree in the store
+    /// (in omoplata a commit *is* its snapshot tree). Tags are peeled first.
+    #[must_use]
+    pub fn omo_id_of_commit(&self, oid: GitOid) -> Option<&ObjectId> {
+        let commit = self.peel_to_commit(oid)?;
+        let tree = self.commit_dag.get(&commit)?.tree;
+        self.oid_map.get(&tree)
     }
 
     /// The commit oids of the DAG, newest-first: a reverse-topological order
@@ -163,7 +226,8 @@ pub fn mode_to_kind(mode: &str) -> Result<EntryKind, GitError> {
 /// Returns [`GitError::NotARepository`] if `path` is not a git repository;
 /// [`GitError::EmptyRepository`] if the repository is empty or has no walkable
 /// refs; [`GitError::MissingObject`] if a reachable object is absent from both
-/// the loose store and the packfiles; [`GitError::Pack`] on a malformed
+/// the loose store and the packfiles; [`GitError::MissingParent`] if a commit
+/// that is not a shallow boundary names an absent parent; [`GitError::Pack`] on a malformed
 /// packfile; [`GitError::Roundtrip`] on any object that does not re-encode
 /// byte-identically; or any error from the gate, ref reading, an unsupported
 /// tree-entry mode, or writing into the omoplata store.
@@ -192,7 +256,8 @@ pub fn import_repo(path: &Path, repo: &Repository) -> Result<GitImport, GitError
         // walk: the import would silently import nothing. Refuse instead.
         return Err(GitError::EmptyRepository(path.to_path_buf()));
     }
-    let import = import_objects(&objects, refs, repo)?;
+    let boundary = read_shallow(&git_dir)?;
+    let import = import_objects_with_boundary(&objects, &refs, &boundary, repo)?;
     if import.commits + import.trees + import.blobs + import.tags == 0 {
         // Refs resolved but nothing reachable was imported — treat as empty.
         return Err(GitError::EmptyRepository(path.to_path_buf()));
@@ -221,16 +286,37 @@ pub fn import_objects(
     refs: Vec<(String, GitOid)>,
     repo: &Repository,
 ) -> Result<GitImport, GitError> {
+    import_objects_with_boundary(objects, &refs, &BTreeSet::new(), repo)
+}
+
+/// [`import_objects`] for a shallow object set: every commit in `boundary` is
+/// imported as a root, its parent links kept but not followed (issue #30).
+///
+/// All blobs and trees are written through one [`ObjectBatch`], so they become
+/// visible together, after one durability barrier (issue #31). If the walk
+/// fails, nothing is published.
+///
+/// # Errors
+/// As [`import_objects`], plus [`GitError::MissingParent`] when a commit that
+/// is not in `boundary` names a parent absent from `objects`.
+pub fn import_objects_with_boundary(
+    objects: &HashMap<GitOid, GitObject>,
+    refs: &[(String, GitOid)],
+    boundary: &BTreeSet<GitOid>,
+    repo: &Repository,
+) -> Result<GitImport, GitError> {
     let mut import = GitImport {
         oid_map: HashMap::new(),
         git_objects: HashMap::new(),
         commit_dag: HashMap::new(),
-        refs: refs.clone(),
+        refs: refs.to_vec(),
         blobs: 0,
         trees: 0,
         commits: 0,
         tags: 0,
+        shallow: BTreeSet::new(),
     };
+    let mut batch = repo.batch();
 
     // Walk the reachable set from every ref (depth-first over an explicit stack).
     let mut stack: Vec<GitOid> = refs.iter().map(|(_, oid)| *oid).collect();
@@ -246,8 +332,19 @@ pub fn import_objects(
                 import.commits += 1;
                 import.commit_dag.insert(oid, commit.clone());
                 stack.push(commit.tree);
-                for parent in &commit.parents {
-                    stack.push(*parent);
+                if boundary.contains(&oid) {
+                    // A shallow boundary is a root, exactly as git treats it.
+                    import.shallow.insert(oid);
+                } else {
+                    for parent in &commit.parents {
+                        if !objects.contains_key(parent) {
+                            return Err(GitError::MissingParent {
+                                commit: oid.hex(),
+                                parent: parent.hex(),
+                            });
+                        }
+                        stack.push(*parent);
+                    }
                 }
             }
             GitObject::Tag(tag) => {
@@ -257,20 +354,21 @@ pub fn import_objects(
             }
             GitObject::Tree(entries) => {
                 import.trees += 1;
-                import_tree_object(oid, &object, objects, repo, &mut import.oid_map)?;
+                import_tree_object(oid, &object, objects, &mut batch, &mut import.oid_map)?;
                 for entry in entries {
                     stack.push(GitOid::from_bytes(entry.oid));
                 }
             }
             GitObject::Blob(bytes) => {
                 import.blobs += 1;
-                let id = repo.write_object(&Object::Blob(Blob::new(bytes.clone())))?;
+                let id = batch.write(&Object::Blob(Blob::new(bytes.clone())))?;
                 import.oid_map.insert(oid, id);
             }
         }
         import.git_objects.insert(oid, object);
     }
 
+    batch.commit()?;
     Ok(import)
 }
 
@@ -294,24 +392,24 @@ fn import_tree_object(
     oid: GitOid,
     object: &GitObject,
     objects: &HashMap<GitOid, GitObject>,
-    repo: &Repository,
+    batch: &mut ObjectBatch<'_>,
     oid_map: &mut HashMap<GitOid, ObjectId>,
 ) -> Result<ObjectId, GitError> {
     if let Some(id) = oid_map.get(&oid) {
         return Ok(id.clone());
     }
     let id = match object {
-        GitObject::Blob(bytes) => repo.write_object(&Object::Blob(Blob::new(bytes.clone())))?,
+        GitObject::Blob(bytes) => batch.write(&Object::Blob(Blob::new(bytes.clone())))?,
         GitObject::Tree(entries) => {
             let mut tree = Tree::new();
             for entry in entries {
                 let kind = mode_to_kind(&entry.mode)?;
                 let child_oid = GitOid::from_bytes(entry.oid);
                 let child_obj = resolve_object(child_oid, objects)?;
-                let child_id = import_tree_object(child_oid, &child_obj, objects, repo, oid_map)?;
+                let child_id = import_tree_object(child_oid, &child_obj, objects, batch, oid_map)?;
                 tree.insert(entry.name.clone(), kind, child_id)?;
             }
-            repo.write_object(&Object::Tree(tree))?
+            batch.write(&Object::Tree(tree))?
         }
         GitObject::Commit(_) | GitObject::Tag(_) => {
             return Err(GitError::UnsupportedMode(object.type_str().to_owned()));

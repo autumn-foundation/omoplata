@@ -9,6 +9,7 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 
 mod exit;
+mod git_bridge;
 mod report;
 mod resolve;
 mod sync;
@@ -595,6 +596,11 @@ enum GitCommand {
         /// Destination omoplata repository (defaults to the current directory).
         #[arg(long)]
         repo: Option<PathBuf>,
+        /// The git ref whose tip seeds omo `trunk` when trunk is empty (or
+        /// fast-forwards it when trunk is still where the last import or bridge
+        /// left it): `HEAD`, a branch name, or a full ref name.
+        #[arg(long, default_value = "HEAD")]
+        trunk: String,
     },
     /// Print the imported commit graph, newest-first.
     ///
@@ -616,6 +622,44 @@ enum GitCommand {
         git_dir: PathBuf,
         /// The output directory to write the reconstructed objects and refs to.
         out_dir: PathBuf,
+    },
+    /// Write work landed in omo into a git repository as git commits (#34).
+    ///
+    /// Each new state of the queue's merged head (`reconciled/<queue>`) since
+    /// the last run becomes one git commit, parented on the previous bridged
+    /// commit (or on the imported commit trunk was seeded from), and the git
+    /// branch is fast-forwarded to it. File modes and unchanged subtrees are
+    /// inherited from the parent commit. Runs are incremental; a branch that
+    /// moved in git is never overwritten, and a branch checked out in a
+    /// worktree is refused. Publish with e.g. `git push origin omo/trunk:main`.
+    Bridge {
+        /// The git repository to write into: a worktree root or a git directory.
+        git_dir: PathBuf,
+        /// The omo queue whose landings to bridge.
+        #[arg(long, default_value = "trunk")]
+        queue: String,
+        /// The git branch to write (default `omo/<queue>`).
+        #[arg(long)]
+        branch: Option<String>,
+        /// Commit author and committer, `"Name <email>"` (default:
+        /// `GIT_AUTHOR_NAME`/`GIT_AUTHOR_EMAIL`, else `omo <omo@localhost>`).
+        #[arg(long)]
+        author: Option<String>,
+        /// Source omoplata repository (defaults to the current directory).
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
+    /// Print the omo id of an imported or bridged git object (#32).
+    ///
+    /// Accepts a full 40-hex git oid or a unique prefix of at least 4
+    /// characters. A commit's omo id is its root tree's id. Prints
+    /// `<omo-id> <kind> <git-oid>`.
+    Id {
+        /// The git oid or prefix.
+        oid: String,
+        /// The omoplata repository (defaults to the current directory).
+        #[arg(long)]
+        repo: Option<PathBuf>,
     },
     /// Clone objects over the git **wire protocol** (local transport, §3 P8).
     ///
@@ -644,6 +688,12 @@ enum WorkspaceCommand {
         name: String,
         /// The working directory for this workspace (created if absent).
         path: PathBuf,
+        /// Start the workspace from this content instead of empty: a queue name
+        /// (`trunk` → its merged head `reconciled/trunk`, e.g. an imported git
+        /// history), a ref (`git/heads/main`), a workspace, or a landed change.
+        /// The working directory must be empty; it is filled with that tree.
+        #[arg(long)]
+        from: Option<String>,
         /// Repository directory (defaults to the current directory).
         #[arg(long)]
         repo: Option<PathBuf>,
@@ -830,9 +880,12 @@ fn run() -> anyhow::Result<i32> {
         Command::Defs { file } => cmd_defs(file).map(|()| 0),
         Command::Track { old, new } => cmd_track(old, new).map(|()| 0),
         Command::Workspace { action } => match action {
-            WorkspaceCommand::Add { name, path, repo } => {
-                cmd_workspace_add(repo, name, path).map(|()| 0)
-            }
+            WorkspaceCommand::Add {
+                name,
+                path,
+                from,
+                repo,
+            } => cmd_workspace_add(repo, name, path, from.as_deref()).map(|()| 0),
             WorkspaceCommand::List { repo } => cmd_workspace_list(repo).map(|()| 0),
             WorkspaceCommand::Remove { name, repo } => cmd_workspace_remove(repo, name).map(|()| 0),
         },
@@ -926,7 +979,19 @@ fn run() -> anyhow::Result<i32> {
         Command::Revset { expr, repo } => cmd_revset(repo, expr).map(|()| 0),
         Command::Git { action } => match action {
             GitCommand::Verify { git_dir } => cmd_git_verify(git_dir),
-            GitCommand::Import { git_dir, repo } => cmd_git_import(git_dir, repo).map(|()| 0),
+            GitCommand::Import {
+                git_dir,
+                repo,
+                trunk,
+            } => cmd_git_import(git_dir, repo, &trunk).map(|()| 0),
+            GitCommand::Bridge {
+                git_dir,
+                queue,
+                branch,
+                author,
+                repo,
+            } => cmd_git_bridge(git_dir, repo, &queue, branch, author.as_deref()).map(|()| 0),
+            GitCommand::Id { oid, repo } => cmd_git_id(repo, &oid).map(|()| 0),
             GitCommand::Log { git_dir } => cmd_git_log(git_dir).map(|()| 0),
             GitCommand::Export { git_dir, out_dir } => cmd_git_export(git_dir, out_dir),
             GitCommand::Fetch { repo_url, repo } => cmd_git_fetch(repo_url, repo).map(|()| 0),
@@ -993,8 +1058,35 @@ fn resolve_workspace<'a>(
 /// The working directory is created if absent and stored canonicalized so the
 /// workspace resolves from any current directory. The registry mutation runs
 /// under the repository lock via [`WorkspaceRegistry::mutate_locked`].
-fn cmd_workspace_add(repo: Option<PathBuf>, name: String, path: PathBuf) -> anyhow::Result<()> {
+fn cmd_workspace_add(
+    repo: Option<PathBuf>,
+    name: String,
+    path: PathBuf,
+    from: Option<&str>,
+) -> anyhow::Result<()> {
     let repo = Repository::open(resolve(repo)?)?;
+    // Resolve the starting content before registering anything, so a bad
+    // `--from` leaves no half-made workspace behind.
+    let start = match from {
+        Some(target) => {
+            let refs = OpLog::load(oplog_path(&repo))?.refs_now();
+            let reg = WorkspaceRegistry::load(WorkspaceRegistry::path_in(&repo))?;
+            let tip = resolve_start_target(&refs, &reg, target).with_context(|| {
+                format!("cannot start from {target:?}: no queue head, ref, workspace, or landed change by that name")
+            })?;
+            let oid = tip.as_str().parse::<ObjectId>().map_err(|_| {
+                anyhow::anyhow!("{target} points at {tip}, which is not an object id")
+            })?;
+            let non_empty = std::fs::read_dir(&path).is_ok_and(|mut d| d.next().is_some());
+            anyhow::ensure!(
+                !non_empty,
+                "{} is not empty; --from fills the working directory, so it must start empty",
+                path.display()
+            );
+            Some((target.to_owned(), tip, oid))
+        }
+        None => None,
+    };
     std::fs::create_dir_all(&path)
         .with_context(|| format!("creating workspace directory {}", path.display()))?;
     let working_dir = path
@@ -1004,11 +1096,47 @@ fn cmd_workspace_add(repo: Option<PathBuf>, name: String, path: PathBuf) -> anyh
         let ws = reg.add(name.clone(), working_dir.clone())?;
         Ok(ws.change.clone())
     })?;
+    if let Some((target, tip, oid)) = start {
+        omoplata_work::materialize(&repo, &oid, &working_dir)?;
+        let message = format!("start workspace {name} from {target}");
+        let (ws_name, ws_change) = (name.clone(), change.clone());
+        OpLog::mutate_locked(&repo, move |log| {
+            log.append(
+                OpKind::Commit {
+                    workspace: ws_name,
+                    change: ws_change,
+                    tree: tip,
+                    parent: None,
+                    message: Some(message.clone()),
+                },
+                Some(message),
+            );
+            Ok(())
+        })?;
+        println!(
+            "registered workspace {name} at {} (change {change}), started from {target}",
+            working_dir.display()
+        );
+        return Ok(());
+    }
     println!(
         "registered workspace {name} at {} (change {change})",
         working_dir.display()
     );
     Ok(())
+}
+
+/// Resolve `omo workspace add --from <target>`: a queue name names its merged
+/// head (`trunk` → `reconciled/trunk`); otherwise the `omo switch` rules apply.
+fn resolve_start_target(
+    refs: &std::collections::BTreeMap<String, CommitId>,
+    reg: &WorkspaceRegistry,
+    target: &str,
+) -> Option<CommitId> {
+    if let Some(tip) = refs.get(&format!("reconciled/{target}")) {
+        return Some(tip.clone());
+    }
+    resolve_switch_target(refs, reg, target).map(|(_, tip)| tip)
 }
 
 /// `omo workspace list` — print each workspace with its dir, change, and tip.
@@ -3109,9 +3237,17 @@ fn cmd_hash(repo: Option<PathBuf>, path: PathBuf) -> anyhow::Result<()> {
 /// `omo cat <id>` — print a stored blob's bytes or a tree's listing.
 fn cmd_cat(repo: Option<PathBuf>, id: String) -> anyhow::Result<()> {
     let repo = Repository::open(resolve(repo)?)?;
-    let oid: ObjectId = id
-        .parse()
-        .with_context(|| format!("invalid object id: {id}"))?;
+    let oid: ObjectId = match id.parse() {
+        Ok(oid) => oid,
+        // A git oid (or unique prefix) of an imported object resolves through
+        // the persisted id map (#32).
+        Err(_) => omoplata_git::GitMap::load(&omoplata_git::GitMap::path_in(&repo))?
+            .get_by_prefix(&id)
+            .map(|(_, entry)| entry.omo.clone())
+            .with_context(|| {
+                format!("invalid object id: {id} (not an omo id or an imported git oid)")
+            })?,
+    };
     match repo.read_object(&oid)? {
         Object::Blob(b) => {
             use std::io::Write as _;
@@ -3178,7 +3314,7 @@ fn cmd_git_verify(git_dir: PathBuf) -> anyhow::Result<i32> {
 /// Enforces I9 (the gate runs first inside `import_repo`), walks the commit DAG
 /// from refs, and imports every reachable object, printing the per-type counts
 /// and the number of git→omoplata oid mappings.
-fn cmd_git_import(git_dir: PathBuf, repo: Option<PathBuf>) -> anyhow::Result<()> {
+fn cmd_git_import(git_dir: PathBuf, repo: Option<PathBuf>, trunk: &str) -> anyhow::Result<()> {
     let repo = Repository::open(resolve(repo)?)?;
     let import = import_repo(&git_dir, &repo)?;
     println!("imported commits: {}", import.commits);
@@ -3187,6 +3323,114 @@ fn cmd_git_import(git_dir: PathBuf, repo: Option<PathBuf>) -> anyhow::Result<()>
     println!("imported blobs:   {}", import.blobs);
     println!("refs walked:      {}", import.refs.len());
     println!("git -> omoplata mappings: {}", import.mapping_count());
+    print_shallow(&import);
+    let record = git_bridge::record_import(&repo, &import, trunk)?;
+    print_import_record(&record);
+    Ok(())
+}
+
+/// Report shallow boundary commits imported as roots (#30).
+fn print_shallow(import: &omoplata_git::GitImport) {
+    if !import.shallow.is_empty() {
+        println!(
+            "shallow boundary: {} commit(s) imported as roots (their parents are not in this \
+             clone; `git fetch --unshallow` imports the full history)",
+            import.shallow.len()
+        );
+    }
+}
+
+/// Report what an import recorded in the working model (#32).
+fn print_import_record(record: &git_bridge::ImportRecord) {
+    println!("op-log entries:   {}", record.ops);
+    println!(
+        "id map entries:   {} (see `omo git id <git-oid>`)",
+        record.map_entries
+    );
+    const SHOWN: usize = 10;
+    for (omo_ref, _, commit, omo) in record.refs.iter().take(SHOWN) {
+        println!("  {omo_ref} {omo} (git {})", short(&commit.hex()));
+    }
+    if record.refs.len() > SHOWN {
+        println!(
+            "  … and {} more git/* ref(s) (see `omo ref list`)",
+            record.refs.len() - SHOWN
+        );
+    }
+    match &record.trunk {
+        git_bridge::TrunkOutcome::Seeded { git_ref, commit } => println!(
+            "trunk: seeded from {git_ref} (git {}); start a workspace on it with \
+             `omo workspace add <name> <dir> --from trunk`",
+            short(&commit.hex())
+        ),
+        git_bridge::TrunkOutcome::Advanced { git_ref, commit } => println!(
+            "trunk: fast-forwarded to {git_ref} (git {})",
+            short(&commit.hex())
+        ),
+        git_bridge::TrunkOutcome::Unchanged => println!("trunk: already at the imported tip"),
+        git_bridge::TrunkOutcome::Kept(reason) => println!("trunk: not moved ({reason})"),
+    }
+}
+
+/// `omo git bridge <git-dir>` — write omo landings into git as commits (#34).
+fn cmd_git_bridge(
+    git_dir: PathBuf,
+    repo: Option<PathBuf>,
+    queue: &str,
+    branch: Option<String>,
+    author: Option<&str>,
+) -> anyhow::Result<()> {
+    let repo = Repository::open(resolve(repo)?)?;
+    let branch = branch.unwrap_or_else(|| format!("omo/{queue}"));
+    let signature = git_bridge::signature(author)?;
+    let report = git_bridge::bridge(&repo, &git_dir, queue, &branch, &signature)?;
+    for (commit, tree, subject) in &report.commits {
+        println!(
+            "{} {subject}  (omo {})",
+            short(&commit.hex()),
+            short_omo(tree)
+        );
+    }
+    match report.tip {
+        Some(tip) if report.commits.is_empty() && report.moved => println!(
+            "{}: moved to {} (nothing new landed on {queue}; the branch had not caught up)",
+            report.branch,
+            short(&tip.hex())
+        ),
+        Some(tip) if report.commits.is_empty() => println!(
+            "{}: up to date at {} (nothing landed on {queue} since the last bridge)",
+            report.branch,
+            short(&tip.hex())
+        ),
+        Some(tip) => println!(
+            "bridged {} commit(s) to {} at {} ({} git object(s) written, {} reused)",
+            report.commits.len(),
+            report.branch,
+            short(&tip.hex()),
+            report.stats.written,
+            report.stats.reused
+        ),
+        None => println!("nothing to bridge: {queue} has no landed state yet"),
+    }
+    Ok(())
+}
+
+/// A short form of an omo id for display: `sha256:` plus 12 hex characters.
+fn short_omo(id: &str) -> String {
+    match id.split_once(':') {
+        Some((alg, hex)) => format!("{alg}:{}", hex.get(..12).unwrap_or(hex)),
+        None => id.to_owned(),
+    }
+}
+
+/// `omo git id <oid>` — the omo id of an imported or bridged git object (#32).
+fn cmd_git_id(repo: Option<PathBuf>, oid: &str) -> anyhow::Result<()> {
+    let repo = Repository::open(resolve(repo)?)?;
+    let map = omoplata_git::GitMap::load(&omoplata_git::GitMap::path_in(&repo))?;
+    let (git, entry) = map.get_by_prefix(oid).with_context(|| {
+        format!("no unique imported git object matches {oid:?} (import with `omo git import`)")
+    })?;
+    println!("{} {} {}", entry.omo, entry.kind, git.hex());
     Ok(())
 }
 
@@ -3259,6 +3503,9 @@ fn cmd_git_fetch(repo_url: String, repo: Option<PathBuf>) -> anyhow::Result<()> 
     println!("imported trees:   {}", fetch.import.trees);
     println!("imported blobs:   {}", fetch.import.blobs);
     println!("git -> omoplata mappings: {}", fetch.import.mapping_count());
+    print_shallow(&fetch.import);
+    let record = git_bridge::record_import(&dest, &fetch.import, "HEAD")?;
+    print_import_record(&record);
     Ok(())
 }
 

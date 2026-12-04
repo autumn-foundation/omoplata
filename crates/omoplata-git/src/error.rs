@@ -30,6 +30,40 @@ pub enum GitError {
     /// A tree referenced an object that is not present among the loose objects.
     #[error("referenced git object not present: {0}")]
     MissingObject(String),
+    /// A commit names a parent that is not in the repository, and the
+    /// repository does not list the commit as a shallow boundary. Git's own
+    /// tools would call this repository broken; it is not a shallow clone.
+    #[error(
+        "commit {commit} names parent {parent}, which is not in the repository \
+         (the repository is not a shallow clone: no `shallow` file lists {commit}); \
+         run `git fsck` on the source"
+    )]
+    MissingParent {
+        /// The commit whose parent is absent.
+        commit: String,
+        /// The absent parent.
+        parent: String,
+    },
+    /// A git branch was not where the bridge expected it, so it was not moved.
+    #[error(
+        "refusing to move {name}: expected it at {expected} but found {found}; \
+         the git bridge only fast-forwards a branch it last wrote"
+    )]
+    RefMoved {
+        /// The branch.
+        name: String,
+        /// Where the bridge expected it.
+        expected: String,
+        /// Where it actually is.
+        found: String,
+    },
+    /// The branch is checked out in a git worktree; moving it would leave git's
+    /// index and working tree behind the branch.
+    #[error(
+        "refusing to move {0}: it is checked out in the git worktree \
+         (bridge to another branch, e.g. the default refs/heads/omo/trunk)"
+    )]
+    CheckedOutBranch(String),
     /// A packfile or its index (`*.pack` / `*.idx`) is malformed: bad magic,
     /// unsupported version, a truncated stream, a delta that cannot be applied,
     /// or a reconstructed object whose oid does not match the index.

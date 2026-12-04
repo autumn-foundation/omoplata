@@ -22,6 +22,22 @@ checked only by the Verus binary via `verify.sh` (locally, or the isolated
 | **I1b** diff faithfulness (round-trip) | `i1b_roundtrip`: `apply(base, diff(base,target)) == target` | fully proven |
 | **I10** disjoint-support commutation (the enabling lemma the doc says makes I5 "fall out") | `i10_disjoint_commute`: disjoint-support patches commute | proven for the **length-preserving** core |
 
+`omoplata_git_bridge_model.rs` — verified as **`17 verified, 0 errors`**, also
+with no `assume` / `admit` / `external_body`. It models the two state machines
+of the git round trip (ADR-0012):
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **B1** batched publication: every object visible at its content address is durable, in every reachable state including after a crash | `batch_invariant_{initial,stage,barrier,publish,crash}`, `commit_one` | fully proven |
+| **G1** the bridge only fast-forwards its git branch | `fold_extends`, `bridge_runs_compose` | fully proven |
+| **G2** after a run, the branch tip is trunk's latest state | `fold_tip` | fully proven |
+| **G3** no bridged commit repeats its parent's tree | `fold_no_stutter` | fully proven |
+| **G4** bridging incrementally equals bridging once | `fold_concat`, `bridge_runs_compose` | fully proven |
+| **G5** a run with nothing new changes nothing | `bridge_idempotent` | fully proven |
+
+As with the algebra model, the shipping `ObjectBatch` and `git bridge` code is
+tested against these properties rather than verified itself.
+
 `Doc` is modeled as `Seq<int>` — one opaque integer token per line. The algebra
 never inspects a line's bytes (`diff`/`apply`/`commute` compare whole lines with
 `==`), so token equality is exactly the equality the real algorithm uses; the

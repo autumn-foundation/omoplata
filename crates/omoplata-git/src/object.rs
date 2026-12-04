@@ -17,7 +17,7 @@ use crate::error::GitError;
 ///
 /// Displayed and parsed as 40 lowercase hex characters, matching the name git
 /// uses for the loose-object path `<xx>/<38 hex>`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct GitOid([u8; 20]);
 
 impl GitOid {
