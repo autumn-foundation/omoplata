@@ -187,7 +187,7 @@ pub fn atomic_write(path: impl AsRef<Path>, bytes: &[u8]) -> Result<(), StoreErr
 /// A unique temporary sibling path for `path`, of the form
 /// `.<filename>.tmp.<pid>.<counter>`, so concurrent writers never share a temp
 /// name.
-fn temp_sibling(path: &Path) -> PathBuf {
+pub(crate) fn temp_sibling(path: &Path) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();

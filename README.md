@@ -66,7 +66,7 @@ directory); `init`/`status` take a positional path.
 
 | Command | Description | Example |
 |---------|-------------|---------|
-| `omo workspace add <name> <dir>` | Register a working copy directory for an agent/user workspace. | `omo workspace add w1 ./wc` |
+| `omo workspace add <name> <dir> [--from <target>]` | Register a working copy directory for an agent/user workspace; `--from trunk` starts it on trunk's merged head (e.g. an imported git history). | `omo workspace add w1 ./wc --from trunk` |
 | `omo workspace list` | List all active registered workspaces and their working directories. | `omo workspace list` |
 | `omo workspace remove <name>` | Unregister a workspace. | `omo workspace remove w1` |
 | `omo stack [--workspace WS]` | View linear change stack; auto-snapshots working copy modifications into tree commits (P4). | `omo stack --workspace w1` |
@@ -128,7 +128,9 @@ directory); `init`/`status` take a positional path.
 | Command | Description | Example |
 |---------|-------------|---------|
 | `omo git verify <git-dir>` | Run the I9 round-trip gate over every loose object; prints per-type counts and `PASS`/`FAIL`. | `omo git verify path/.git` |
-| `omo git import <git-dir> [--repo DIR]` | Enforce the gate, walk the commit graph from refs, and import every reachable object (commits/tags/trees/blobs). | `omo git import path/.git` |
+| `omo git import <git-dir> [--repo DIR] [--trunk REF]` | Enforce the gate, walk the commit graph from refs, and import every reachable object (commits/tags/trees/blobs). Shallow clones import with their boundary as roots. Records each git ref as a `git/*` omo ref in the op log, saves the git ↔ omo id map, and seeds an empty `trunk` from `HEAD`. | `omo git import path/.git` |
+| `omo git id <git-oid> [--repo DIR]` | Print the omo id of an imported or bridged git object (a commit's is its root tree). | `omo git id 3cc9b85` |
+| `omo git bridge <git-dir> [--queue Q] [--branch B] [--author "N <e>"]` | Write omo landings into a git repo as commits on `omo/<queue>`, fast-forward only and incremental; then `git push`. | `omo git bridge . && git push origin omo/trunk:main` |
 | `omo git log <git-dir>` | Print the imported commit graph newest-first as `<short-oid> <subject>  (parents: …)`. | `omo git log path/.git` |
 | `omo git export <git-dir> <out-dir>` | Import then exact-mode export every object back out as loose objects; prints `exported N objects; round-trip vs source: PASS/FAIL`. | `omo git export path/.git out/` |
 

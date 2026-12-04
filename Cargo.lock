@@ -1826,6 +1826,7 @@ name = "omoplata-store"
 version = "0.1.0"
 dependencies = [
  "fs4",
+ "rustix",
  "sha2",
  "tempfile",
  "thiserror",

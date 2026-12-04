@@ -75,6 +75,9 @@ pub fn export_repo(import: &GitImport, out_dir: &Path) -> Result<GitExport, GitE
         objects += 1;
     }
 
+    // A shallow import exports as the same shallow repository (issue #30).
+    crate::shallow::write_shallow(out_dir, &import.shallow)?;
+
     let mut refs = 0usize;
     for (name, oid) in &import.refs {
         write_ref(out_dir, name, *oid)?;
@@ -165,6 +168,7 @@ mod tests {
             trees: 0,
             commits: 0,
             tags: 0,
+            shallow: std::collections::BTreeSet::new(),
         };
 
         // "Source" dir with the same loose object, written independently.

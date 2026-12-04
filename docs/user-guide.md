@@ -603,7 +603,9 @@ the remaining two are deliberate omissions, not pending work:
 | `git rebase` | `omo rebase <base> <mine> <onto>` | Never fails; overlaps carried as conflict values. |
 | *(rebase-as-recorded-value)* | `omo autorebase <base> <mine> <onto>` | Records the move on both time axes + change graph. |
 | `git fsck` (round-trip sense) | `omo git verify <git-dir>` | Runs the I9 round-trip gate over every object. |
-| `git fast-import` (ish) | `omo git import <git-dir>` | Walks the commit DAG behind the I9 gate. |
+| `git fast-import` (ish) | `omo git import <git-dir>` | Walks the commit DAG behind the I9 gate; records `git/*` refs and seeds `trunk`. Shallow clones work. |
+| `git rev-parse` (git → omo id) | `omo git id <git-oid>` | The omo id of an imported git object (a commit's is its root tree). |
+| `git commit` + `git push` of omo work | `omo git bridge <git-dir>` | Writes omo landings as git commits on `omo/trunk`; then `git push`. |
 | `git cat-file --batch` → objects | `omo git export <git-dir> <out>` | Writes a byte-identical git object dir. |
 | `git clone file://…` | `omo git fetch <repo>` | Real pkt-line / upload-pack over local transport. |
 | *(no analog)* | `omo defs <file.rs>` | Lists Rust definitions with line ranges. |
@@ -655,7 +657,13 @@ imported trees:   2
 imported blobs:   3
 refs walked:      2
 git -> omoplata mappings: 5
+…
 ```
+
+Import also records the history in the working model (refs, op log, a seeded
+`trunk`); the lines it prints for that are shown in
+[From import to a workspace, and back to git](#from-import-to-a-workspace-and-back-to-git)
+below.
 
 **Fetch over the wire protocol** (local transport). This speaks the real pkt-line
 + `upload-pack` conversation against a local `git upload-pack`, negotiates a full
@@ -673,6 +681,7 @@ imported tags:    0
 imported trees:   2
 imported blobs:   3
 git -> omoplata mappings: 5
+…
 ```
 
 **Get content back out — byte-identical.** Export reconstructs a real git object
@@ -707,6 +716,103 @@ tags:    0
 total:   7
 note: 1 packfile(s) decoded and included in the counts above
 round-trip gate: PASS
+```
+
+### From import to a workspace, and back to git
+
+Import is a migration, not just a copy: the imported history gets omo refs, op
+log entries and ids you can name, and an empty `trunk` starts at the imported
+tip. Start from a fresh two-commit repo:
+
+```console
+$ git -C src log --oneline
+3cc9b85 Update greeting and add license
+6bc217d Initial commit
+
+$ omo init omostore
+$ omo git import src/.git --repo omostore
+imported commits: 2
+imported tags:    0
+imported trees:   2
+imported blobs:   4
+refs walked:      2
+git -> omoplata mappings: 6
+op-log entries:   4
+id map entries:   8 (see `omo git id <git-oid>`)
+  git/HEAD sha256:de8757a06c3cb41bbda44b170ebc85877989ace14acf687808cbcbf83d301def (git 3cc9b85)
+  git/heads/main sha256:de8757a06c3cb41bbda44b170ebc85877989ace14acf687808cbcbf83d301def (git 3cc9b85)
+trunk: seeded from HEAD (git 3cc9b85); start a workspace on it with `omo workspace add <name> <dir> --from trunk`
+```
+
+Every git ref is now an omo ref under `git/` (see `omo ref list` and
+`omo op log`), and `trunk` is seeded: `reconciled/trunk` and the landed change
+`public/git-import` point at the imported tip. Pass `--trunk <branch>` to seed
+from something other than `HEAD`. The git → omo id map is plain text in
+`.omoplata/git/map`, and `omo git id` (or `omo cat`) takes a git oid or prefix:
+
+```console
+$ omo git id 3cc9b85 --repo omostore
+sha256:de8757a06c3cb41bbda44b170ebc85877989ace14acf687808cbcbf83d301def commit 3cc9b859f08f60f91d411c98cc18243c74fce6f6
+```
+
+**Start a workspace on the imported tip**, edit, and land as usual:
+
+```console
+$ omo workspace add dev ./dev --from trunk --repo omostore
+registered workspace dev at /…/dev (change ws/dev), started from trunk
+
+$ ls dev
+LICENSE
+README.md
+greeting.txt
+
+$ echo 'hello, omo' > dev/greeting.txt
+$ omo submit sub-1 --title "Greet omo" ws/dev --repo omostore
+submitted sub-1 "Greet omo" with 1 change(s) (approved)
+$ omo land sub-1 --repo omostore
+landed submission sub-1: Submission sub-1 landed in queue trunk
+reconciled/trunk: 3 file(s) merged clean, 0 carrying 0 conflict value(s)
+```
+
+**Bridge the landing back into git.** `omo git bridge` writes one git commit per
+new trunk state since the last run, parented on the commit trunk came from, and
+fast-forwards `omo/trunk` (or `--branch <name>`) in the git repository. File
+modes and unchanged directories are carried over from the parent commit. The
+commit subject is the submission title:
+
+```console
+$ omo git bridge src --repo omostore
+a5a6353 Greet omo  (omo sha256:d1a452a5c7dd)
+bridged 1 commit(s) to refs/heads/omo/trunk at a5a6353 (2 git object(s) written, 2 reused)
+
+$ git -C src log --oneline omo/trunk
+a5a6353 Greet omo
+3cc9b85 Update greeting and add license
+6bc217d Initial commit
+```
+
+Publish it with plain git (`git push origin omo/trunk:main`). Bridging is
+incremental (a second run with nothing new reports `up to date`), never moves a
+branch that changed in git, and refuses the branch checked out in a worktree.
+The author defaults to `GIT_AUTHOR_NAME`/`GIT_AUTHOR_EMAIL`; pass
+`--author "Name <email>"` to override.
+
+To keep going in both directions, merge `omo/trunk` in git and run
+`omo git import` again: trunk fast-forwards to the new git tip when it descends
+from the last bridged commit and omo has nothing unbridged. Otherwise import
+says why it left trunk alone.
+
+**Shallow clones** (`git clone --depth N`, the CI default) import too. Their
+boundary commits become roots, exactly as git treats them, and
+`omo git export` writes the same `shallow` file back:
+
+```console
+$ git clone -q --depth 1 file://$PWD/src shallow
+$ omo git import shallow --repo s2
+imported commits: 1
+…
+shallow boundary: 1 commit(s) imported as roots (their parents are not in this clone; `git fetch --unshallow` imports the full history)
+…
 ```
 
 ---
@@ -978,7 +1084,7 @@ what is not yet the real thing:
   definition must match the source queue's landed history); batch landing still
   refuses any pair touching a shared definition rather than checking whether
   their edits are line-disjoint (ADR-0009 future work).
-- **Git transport is read-only and local.** There is no `git push` / `receive-pack` (which requires packfile encoding), and no networked (http/ssh) socket transports. `omo git fetch` works over the local `file://` / path transport — a real pkt-line / upload-pack clone — and full packfile/delta decoding (`OFS_DELTA`/`REF_DELTA`) is supported across `omo git fetch`, `import`, `verify`, and `export`.
+- **Git transport is local, and the bridge writes into a local repo.** There is no `git push` / `receive-pack` (which requires packfile encoding), and no networked (http/ssh) git socket transports: `omo git bridge` writes commits into a local git repository and you push with git. The bridge does not write merge commits yet, so concurrent git-side and omo-side work must be merged in git. `omo git fetch` works over the local `file://` / path transport — a real pkt-line / upload-pack clone — and full packfile/delta decoding (`OFS_DELTA`/`REF_DELTA`) is supported across `omo git fetch`, `import`, `verify`, and `export`.
 - **Real embeddings need the network on first use.** The offline default is a
   deterministic hashing stand-in (fully reproducible, no download). The real
   `all-MiniLM-L6-v2` model requires `--features fastembed` and a one-time ~87 MB

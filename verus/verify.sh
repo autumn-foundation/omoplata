@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Machine-check the omoplata-algebra kernel invariants with Verus.
+# Machine-check the omoplata Verus models: the algebra kernel invariants and
+# the git round-trip state machines.
 #
 # This runs the Verus binary over the verified model in this directory and
 # exits non-zero if any theorem fails to verify. It is intentionally NOT part
@@ -24,11 +25,16 @@ if ! command -v "$VERUS_BIN" >/dev/null 2>&1 && [ ! -x "$VERUS_BIN" ]; then
   exit 127
 fi
 
-model="$here/omoplata_algebra_model.rs"
+models=(
+  "$here/omoplata_algebra_model.rs"     # I1b round-trip; I10 disjoint commutation
+  "$here/omoplata_git_bridge_model.rs"  # B1 batched publication; G1-G5 git bridge
+)
 echo "== verus $("$VERUS_BIN" --version 2>/dev/null | tr '\n' ' ')"
 echo "== z3   ${VERUS_Z3_PATH:-<bundled>}"
-echo "== checking $model"
 
-# --verify-root: this is a standalone file, not a crate.
-"$VERUS_BIN" "$model"
-echo "verus: all theorems verified (I1b round-trip; I10 disjoint commutation)"
+for model in "${models[@]}"; do
+  echo "== checking $model"
+  # --verify-root: each model is a standalone file, not a crate.
+  "$VERUS_BIN" "$model"
+done
+echo "verus: all theorems verified (I1b, I10; B1; G1-G5)"

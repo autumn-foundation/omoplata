@@ -6,9 +6,11 @@
 //! hash-agile [`ObjectId`] (SHA-256 in v1). Objects are stored as loose files
 //! (see `docs/adr/0002-loose-object-store.md`).
 
+mod batch;
 mod lock;
 mod object;
 
+pub use batch::{barrier, BatchStats, ObjectBatch};
 pub use lock::{atomic_write, RepoLock};
 pub use object::{
     Blob, EntryKind, HashAlg, Object, ObjectError, ObjectId, ObjectKind, Tree, TreeEntry,
@@ -190,6 +192,17 @@ impl Repository {
         fs::create_dir_all(&dir).map_err(io(&dir))?;
         atomic_write(&path, &object.serialize())?;
         Ok(id)
+    }
+
+    /// Start an [`ObjectBatch`]: many object writes behind one durability
+    /// barrier (ADR-0011).
+    ///
+    /// Use this instead of [`write_object`](Self::write_object) when writing
+    /// more than a handful of objects at once, such as a git import. Objects
+    /// become visible only when [`ObjectBatch::commit`] returns.
+    #[must_use]
+    pub fn batch(&self) -> ObjectBatch<'_> {
+        ObjectBatch::new(self)
     }
 
     /// Read and verify an object by its content address.

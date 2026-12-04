@@ -1,0 +1,729 @@
+//! The git ↔ omo working-model bridge (issues #32 and #34, ADR-0011).
+//!
+//! Import used to stop at the object store: the imported history had no refs,
+//! no op-log entries, and no omo id anyone could name, so no workspace could
+//! start from it (#32). Export could only echo the imported git objects, so
+//! work landed in omo never reached git (#34). This module closes both gaps on
+//! top of the working model:
+//!
+//! * [`record_import`] persists the git ↔ omo id map, records every imported
+//!   git ref as a `git/…` omo ref through the op log, and seeds an empty
+//!   `trunk` with the imported trunk tip (or fast-forwards a trunk that the
+//!   bridge last synchronized).
+//! * [`bridge`] turns each new state of `reconciled/<queue>` in the op log into
+//!   a git commit on a git branch (default `refs/heads/omo/<queue>`), parented
+//!   on the last bridged commit, and moves the branch only forward.
+//!
+//! The state that links the two directions lives in
+//! `.omoplata/git/bridge/<queue>.json` ([`BridgeState`]): the op-log sequence
+//! number, omo tree and git commit of the last point at which omo `trunk` and
+//! git agreed. The state machine is modeled and checked in
+//! `verus/omoplata_git_bridge_model.rs`.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::Context;
+use omoplata_git::{
+    check_branch_writable, commit_tree, is_ancestor, resolve_git_dir, update_branch,
+    write_git_commit, write_git_tree, GitImport, GitMap, GitObjectSource, GitOid, MapKind,
+    Signature, WriteStats,
+};
+use omoplata_identity::{CommitId, Submission};
+use omoplata_store::{ObjectId, Repository};
+use omoplata_work::{OpKind, OpLog, QueueRegistry};
+use serde::{Deserialize, Serialize};
+
+/// The change id under which an imported git trunk tip is recorded as landed
+/// (`public/git-import`), so `landed(trunk)` includes it.
+pub(crate) const IMPORT_CHANGE: &str = "git-import";
+
+/// Where omo `<queue>` and git last agreed, per queue.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BridgeState {
+    /// The queue this state belongs to.
+    pub queue: String,
+    /// The op-log sequence number of the last trunk state that is in git.
+    pub seq: Option<u64>,
+    /// That trunk state's omo tree id.
+    pub tree: Option<String>,
+    /// The git commit holding that tree.
+    pub commit: Option<String>,
+}
+
+impl BridgeState {
+    fn path(repo: &Repository, queue: &str) -> PathBuf {
+        repo.control_dir()
+            .join("git")
+            .join("bridge")
+            .join(format!("{}.json", queue.replace(['/', '\\'], "_")))
+    }
+
+    pub(crate) fn load(repo: &Repository, queue: &str) -> anyhow::Result<Self> {
+        let path = Self::path(repo, queue);
+        match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .with_context(|| format!("reading bridge state {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self {
+                queue: queue.to_owned(),
+                ..Self::default()
+            }),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    fn save(&self, repo: &Repository) -> anyhow::Result<()> {
+        let path = Self::path(repo, &self.queue);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        omoplata_store::atomic_write(&path, serde_json::to_string_pretty(self)?.as_bytes())?;
+        Ok(())
+    }
+
+    fn commit_oid(&self) -> anyhow::Result<Option<GitOid>> {
+        self.commit
+            .as_deref()
+            .map(GitOid::from_hex)
+            .transpose()
+            .context("bridge state names a malformed git commit")
+    }
+}
+
+/// The omo ref an imported git ref is recorded under: `HEAD` → `git/HEAD`,
+/// `refs/heads/main` → `git/heads/main`, `refs/tags/v1` → `git/tags/v1`.
+pub(crate) fn omo_ref_for_git(name: &str) -> String {
+    format!("git/{}", name.strip_prefix("refs/").unwrap_or(name))
+}
+
+/// What [`record_import`] did to `trunk`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TrunkOutcome {
+    /// Trunk was empty and now starts at the imported tip.
+    Seeded { git_ref: String, commit: GitOid },
+    /// Trunk still matched the last bridged point and moved forward to the
+    /// imported tip, which descends from it.
+    Advanced { git_ref: String, commit: GitOid },
+    /// Trunk already is the imported tip.
+    Unchanged,
+    /// Trunk was left alone, for the stated reason.
+    Kept(String),
+}
+
+/// What [`record_import`] recorded.
+#[derive(Debug, Clone)]
+pub(crate) struct ImportRecord {
+    /// `(omo ref, git ref, git oid, omo id)` for each imported ref.
+    pub refs: Vec<(String, String, GitOid, ObjectId)>,
+    /// How many op-log entries were appended.
+    pub ops: usize,
+    /// What happened to trunk.
+    pub trunk: TrunkOutcome,
+    /// Entries in the persisted id map after the merge.
+    pub map_entries: usize,
+}
+
+/// Seed the working model from an import (issue #32). See the module docs.
+///
+/// `trunk_ref` names the git ref whose tip becomes omo `trunk`: `HEAD`
+/// (default), a full ref name, or a branch name.
+pub(crate) fn record_import(
+    repo: &Repository,
+    import: &GitImport,
+    trunk_ref: &str,
+) -> anyhow::Result<ImportRecord> {
+    let map_path = GitMap::path_in(repo);
+    let mut map = GitMap::load(&map_path)?;
+    map.record_import(import)?;
+    map.save(&map_path)?;
+
+    let refs: Vec<(String, String, GitOid, ObjectId)> = import
+        .refs
+        .iter()
+        .filter_map(|(name, oid)| {
+            let omo = import.omo_id_of_commit(*oid)?.clone();
+            let commit = import.peel_to_commit(*oid)?;
+            Some((omo_ref_for_git(name), name.clone(), commit, omo))
+        })
+        .collect();
+    let trunk_pick = pick_trunk(import, trunk_ref);
+
+    let _guard = repo.lock()?;
+    let log_path = OpLog::path_in(repo);
+    let mut log = OpLog::load(&log_path)?;
+    let before = log.next_seq();
+    for (omo_ref, git_ref, commit, omo) in &refs {
+        let target = CommitId::new(omo.to_string());
+        if log.refs_now().get(omo_ref) != Some(&target) {
+            log.set_ref(
+                omo_ref.clone(),
+                Some(target),
+                Some(format!("git import {} ({git_ref})", commit.hex())),
+            );
+        }
+    }
+
+    let registry = QueueRegistry::load(QueueRegistry::path_in(repo))?;
+    let mut state = BridgeState::load(repo, "trunk")?;
+    let trunk = match trunk_pick {
+        None => TrunkOutcome::Kept(format!("no git ref named {trunk_ref} points at a commit")),
+        Some((git_ref, commit)) => {
+            let tree = import
+                .omo_id_of_commit(commit)
+                .context("imported trunk commit has no tree")?
+                .to_string();
+            let decision = decide_trunk(
+                &log.refs_now(),
+                &registry,
+                &state,
+                import,
+                &git_ref,
+                commit,
+                &tree,
+            )?;
+            match decision {
+                None => TrunkOutcome::Unchanged,
+                Some(kept @ TrunkOutcome::Kept(_)) => kept,
+                Some(moved) => {
+                    let note = format!("git import {} ({git_ref})", commit.hex());
+                    let target = CommitId::new(tree.clone());
+                    log.set_ref(
+                        omoplata_work::queue_ref(
+                            "trunk",
+                            &omoplata_identity::ChangeId::new(IMPORT_CHANGE),
+                        ),
+                        Some(target.clone()),
+                        Some(note.clone()),
+                    );
+                    let seq = log
+                        .set_ref("reconciled/trunk", Some(target), Some(note))
+                        .seq;
+                    state = BridgeState {
+                        queue: "trunk".to_owned(),
+                        seq: Some(seq),
+                        tree: Some(tree),
+                        commit: Some(commit.hex()),
+                    };
+                    moved
+                }
+            }
+        }
+    };
+    let ops = usize::try_from(log.next_seq() - before).unwrap_or(usize::MAX);
+    log.save(&log_path)?;
+    if matches!(
+        trunk,
+        TrunkOutcome::Seeded { .. } | TrunkOutcome::Advanced { .. }
+    ) {
+        state.save(repo)?;
+    }
+    Ok(ImportRecord {
+        refs,
+        ops,
+        trunk,
+        map_entries: map.len(),
+    })
+}
+
+/// Decide what an import does to trunk; `None` means trunk already is the
+/// imported tip.
+fn decide_trunk(
+    refs: &BTreeMap<String, CommitId>,
+    registry: &QueueRegistry,
+    state: &BridgeState,
+    import: &GitImport,
+    git_ref: &str,
+    commit: GitOid,
+    tree: &str,
+) -> anyhow::Result<Option<TrunkOutcome>> {
+    let current = refs.get("reconciled/trunk").map(ToString::to_string);
+    if current.is_none() && !trunk_has_landings(refs, registry) {
+        return Ok(Some(TrunkOutcome::Seeded {
+            git_ref: git_ref.to_owned(),
+            commit,
+        }));
+    }
+    if current.as_deref() == Some(tree) && state.commit.as_deref() == Some(commit.hex().as_str()) {
+        return Ok(None);
+    }
+    let fast_forward = current.is_some()
+        && current == state.tree
+        && state
+            .commit_oid()?
+            .is_some_and(|last| import.is_ancestor(last, commit));
+    Ok(Some(if fast_forward {
+        TrunkOutcome::Advanced {
+            git_ref: git_ref.to_owned(),
+            commit,
+        }
+    } else {
+        TrunkOutcome::Kept(
+            "trunk has omo landings that are not in git yet; run `omo git bridge` \
+             and merge the bridged branch in git before importing again"
+                .to_owned(),
+        )
+    }))
+}
+
+/// Choose the imported git ref that becomes trunk.
+fn pick_trunk(import: &GitImport, wanted: &str) -> Option<(String, GitOid)> {
+    let find = |name: &str| {
+        import
+            .refs
+            .iter()
+            .find(|(n, _)| n == name)
+            .and_then(|(n, oid)| Some((n.clone(), import.peel_to_commit(*oid)?)))
+    };
+    let mut candidates = vec![wanted.to_owned(), format!("refs/heads/{wanted}")];
+    if wanted == "HEAD" {
+        candidates.extend(["refs/heads/main".to_owned(), "refs/heads/master".to_owned()]);
+    }
+    candidates.iter().find_map(|c| find(c))
+}
+
+/// Whether trunk already has landed state other than an import seed.
+fn trunk_has_landings(refs: &BTreeMap<String, CommitId>, registry: &QueueRegistry) -> bool {
+    refs.keys().any(|name| {
+        let Some(rest) = name.strip_prefix("public/") else {
+            return false;
+        };
+        let owned_elsewhere = rest
+            .split_once('/')
+            .is_some_and(|(first, _)| registry.get(first).is_some());
+        !owned_elsewhere && rest != IMPORT_CHANGE
+    })
+}
+
+/// What one [`bridge`] run did.
+#[derive(Debug, Clone)]
+pub(crate) struct BridgeReport {
+    /// The git branch that was updated.
+    pub branch: String,
+    /// `(git commit, omo tree, subject)` for every commit written, oldest first.
+    pub commits: Vec<(GitOid, String, String)>,
+    /// Where the branch points now (None when nothing has been bridged and
+    /// trunk never came from git).
+    pub tip: Option<GitOid>,
+    /// Whether the branch moved in this run.
+    pub moved: bool,
+    /// Git objects written and reused.
+    pub stats: WriteStats,
+}
+
+/// Write omo-native landings on `queue` into the git repository at `git_path`
+/// as commits on `branch` (issue #34). See the module docs.
+pub(crate) fn bridge(
+    repo: &Repository,
+    git_path: &Path,
+    queue: &str,
+    branch: &str,
+    author: &Signature,
+) -> anyhow::Result<BridgeReport> {
+    let git_dir = resolve_git_dir(git_path)?;
+    let branch = if branch.starts_with("refs/") {
+        branch.to_owned()
+    } else {
+        format!("refs/heads/{branch}")
+    };
+    check_branch_writable(&git_dir, &branch)?;
+    // Hold the repository lock for the whole run, so no landing interleaves
+    // with the walk over the op log.
+    let _guard = repo.lock()?;
+    let log = OpLog::load(OpLog::path_in(repo))?;
+    let map_path = GitMap::path_in(repo);
+    let mut run = Run {
+        repo,
+        queue,
+        head_ref: format!("reconciled/{queue}"),
+        queues: registry_names(repo),
+        titles: submission_titles(repo),
+        author,
+        state: BridgeState::load(repo, queue)?,
+        map: GitMap::load(&map_path)?,
+        src: GitObjectSource::new(&git_dir),
+        stats: WriteStats::default(),
+        commits: Vec::new(),
+        landed: Vec::new(),
+        landed_subs: Vec::new(),
+    };
+    let start = run.state.seq.map_or(0, |s| s + 1);
+    for op in log.operations().iter().filter(|op| op.seq >= start) {
+        run.observe(&log, op)?;
+    }
+
+    run.map.save(&map_path)?;
+    queue.clone_into(&mut run.state.queue);
+    // Record the new agreement point before moving the branch: if the process
+    // dies in between, the branch lags at an ancestor and the next run moves it.
+    run.state.save(repo)?;
+    let tip = run.state.commit_oid()?;
+    let moved = match tip {
+        Some(tip) => sync_branch(&git_dir, &branch, tip, &mut run.src)?,
+        None => false,
+    };
+    Ok(BridgeReport {
+        branch,
+        commits: run.commits,
+        tip,
+        moved,
+        stats: run.stats,
+    })
+}
+
+/// One bridge run's working state.
+struct Run<'a> {
+    repo: &'a Repository,
+    queue: &'a str,
+    /// `reconciled/<queue>`.
+    head_ref: String,
+    /// Registered queue names, to attribute `public/…` refs.
+    queues: Vec<String>,
+    /// Submission titles by submission id and by change id.
+    titles: (BTreeMap<String, String>, BTreeMap<String, String>),
+    author: &'a Signature,
+    /// The agreement point, advanced as commits are written.
+    state: BridgeState,
+    map: GitMap,
+    src: GitObjectSource,
+    stats: WriteStats,
+    commits: Vec<(GitOid, String, String)>,
+    /// Changes and submissions landed since the last written commit.
+    landed: Vec<String>,
+    landed_subs: Vec<String>,
+}
+
+impl Run<'_> {
+    /// Fold one op-log entry into the run: note landings, and write a commit
+    /// when the queue's merged head moved to new content.
+    fn observe(&mut self, log: &OpLog, op: &omoplata_work::Operation) -> anyhow::Result<()> {
+        if let Some(change) = landed_change(&op.kind, self.queue, &self.queues) {
+            self.landed.push(change);
+            if let Some(sub) = op.note.as_deref().and_then(submission_of_note) {
+                if !self.landed_subs.contains(&sub) {
+                    self.landed_subs.push(sub);
+                }
+            }
+        }
+        let moves_head = match &op.kind {
+            OpKind::SetRef { name, .. } => name == &self.head_ref,
+            OpKind::Undo { .. } => true,
+            _ => false,
+        };
+        if !moves_head {
+            return Ok(());
+        }
+        let Some(tree) = log
+            .refs_at(op.seq)
+            .get(&self.head_ref)
+            .map(ToString::to_string)
+        else {
+            return Ok(());
+        };
+        if Some(&tree) == self.state.tree.as_ref() {
+            return Ok(());
+        }
+        self.emit(op.seq, tree)
+    }
+
+    /// Write the git tree (and, if it differs from the parent's, a commit) for
+    /// the merged-head state `tree` reached at op `seq`.
+    fn emit(&mut self, seq: u64, tree: String) -> anyhow::Result<()> {
+        let omo_tree: ObjectId = tree
+            .parse()
+            .map_err(|_| anyhow::anyhow!("{} at op #{seq} is not an object id", self.head_ref))?;
+        let parent = self.state.commit_oid()?;
+        let base = match parent {
+            Some(c) => commit_tree(&mut self.src, c)?,
+            None => None,
+        };
+        let git_tree = write_git_tree(
+            self.repo,
+            &omo_tree,
+            base,
+            &mut self.src,
+            &mut self.map,
+            &mut self.stats,
+        )?;
+        self.state.seq = Some(seq);
+        self.state.tree = Some(tree.clone());
+        if base != Some(git_tree) {
+            let names = Titles {
+                by_submission: &self.titles.0,
+                by_change: &self.titles.1,
+                submissions: &self.landed_subs,
+            };
+            let (subject, message) = commit_message(self.queue, &self.landed, &names, &tree, seq);
+            let parents: Vec<GitOid> = parent.into_iter().collect();
+            let commit = write_git_commit(
+                &mut self.src,
+                git_tree,
+                &parents,
+                self.author,
+                self.author,
+                &message,
+            )?;
+            self.map.insert(commit, MapKind::Commit, omo_tree)?;
+            self.commits.push((commit, tree, subject));
+            self.state.commit = Some(commit.hex());
+        }
+        // A state identical to the parent's (e.g. undo then redo) writes no
+        // commit; either way the landings so far are accounted for.
+        self.landed.clear();
+        self.landed_subs.clear();
+        Ok(())
+    }
+}
+
+/// Move `branch` to `tip` if it is absent or at an ancestor of `tip`.
+/// Returns whether it moved.
+fn sync_branch(
+    git_dir: &Path,
+    branch: &str,
+    tip: GitOid,
+    src: &mut GitObjectSource,
+) -> anyhow::Result<bool> {
+    let current = omoplata_git::read_refs(git_dir)?
+        .into_iter()
+        .find(|(name, _)| name == branch)
+        .map(|(_, oid)| oid);
+    match current {
+        Some(c) if c == tip => Ok(false),
+        Some(c) if !is_ancestor(src, c, tip)? => Err(omoplata_git::GitError::RefMoved {
+            name: branch.to_owned(),
+            expected: format!("an ancestor of {}", tip.hex()),
+            found: c.hex(),
+        }
+        .into()),
+        _ => {
+            update_branch(git_dir, branch, current, tip)?;
+            Ok(true)
+        }
+    }
+}
+
+/// The change a `SetRef public/…` op lands on `queue`, if it is one.
+fn landed_change(kind: &OpKind, queue: &str, queues: &[String]) -> Option<String> {
+    let OpKind::SetRef {
+        name, new: Some(_), ..
+    } = kind
+    else {
+        return None;
+    };
+    let rest = name.strip_prefix("public/")?;
+    let (owner, change) = match rest.split_once('/') {
+        Some((first, change)) if queues.iter().any(|q| q == first) => (first, change),
+        _ => ("trunk", rest),
+    };
+    (owner == queue && change != IMPORT_CHANGE).then(|| change.to_owned())
+}
+
+fn registry_names(repo: &Repository) -> Vec<String> {
+    QueueRegistry::load(QueueRegistry::path_in(repo))
+        .map(|r| r.queues().iter().map(|q| q.name.clone()).collect())
+        .unwrap_or_default()
+}
+
+/// The submission id in a landing note (`land change X via submission S`).
+fn submission_of_note(note: &str) -> Option<String> {
+    let rest = note.split_once(" via submission ")?.1;
+    rest.split_whitespace().next().map(ToOwned::to_owned)
+}
+
+/// Submission titles from `.omoplata/submissions/*.json`: by submission id,
+/// and by change id (for landings recorded before notes named the submission).
+fn submission_titles(repo: &Repository) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    let mut by_sub = BTreeMap::new();
+    let mut by_change = BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir(repo.control_dir().join("submissions")) else {
+        return (by_sub, by_change);
+    };
+    for entry in entries.flatten() {
+        let Ok(bytes) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        if let Ok(sub) = serde_json::from_slice::<Submission>(&bytes) {
+            for change in &sub.changes {
+                by_change.insert(change.to_string(), sub.title.clone());
+            }
+            by_sub.insert(sub.id.to_string(), sub.title.clone());
+        }
+    }
+    (by_sub, by_change)
+}
+
+/// Where a bridged commit's subject comes from.
+struct Titles<'a> {
+    by_submission: &'a BTreeMap<String, String>,
+    by_change: &'a BTreeMap<String, String>,
+    /// The submissions landed in this step, in landing order.
+    submissions: &'a [String],
+}
+
+/// `(subject, full message)` for a bridged trunk state.
+fn commit_message(
+    queue: &str,
+    landed: &[String],
+    titles: &Titles<'_>,
+    tree: &str,
+    seq: u64,
+) -> (String, String) {
+    let mut subjects: Vec<&str> = Vec::new();
+    let from_subs = titles
+        .submissions
+        .iter()
+        .filter_map(|s| titles.by_submission.get(s));
+    let from_changes = landed.iter().filter_map(|c| titles.by_change.get(c));
+    let found: Vec<&String> = if titles.submissions.is_empty() {
+        from_changes.collect()
+    } else {
+        from_subs.collect()
+    };
+    for title in found {
+        if !subjects.contains(&title.as_str()) {
+            subjects.push(title);
+        }
+    }
+    let subject = if !subjects.is_empty() {
+        subjects.join("; ")
+    } else if !landed.is_empty() {
+        format!("Land {} on {queue}", landed.join(", "))
+    } else {
+        format!("Update {queue} (omo op #{seq})")
+    };
+    let mut message = format!("{subject}\n\n");
+    if !landed.is_empty() {
+        message.push_str("Landed in omo queue ");
+        message.push_str(queue);
+        message.push_str(": ");
+        message.push_str(&landed.join(", "));
+        message.push_str("\n\n");
+    }
+    message.push_str("Omo-Tree: ");
+    message.push_str(tree);
+    message.push_str("\nOmo-Op: ");
+    message.push_str(&seq.to_string());
+    message.push('\n');
+    (subject, message)
+}
+
+/// The signature for bridged commits: `--author "Name <email>"`, else
+/// `GIT_AUTHOR_NAME`/`GIT_AUTHOR_EMAIL`, else `omo <omo@localhost>`. The time is
+/// `SOURCE_DATE_EPOCH` when set (reproducible output), else now, in UTC.
+pub(crate) fn signature(author: Option<&str>) -> anyhow::Result<Signature> {
+    let ident = match author {
+        Some(a) => {
+            let a = a.trim();
+            anyhow::ensure!(
+                a.contains('<') && a.ends_with('>'),
+                "--author must look like \"Name <email>\", got {a:?}"
+            );
+            a.to_owned()
+        }
+        None => match (
+            std::env::var("GIT_AUTHOR_NAME"),
+            std::env::var("GIT_AUTHOR_EMAIL"),
+        ) {
+            (Ok(name), Ok(email)) => format!("{name} <{email}>"),
+            _ => "omo <omo@localhost>".to_owned(),
+        },
+    };
+    let when = match std::env::var("SOURCE_DATE_EPOCH") {
+        Ok(v) => v
+            .parse::<i64>()
+            .context("SOURCE_DATE_EPOCH is not an integer")?,
+        Err(_) => std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX)),
+    };
+    Ok(Signature {
+        ident,
+        when,
+        tz: "+0000".to_owned(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_refs_map_under_git_prefix() {
+        assert_eq!(omo_ref_for_git("HEAD"), "git/HEAD");
+        assert_eq!(omo_ref_for_git("refs/heads/main"), "git/heads/main");
+        assert_eq!(omo_ref_for_git("refs/tags/v1.0"), "git/tags/v1.0");
+    }
+
+    #[test]
+    fn landed_change_reads_trunk_and_named_queues() {
+        let set = |name: &str| OpKind::SetRef {
+            name: name.to_owned(),
+            old: None,
+            new: Some(CommitId::new("sha256:00")),
+        };
+        let queues = vec!["release".to_owned()];
+        assert_eq!(
+            landed_change(&set("public/ws/a"), "trunk", &queues).as_deref(),
+            Some("ws/a")
+        );
+        assert_eq!(
+            landed_change(&set("public/release/x"), "trunk", &queues),
+            None
+        );
+        assert_eq!(
+            landed_change(&set("public/release/x"), "release", &queues).as_deref(),
+            Some("x")
+        );
+        assert_eq!(
+            landed_change(&set("public/git-import"), "trunk", &queues),
+            None
+        );
+        assert_eq!(landed_change(&set("ws/a"), "trunk", &queues), None);
+    }
+
+    #[test]
+    fn commit_message_prefers_submission_titles() {
+        let mut by_change = BTreeMap::new();
+        by_change.insert("ws/a".to_owned(), "Older title".to_owned());
+        let mut by_submission = BTreeMap::new();
+        by_submission.insert("s2".to_owned(), "Add pilot".to_owned());
+        let subs = vec!["s2".to_owned()];
+        let titles = Titles {
+            by_submission: &by_submission,
+            by_change: &by_change,
+            submissions: &subs,
+        };
+        let (subject, message) =
+            commit_message("trunk", &["ws/a".to_owned()], &titles, "sha256:ab", 7);
+        assert_eq!(subject, "Add pilot", "the landed submission wins");
+        assert!(message.contains("Omo-Tree: sha256:ab\nOmo-Op: 7\n"));
+        let legacy = Titles {
+            submissions: &[],
+            ..titles
+        };
+        let (subject, _) = commit_message("trunk", &["ws/a".to_owned()], &legacy, "t", 1);
+        assert_eq!(
+            subject, "Older title",
+            "notes without a submission fall back"
+        );
+        let (subject, _) = commit_message("trunk", &["ws/b".to_owned()], &legacy, "t", 1);
+        assert_eq!(subject, "Land ws/b on trunk");
+        let (subject, _) = commit_message("trunk", &[], &legacy, "t", 3);
+        assert_eq!(subject, "Update trunk (omo op #3)");
+    }
+
+    #[test]
+    fn submission_is_read_from_landing_notes() {
+        assert_eq!(
+            submission_of_note("land change ws/a via submission s1 (queue r)").as_deref(),
+            Some("s1")
+        );
+        assert_eq!(submission_of_note("land change ws/a"), None);
+    }
+
+    #[test]
+    fn author_flag_is_validated() {
+        assert!(signature(Some("Ada <ada@example.com>")).is_ok());
+        assert!(signature(Some("no email")).is_err());
+    }
+}

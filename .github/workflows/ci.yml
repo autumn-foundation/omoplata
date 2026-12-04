@@ -54,7 +54,8 @@ jobs:
 
   # R1b — Verus machine-checked algebra invariants (design doc §6).
   # This job builds the Verus toolchain from source and machine-checks the
-  # verified model in `verus/` (I1b diff round-trip; I10 disjoint commutation).
+  # verified models in `verus/` (I1b diff round-trip; I10 disjoint commutation;
+  # B1 batched object publication; G1-G5 git bridge, ADR-0011).
   #
   # It is DELIBERATELY isolated: no `needs:` and nothing `needs:` it, so a Verus
   # regression never gates build/test/dynamic-validation. It is also SLOW —
@@ -95,7 +96,7 @@ jobs:
           source ../tools/activate
           export PATH="$PWD/../tools/vargo/target/release:$PATH"
           vargo build --release
-      - name: Machine-check the algebra invariants (I1b, I10)
+      - name: Machine-check the Verus models (I1b, I10; B1; G1-G5)
         run: |
           set -euo pipefail
           VERUS_BIN="$RUNNER_TEMP/verus-src/source/target-verus/release/verus" \

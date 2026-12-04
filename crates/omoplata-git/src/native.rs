@@ -1,0 +1,470 @@
+//! Writing omo-native work into a git repository (issue #34).
+//!
+//! Exact-mode export ([`crate::export_repo`]) can only echo the git objects an
+//! import brought in. This module is the other half: it turns an omoplata tree
+//! that never existed in git (for example the reconciled trunk after a landing)
+//! into git blobs, trees and a commit, written as loose objects into a real git
+//! directory, and moves a branch to it with a compare-and-swap.
+//!
+//! ## Modes and reuse
+//! An omoplata tree records only blob-or-tree per entry, so it cannot say
+//! whether a file was executable or a symlink. Conversion therefore takes a
+//! **base** git tree (the parent commit's tree): a path that exists in the base
+//! keeps the base's mode, and a subtree whose omoplata id equals the base
+//! subtree's mapped id is reused by git oid without being rewritten. New paths
+//! get mode `100644`. For an unchanged subtree the output is the original git
+//! tree, bit for bit.
+//!
+//! ## Branch updates
+//! [`update_branch`] only moves a branch from the value the caller expects, and
+//! refuses to move the branch checked out in a non-bare repository, where it
+//! would leave git's index and working tree out of step (git's own
+//! `receive.denyCurrentBranch` rule).
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use omoplata_store::{EntryKind, Object, ObjectId, Repository};
+
+use crate::error::GitError;
+use crate::loose::{loose_path, read_loose, write_loose};
+use crate::map::{GitMap, MapKind};
+use crate::object::{oid, GitCommit, GitObject, GitOid, GitTreeEntry};
+use crate::pack::read_all_packs;
+
+/// Reads git objects from a git directory: loose objects on demand, packed
+/// objects decoded once on the first miss.
+#[derive(Debug)]
+pub struct GitObjectSource {
+    git_dir: PathBuf,
+    packed: Option<HashMap<GitOid, GitObject>>,
+}
+
+impl GitObjectSource {
+    /// A reader over the git directory `git_dir`.
+    #[must_use]
+    pub fn new(git_dir: &Path) -> Self {
+        Self {
+            git_dir: git_dir.to_path_buf(),
+            packed: None,
+        }
+    }
+
+    /// The objects directory, `<git-dir>/objects`.
+    #[must_use]
+    pub fn objects_dir(&self) -> PathBuf {
+        self.git_dir.join("objects")
+    }
+
+    /// Whether `oid` is present, loose or packed.
+    ///
+    /// # Errors
+    /// Propagates pack decoding errors.
+    pub fn contains(&mut self, oid: GitOid) -> Result<bool, GitError> {
+        Ok(self.get(oid)?.is_some())
+    }
+
+    /// Read `oid`, or `None` if the repository does not have it.
+    ///
+    /// # Errors
+    /// Propagates loose-object or pack decoding errors.
+    pub fn get(&mut self, oid: GitOid) -> Result<Option<GitObject>, GitError> {
+        let path = loose_path(&self.objects_dir(), &oid);
+        if path.is_file() {
+            return read_loose(&path).map(|(_, object)| Some(object));
+        }
+        if self.packed.is_none() {
+            self.packed = Some(read_all_packs(&self.git_dir)?.into_iter().collect());
+        }
+        Ok(self.packed.as_ref().and_then(|p| p.get(&oid)).cloned())
+    }
+}
+
+/// Whether `ancestor` is `descendant` or one of its ancestors in `src`'s
+/// repository. Walks parent links; a parent the repository does not have (a
+/// shallow boundary) ends that path.
+///
+/// # Errors
+/// Propagates object read errors.
+pub fn is_ancestor(
+    src: &mut GitObjectSource,
+    ancestor: GitOid,
+    descendant: GitOid,
+) -> Result<bool, GitError> {
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![descendant];
+    while let Some(oid) = stack.pop() {
+        if oid == ancestor {
+            return Ok(true);
+        }
+        if !seen.insert(oid) {
+            continue;
+        }
+        if let Some(GitObject::Commit(commit)) = src.get(oid)? {
+            stack.extend(commit.parents.iter().copied());
+        }
+    }
+    Ok(false)
+}
+
+/// The root tree of commit `commit` in `src`'s repository, if it is a commit.
+///
+/// # Errors
+/// Propagates object read errors.
+pub fn commit_tree(src: &mut GitObjectSource, commit: GitOid) -> Result<Option<GitOid>, GitError> {
+    Ok(match src.get(commit)? {
+        Some(GitObject::Commit(c)) => Some(c.tree),
+        _ => None,
+    })
+}
+
+/// Who and when, for a commit's `author` and `committer` lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signature {
+    /// `Name <email>`.
+    pub ident: String,
+    /// Seconds since the Unix epoch.
+    pub when: i64,
+    /// Timezone offset as git writes it, e.g. `+0000`.
+    pub tz: String,
+}
+
+impl Signature {
+    fn line(&self) -> String {
+        format!("{} {} {}", self.ident, self.when, self.tz)
+    }
+}
+
+/// Counts of what a conversion wrote.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WriteStats {
+    /// Loose objects newly written.
+    pub written: usize,
+    /// Subtrees and blobs reused from the base tree without rewriting.
+    pub reused: usize,
+}
+
+/// Convert the omoplata tree `tree` into a git tree inside `src`'s repository,
+/// returning its git oid.
+///
+/// `base` is the git tree to inherit modes and unchanged subtrees from (the
+/// parent commit's tree), if any. Every git object written is recorded in
+/// `map`, so later runs can reuse it.
+///
+/// # Errors
+/// [`GitError::Store`] if an omoplata object cannot be read, or an I/O or
+/// decode error from the git side.
+pub fn write_git_tree(
+    repo: &Repository,
+    tree: &ObjectId,
+    base: Option<GitOid>,
+    src: &mut GitObjectSource,
+    map: &mut GitMap,
+    stats: &mut WriteStats,
+) -> Result<GitOid, GitError> {
+    // Fast path: the base tree is already this exact omoplata tree.
+    if let Some(base_oid) = base {
+        if map.get(&base_oid).is_some_and(|e| &e.omo == tree) {
+            stats.reused += 1;
+            return Ok(base_oid);
+        }
+    }
+    let Object::Tree(omo_tree) = repo.read_object(tree)? else {
+        return Err(GitError::Decode("expected an omoplata tree"));
+    };
+    let base_entries: HashMap<String, GitTreeEntry> = match base {
+        Some(base_oid) => match src.get(base_oid)? {
+            Some(GitObject::Tree(entries)) => {
+                entries.into_iter().map(|e| (e.name.clone(), e)).collect()
+            }
+            _ => HashMap::new(),
+        },
+        None => HashMap::new(),
+    };
+
+    let mut entries = Vec::with_capacity(omo_tree.entries().len());
+    for entry in omo_tree.entries() {
+        let prior = base_entries.get(&entry.name);
+        let (mode, child) = match entry.kind {
+            EntryKind::Tree => {
+                let base_sub = prior
+                    .filter(|p| is_tree_mode(&p.mode))
+                    .map(|p| GitOid::from_bytes(p.oid));
+                let child = write_git_tree(repo, &entry.id, base_sub, src, map, stats)?;
+                ("40000".to_owned(), child)
+            }
+            EntryKind::Blob => {
+                let prior_blob = prior.filter(|p| !is_tree_mode(&p.mode));
+                let mode = prior_blob.map_or_else(|| "100644".to_owned(), |p| p.mode.clone());
+                let reuse = prior_blob
+                    .map(|p| GitOid::from_bytes(p.oid))
+                    .filter(|g| map.get(g).is_some_and(|e| e.omo == entry.id));
+                let child = if let Some(git) = reuse {
+                    stats.reused += 1;
+                    git
+                } else {
+                    write_git_blob(repo, &entry.id, src, map, stats)?
+                };
+                (mode, child)
+            }
+        };
+        entries.push(GitTreeEntry {
+            mode,
+            name: entry.name.clone(),
+            oid: *child.as_bytes(),
+        });
+    }
+    // Git orders tree entries by name, comparing a subtree as if its name
+    // ended in `/`.
+    entries.sort_by_key(git_sort_key);
+    let object = GitObject::Tree(entries);
+    let git = write_if_absent(src, &object, stats)?;
+    map.insert(git, MapKind::Tree, tree.clone())?;
+    Ok(git)
+}
+
+fn write_git_blob(
+    repo: &Repository,
+    id: &ObjectId,
+    src: &mut GitObjectSource,
+    map: &mut GitMap,
+    stats: &mut WriteStats,
+) -> Result<GitOid, GitError> {
+    let Object::Blob(blob) = repo.read_object(id)? else {
+        return Err(GitError::Decode("expected an omoplata blob"));
+    };
+    let object = GitObject::Blob(blob.bytes().to_vec());
+    let git = write_if_absent(src, &object, stats)?;
+    map.insert(git, MapKind::Blob, id.clone())?;
+    Ok(git)
+}
+
+/// Write `object` as a loose object unless the repository already has it.
+fn write_if_absent(
+    src: &mut GitObjectSource,
+    object: &GitObject,
+    stats: &mut WriteStats,
+) -> Result<GitOid, GitError> {
+    let git = oid(object);
+    if !src.contains(git)? {
+        write_loose(&src.objects_dir(), object)?;
+        stats.written += 1;
+    }
+    Ok(git)
+}
+
+fn is_tree_mode(mode: &str) -> bool {
+    mode == "40000" || mode == "040000"
+}
+
+fn git_sort_key(entry: &GitTreeEntry) -> Vec<u8> {
+    let mut key = entry.name.as_bytes().to_vec();
+    if is_tree_mode(&entry.mode) {
+        key.push(b'/');
+    }
+    key
+}
+
+/// Write a git commit object for `tree` with `parents` into `src`'s repository.
+///
+/// # Errors
+/// An I/O or encoding error from writing the loose object.
+pub fn write_git_commit(
+    src: &mut GitObjectSource,
+    tree: GitOid,
+    parents: &[GitOid],
+    author: &Signature,
+    committer: &Signature,
+    message: &str,
+) -> Result<GitOid, GitError> {
+    // Writing to a String cannot fail.
+    let mut body = format!("tree {}\n", tree.hex());
+    for parent in parents {
+        let _ = writeln!(body, "parent {}", parent.hex());
+    }
+    let _ = writeln!(body, "author {}", author.line());
+    let _ = writeln!(body, "committer {}", committer.line());
+    body.push('\n');
+    body.push_str(message);
+    if !message.ends_with('\n') {
+        body.push('\n');
+    }
+    let commit = GitCommit::parse(body.as_bytes())?;
+    let mut stats = WriteStats::default();
+    write_if_absent(src, &GitObject::Commit(commit), &mut stats)
+}
+
+/// Move the branch `branch` (e.g. `refs/heads/omo/trunk`) in `git_dir` to
+/// `new`, but only if it currently points at `expected` (`None`: the branch
+/// must not exist yet).
+///
+/// # Errors
+/// [`GitError::RefMoved`] if the branch is not at `expected`;
+/// [`GitError::CheckedOutBranch`] if `branch` is checked out in the worktree
+/// of a non-bare repository; [`GitError::Io`] on a write failure.
+pub fn update_branch(
+    git_dir: &Path,
+    branch: &str,
+    expected: Option<GitOid>,
+    new: GitOid,
+) -> Result<(), GitError> {
+    check_branch_writable(git_dir, branch)?;
+    let current = crate::refs::read_refs(git_dir)?
+        .into_iter()
+        .find(|(name, _)| name == branch)
+        .map(|(_, oid)| oid);
+    if current != expected {
+        return Err(GitError::RefMoved {
+            name: branch.to_owned(),
+            expected: expected.map_or_else(|| "(absent)".to_owned(), |o| o.hex()),
+            found: current.map_or_else(|| "(absent)".to_owned(), |o| o.hex()),
+        });
+    }
+    let mut path = git_dir.to_path_buf();
+    for comp in branch.split('/') {
+        path.push(comp);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|source| GitError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    omoplata_store::atomic_write(&path, format!("{}\n", new.hex()).as_bytes())?;
+    Ok(())
+}
+
+/// Check, before writing anything, that `branch` is a branch the bridge may
+/// move: under `refs/heads/`, and not the branch checked out in a worktree.
+///
+/// # Errors
+/// [`GitError::BadRef`] or [`GitError::CheckedOutBranch`].
+pub fn check_branch_writable(git_dir: &Path, branch: &str) -> Result<(), GitError> {
+    if !branch.starts_with("refs/heads/") || branch.contains("..") {
+        return Err(GitError::BadRef {
+            name: branch.to_owned(),
+            reason: "bridge branches must be under refs/heads/",
+        });
+    }
+    if checked_out_branch(git_dir).as_deref() == Some(branch) && is_non_bare(git_dir) {
+        return Err(GitError::CheckedOutBranch(branch.to_owned()));
+    }
+    Ok(())
+}
+
+/// The branch `HEAD` names symbolically, if any.
+#[must_use]
+pub fn checked_out_branch(git_dir: &Path) -> Option<String> {
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    head.trim()
+        .strip_prefix("ref:")
+        .map(|target| target.trim().to_owned())
+}
+
+/// Whether `git_dir` belongs to a worktree (it is named `.git`, or its config
+/// says `bare = false`).
+fn is_non_bare(git_dir: &Path) -> bool {
+    if git_dir.file_name().is_some_and(|n| n == ".git") {
+        return true;
+    }
+    std::fs::read_to_string(git_dir.join("config")).is_ok_and(|config| {
+        config
+            .lines()
+            .map(|l| l.split_whitespace().collect::<String>())
+            .any(|l| l == "bare=false")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use omoplata_store::{Blob, Tree};
+
+    fn repo_with_tree(files: &[(&str, &[u8])]) -> (tempfile::TempDir, Repository, ObjectId) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path().join("omo")).unwrap();
+        let mut tree = Tree::new();
+        for (name, bytes) in files {
+            let id = repo
+                .write_object(&Object::Blob(Blob::new(bytes.to_vec())))
+                .unwrap();
+            tree.insert(*name, EntryKind::Blob, id).unwrap();
+        }
+        let id = repo.write_object(&Object::Tree(tree)).unwrap();
+        (dir, repo, id)
+    }
+
+    #[test]
+    fn new_tree_gets_regular_modes_and_git_order() {
+        let (dir, repo, tree) = repo_with_tree(&[("b.txt", b"b"), ("a.txt", b"a")]);
+        let git_dir = dir.path().join("git");
+        std::fs::create_dir_all(git_dir.join("objects")).unwrap();
+        let mut src = GitObjectSource::new(&git_dir);
+        let mut map = GitMap::default();
+        let mut stats = WriteStats::default();
+        let git = write_git_tree(&repo, &tree, None, &mut src, &mut map, &mut stats).unwrap();
+        let Some(GitObject::Tree(entries)) = src.get(git).unwrap() else {
+            panic!("tree not written");
+        };
+        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["a.txt", "b.txt"]);
+        assert!(entries.iter().all(|e| e.mode == "100644"));
+        assert_eq!(stats.written, 3);
+        assert_eq!(map.get(&git).unwrap().omo, tree);
+    }
+
+    #[test]
+    fn sort_key_puts_trees_after_same_prefix_files() {
+        let file = GitTreeEntry {
+            mode: "100644".into(),
+            name: "a.b".into(),
+            oid: [0; 20],
+        };
+        let dir = GitTreeEntry {
+            mode: "40000".into(),
+            name: "a".into(),
+            oid: [0; 20],
+        };
+        // git orders `a.b` before the tree `a` (compared as `a/`).
+        assert!(git_sort_key(&file) < git_sort_key(&dir));
+    }
+
+    #[test]
+    fn update_branch_is_compare_and_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = dir.path().join("bare.git");
+        std::fs::create_dir_all(git_dir.join("refs").join("heads")).unwrap();
+        std::fs::create_dir_all(git_dir.join("objects")).unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let a = GitOid::from_bytes([1; 20]);
+        let b = GitOid::from_bytes([2; 20]);
+        update_branch(&git_dir, "refs/heads/omo/trunk", None, a).unwrap();
+        assert!(matches!(
+            update_branch(&git_dir, "refs/heads/omo/trunk", None, b),
+            Err(GitError::RefMoved { .. })
+        ));
+        update_branch(&git_dir, "refs/heads/omo/trunk", Some(a), b).unwrap();
+        assert!(matches!(
+            update_branch(&git_dir, "HEAD", Some(b), a),
+            Err(GitError::BadRef { .. })
+        ));
+    }
+
+    #[test]
+    fn checked_out_branch_of_a_worktree_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = dir.path().join(".git");
+        std::fs::create_dir_all(git_dir.join("refs").join("heads")).unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(matches!(
+            update_branch(
+                &git_dir,
+                "refs/heads/main",
+                None,
+                GitOid::from_bytes([1; 20])
+            ),
+            Err(GitError::CheckedOutBranch(_))
+        ));
+    }
+}
