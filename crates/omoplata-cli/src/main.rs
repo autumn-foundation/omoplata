@@ -1367,7 +1367,14 @@ fn cmd_land(repo: Option<PathBuf>, ids: Vec<String>, queue: String) -> anyhow::R
     // *structurally* — sharper than the definition-support batch check: two
     // line-disjoint edits to one definition merge, incompatible ones become
     // conflict values (§5.4) instead of refusing the batch.
-    let rec = reconcile_core(&repo, &registry, &log, &policy, &subs)?;
+    let rec = reconcile_core(
+        &repo,
+        &registry,
+        &log,
+        &policy,
+        &subs,
+        &std::collections::BTreeMap::new(),
+    )?;
     if rec.carried > 0 && !policy.allow_carried {
         anyhow::bail!(
             "queue {} refuses carried conflict values ({} after reconciling the landing); \
@@ -1475,6 +1482,7 @@ fn reconcile_core(
     log: &OpLog,
     policy: &QueuePolicy,
     subs: &[Submission],
+    base_queues: &std::collections::BTreeMap<ChangeId, String>,
 ) -> anyhow::Result<Reconciliation> {
     let scratch = repo
         .control_dir()
@@ -1525,13 +1533,16 @@ fn reconcile_core(
 
                 // The change's true base: the queue's landed state as of its
                 // first snapshot (its authoring time). Falls back to the current
-                // head for a change with no recorded commit.
+                // head for a change with no recorded commit. A backport names
+                // the *source* queue it was authored against instead, so the
+                // three-way is a cherry-pick onto the target head (#36).
+                let base_queue = base_queues.get(change_id).unwrap_or(&policy.name);
                 let base = match change_first_commit_seq(log, change_id) {
                     Some(seq) => materialize_trunk(
                         repo,
                         registry,
                         &log.refs_at(seq),
-                        &policy.name,
+                        base_queue,
                         &scratch.join(format!("base-{change_seq}")),
                     )?,
                     None => acc.clone(),
@@ -1565,14 +1576,12 @@ fn reconcile_core(
         }
         let tip = omoplata_work::snapshot(repo, &base_dir)?;
 
-        let mut carried = 0usize;
-        for (path, text) in &acc {
-            if path.ends_with(".rs") {
-                if let Some(values) = omoplata_drivers::rust::conflict_values(text) {
-                    carried += values.len();
-                }
-            }
-        }
+        // Every file type counts (#36): a line-driver conflict in a `.txt`
+        // is as much a carried value as a structural one in a `.rs`.
+        let carried: usize = acc
+            .iter()
+            .map(|(path, text)| omoplata_drivers::carried_value_count(path, text))
+            .sum();
         Ok(Reconciliation {
             tip,
             files: acc.len(),
@@ -1659,7 +1668,14 @@ fn cmd_reconcile(repo: Option<PathBuf>, ids: Vec<String>, queue: String) -> anyh
         .collect::<anyhow::Result<_>>()?;
 
     let log = OpLog::load(oplog_path(&repo))?;
-    let rec = reconcile_core(&repo, &registry, &log, &policy, &subs)?;
+    let rec = reconcile_core(
+        &repo,
+        &registry,
+        &log,
+        &policy,
+        &subs,
+        &std::collections::BTreeMap::new(),
+    )?;
 
     // A strict queue keeps no carried values; a permissive one does (§5.4).
     if rec.carried > 0 && !policy.allow_carried {
@@ -1741,6 +1757,8 @@ fn cmd_backport(repo: Option<PathBuf>, id: String, to: String) -> anyhow::Result
     let mut cg = ChangeGraph::new();
     let mut tips: Vec<ObjectId> = Vec::new();
     let mut certificates: Vec<ApprovalCertificate> = Vec::new();
+    let mut source_queues: std::collections::BTreeMap<ChangeId, String> =
+        std::collections::BTreeMap::new();
     for change_id in &sub.changes {
         let tip = refs.get(change_id.as_str()).ok_or_else(|| {
             anyhow::anyhow!("change {change_id} has no snapshot; nothing to backport")
@@ -1751,6 +1769,7 @@ fn cmd_backport(repo: Option<PathBuf>, id: String, to: String) -> anyhow::Result
                  backport carries an existing landing's approval forward"
             );
         };
+        source_queues.insert(change_id.clone(), source_queue.clone());
         let proof_witness = if &landed_tip == tip {
             format!(
                 "identity: content byte-identical to the tip reviewed and landed in {source_queue}"
@@ -1805,7 +1824,6 @@ fn cmd_backport(repo: Option<PathBuf>, id: String, to: String) -> anyhow::Result
     for cert in &certificates {
         sub.add_certificate(cert.clone());
     }
-    save_submission(&repo, &sub)?;
 
     let sub_tips = vec![(sub.id.clone(), tips)];
     let batch = observe_batch_gates(&repo, &registry, &refs, &policy.name, &sub_tips, &policy)?;
@@ -1820,9 +1838,36 @@ fn cmd_backport(repo: Option<PathBuf>, id: String, to: String) -> anyhow::Result
         }
     }
 
+    // A backport is a way into the target queue like any landing (#36): fold
+    // it onto the target's merged trunk as a cherry-pick (base = the source
+    // queue as the change was authored against it), refuse on a strict queue
+    // if that would leave conflict values, and advance `reconciled/<to>`.
+    let rec = reconcile_core(
+        &repo,
+        &registry,
+        &log,
+        &policy,
+        std::slice::from_ref(&sub),
+        &source_queues,
+    )?;
+    if rec.carried > 0 && !policy.allow_carried {
+        anyhow::bail!(
+            "queue {} refuses carried conflict values ({} after reconciling the backport); \
+             backport to a permissive queue or resolve the conflicting definition(s) first: {}",
+            policy.name,
+            rec.carried,
+            rec.conflicted.join(", ")
+        );
+    }
+
     let result = OpLog::mutate_locked(&repo, |op_log| {
-        land_submission_in_queue(&sub, &policy, &gates, &mut cg, op_log)
+        let landed = land_submission_in_queue(&sub, &policy, &gates, &mut cg, op_log)?;
+        write_reconciled_head(op_log, &policy.name, &rec.tip);
+        Ok(landed)
     })?;
+    // Persist the certificates only once the backport has landed, so a refused
+    // backport mutates nothing.
+    save_submission(&repo, &sub)?;
     let commutation = certificates
         .iter()
         .filter(|c| !c.proof_witness.starts_with("identity"))
@@ -1830,10 +1875,12 @@ fn cmd_backport(repo: Option<PathBuf>, id: String, to: String) -> anyhow::Result
     let identity = certificates.len() - commutation;
     println!(
         "backported {}: {} (approval by {reviewer} carried forward under {} certificate(s): \
-         {identity} identity, {commutation} commutation)",
+         {identity} identity, {commutation} commutation); reconciled/{} advanced to {}",
         result.submission_id,
         result.message,
-        certificates.len()
+        certificates.len(),
+        policy.name,
+        rec.tip
     );
     for cert in &certificates {
         eprintln!("  {}: {}", cert.change_id, cert.proof_witness);
@@ -2103,16 +2150,14 @@ fn observe_batch_gates(
 
         // 3. Carried values and validation over the submission content only
         //    (not the base overlay).
+        //    Every file type counts (#36), not only Rust; non-UTF-8 files
+        //    cannot hold text markers and are skipped.
         let mut carried_values = 0usize;
         for file in files_under(&content_dir) {
-            if !file.extension().is_some_and(|e| e == "rs") {
+            let Ok(text) = std::fs::read_to_string(&file) else {
                 continue;
-            }
-            let text = std::fs::read_to_string(&file)
-                .with_context(|| format!("reading {}", file.display()))?;
-            let values = omoplata_drivers::rust::conflict_values(&text)
-                .with_context(|| format!("{}: malformed conflict markers", file.display()))?;
-            carried_values += values.len();
+            };
+            carried_values += omoplata_drivers::carried_value_count(&file.to_string_lossy(), &text);
         }
 
         let validated = match &policy.validate {
@@ -2637,6 +2682,7 @@ fn land_pushed(
         &log,
         &policy,
         std::slice::from_ref(submission),
+        &std::collections::BTreeMap::new(),
     )?;
     if rec.carried > 0 && !policy.allow_carried {
         anyhow::bail!(
