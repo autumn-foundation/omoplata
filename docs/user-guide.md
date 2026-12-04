@@ -213,6 +213,24 @@ Note the two postures: the implicit `trunk` queue is permissive about carried
 conflict values — the fleet keeps landing while a conflict awaits resolution —
 while registered queues default strict, which is what a release line wants.
 
+**When does a strict queue refuse?** Whenever the queue would end up *holding*
+a conflict value, however it would get there. Two paths are checked on every
+way content enters a queue (`omo land`, `omo push`, `omo backport`):
+
+* **produced** — folding the landing onto the queue's *own* merged trunk
+  (`reconciled/<queue>`) yields a conflict value;
+* **arriving** — the submission's content already contains one.
+
+Both apply to every file type: a line-driver conflict in a `.txt` or `.toml`
+counts exactly like a structural one in a `.rs`. Carrying is judged against the
+*target queue's* base, so content that carries on `trunk` (because a competing
+edit landed there) can land **clean** on a release line that never received
+that competing edit; it is refused there only once the competing edit has been
+landed or backported onto that line too. A backport folds the change onto the
+target as a cherry-pick (base = the source queue as the change was authored
+against it), refuses if that leaves values on a strict queue, and advances
+`reconciled/<target>`.
+
 A release landing gates on approval, then P9 validation of the submission's
 **stored** content (materialized from the object store, not the working copy):
 
