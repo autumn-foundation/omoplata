@@ -1768,12 +1768,12 @@ fn reconcile_same_definition_carries_conflict_values_not_refused() {
     submit_shared(root, "b", "fn foo() -> i32 {\n    999\n}\n", "sub-b");
 
     // git would reject the second as a non-fast-forward; omoplata reconciles it,
-    // carrying the conflict as a value (exit 2, landable) rather than refusing.
+    // carrying the conflict as a value (exit 3, landable) rather than refusing.
     omo()
         .args(["reconcile", "sub-a", "sub-b", "--repo"])
         .arg(root)
         .assert()
-        .code(2)
+        .code(3)
         .stdout(predicate::str::contains("1 conflict value(s)"))
         .stdout(predicate::str::contains("conflict values in shared.rs"));
 }

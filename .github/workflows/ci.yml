@@ -95,7 +95,7 @@ jobs:
           source ../tools/activate
           export PATH="$PWD/../tools/vargo/target/release:$PATH"
           vargo build --release
-      - name: Machine-check the algebra invariants (I1b, I10)
+      - name: Machine-check the algebra (I1b, I10) and resolution (R1-R4) invariants
         run: |
           set -euo pipefail
           VERUS_BIN="$RUNNER_TEMP/verus-src/source/target-verus/release/verus" \

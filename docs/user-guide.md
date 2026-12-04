@@ -614,7 +614,7 @@ the remaining two are deliberate omissions, not pending work:
 | `git merge` | `omo merge <base> <left> <right>` | Three-way line merge; conflicts become values, exit non-zero. |
 | `git merge-file` | `omo merge-file <base> <left> <right>` | Tier-2 structural merge by extension, then kernel-checked (§6). |
 | `git update-ref` | `omo ref set <name> <commit>` | Appends a `SetRef` op to the log. |
-| `git show-ref` | `omo ref list` | Lists refs as `name commit`. |
+| `git show-ref` | `omo ref list` | Lists refs as `name commit` (`(no refs)` on stderr when empty). |
 | `git reflog` | `omo op log` | Bi-temporal op log, newest first (§6). |
 | *(no clean analog)* | `omo op undo` | True inverse of the last op; not just a pointer you read. |
 | `git rev-list` / set ops | `omo revset '<expr>'` | `a & b`, `a \| b`, `~a`, `all()`, `heads()`, `draft()`, `public()`. |
@@ -627,6 +627,8 @@ the remaining two are deliberate omissions, not pending work:
 | *(no analog)* | `omo defs <file.rs>` | Lists Rust definitions with line ranges. |
 | *(git: delete+add)* | `omo track <old.rs> <new.rs>` | Definition-level identity across versions (renames). |
 | *(no analog)* | `omo admit <base> <left> <right>` | Direct kernel admission with a commutation witness. |
+| `git diff --name-only --diff-filter=U` | `omo conflicts --repo .` | Carried conflict values in the landed queue heads; exit 3 if any, `--json` for scripts. |
+| `git mergetool` / `git checkout --ours/--theirs` | `omo resolve show/apply` | Base/onto/mine for one definition; `apply --take onto\|mine` or `--with <file>` records, lands and verifies the resolution. |
 | *(no analog)* | `omo dup <files…>` | Flags likely duplicate definitions across files. |
 | *(no analog)* | `omo similar <query> <files…>` | Semantic ranking of definitions by a query. |
 
@@ -760,6 +762,67 @@ rebase: 1 conflict(s) carried
 
 The markers are a *rendering* of the conflict value; the structured conflict is
 the source of truth and travels with the change until someone resolves it.
+
+### Finding and resolving carried values: `omo conflicts` and `omo resolve` (ADR-0011)
+
+A permissive queue lands work that carries values. `omo land` exits 0 (the
+landing succeeded) and says so on stderr; scripts should read the count from
+`--json` instead:
+
+```console
+$ omo land s2 --json | jq .reconciled.carried
+1
+```
+
+List every carried value in the landed queue heads, with no workspace needed:
+
+```console
+$ omo conflicts --repo .          # same as: omo resolve list
+[trunk] lib.rs greeting lines 1-5 (index 0): 1 line(s) onto | 1 line(s) mine
+1 conflict value(s) carried
+$ echo $?
+3
+```
+
+See the three versions behind one value. *onto* is the landed mainline (the
+block's left side), *mine* the incoming change (its right side), and *base* the
+common ancestor, which the markers do not show:
+
+```console
+$ omo resolve show lib.rs --def greeting
+lib.rs greeting in reconciled/trunk, lines 1-5 (index 0)
+--- base (common ancestor)
+pub fn greeting() -> &'static str { "hello" }
+--- onto (landed mainline; left side)
+pub fn greeting() -> &'static str { "hello from w1" }
+--- mine (incoming change ws/w2; right side)
+pub fn greeting() -> &'static str { "hello from w2" }
+```
+
+Resolve it. `--take onto|mine` keeps a side; `--with <file>` (or `--with -` for
+stdin) replaces the whole marker block with your edit. `omo resolve apply`
+records a `resolve` operation in the op log, submits the result as a
+`resolve/<queue>/<seq>` change, lands it through the queue's normal gates, and
+then re-checks a fresh materialization of `reconciled/<queue>`:
+
+```console
+$ omo resolve apply lib.rs --def greeting --take mine
+resolved lib.rs greeting in reconciled/trunk (take mine) as change resolve/trunk/9, op #9
+landed submission resolve-trunk-9: Submission resolve-trunk-9 landed in queue trunk
+verified: a fresh materialization of reconciled/trunk (sha256:ff23…) no longer carries it; 0 value(s) remain in the queue
+```
+
+Guards: an empty resolution (which would delete both sides) is refused unless
+you pass `--allow-delete`; an edit that still contains marker lines is refused;
+if `reconciled/<queue>` moves while you resolve, nothing is recorded. Pass
+`--pending` to submit the resolution for review instead of landing it. When a
+file carries several values, pick one with `--def` or `--index`.
+
+**Exit codes** (every command): `0` success, `1` fresh conflict, `2` usage or
+runtime error, `3` success with conflict values carried. `omo conflicts`,
+`omo reconcile`, `omo merge-file` and `omo resolve list/show` return `3` when
+values are present; `omo land` and `omo resolve apply` return `0` and report
+counts in `--json`.
 
 ### Kernel admission and downgrade: untrusted proposer, trusted kernel
 
