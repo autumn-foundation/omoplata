@@ -52,6 +52,13 @@
 //!   *"reads and writes the git object format **and wire protocol**"* — see the
 //!   crate ADR for the local-vs-networked-transport scope.
 //!
+//! - Shallow clones ([`read_shallow`]): boundary commits import as roots, as
+//!   git treats them (issue #30).
+//! - The persisted git ↔ omoplata id map ([`GitMap`], issue #32).
+//! - Writing omo-native trees and commits into a git repository
+//!   ([`write_git_tree`], [`write_git_commit`], [`update_branch`]) — the
+//!   outbound path for work that never came from git (issue #34).
+//!
 //! No `unwrap`/`expect`/`panic` appears outside tests.
 
 mod error;
@@ -60,18 +67,28 @@ mod gate;
 mod gitdir;
 mod import;
 mod loose;
+mod map;
+mod native;
 mod object;
 mod pack;
 mod refs;
+mod shallow;
 mod wire;
 
 pub use error::GitError;
 pub use export::{export_matches_source, export_repo, GitExport};
 pub use gate::{roundtrip_ok, verify_repo, GitReport};
 pub use gitdir::resolve_git_dir;
-pub use import::{import_objects, import_repo, mode_to_kind, GitImport};
+pub use import::{
+    import_objects, import_objects_with_boundary, import_repo, mode_to_kind, GitImport,
+};
 pub use loose::{
     loose_path, oid_from_loose_path, pack_file_count, read_loose, walk_loose, write_loose,
+};
+pub use map::{GitMap, MapEntry, MapKind};
+pub use native::{
+    check_branch_writable, checked_out_branch, commit_tree, is_ancestor, update_branch,
+    write_git_commit, write_git_tree, GitObjectSource, Signature, WriteStats,
 };
 pub use object::{decode, encode, oid, GitCommit, GitObject, GitOid, GitTag, GitTreeEntry};
 pub use pack::{
@@ -79,6 +96,7 @@ pub use pack::{
     read_pack_detailed, PackDecode,
 };
 pub use refs::read_refs;
+pub use shallow::{read_shallow, write_shallow, SHALLOW_FILE};
 pub use wire::{
     decode_wire_pack, fetch_local, read_pkt, read_pkt_line, write_flush, write_pkt_line, PktLine,
     WireFetch, FLUSH_PKT, MAX_PAYLOAD,

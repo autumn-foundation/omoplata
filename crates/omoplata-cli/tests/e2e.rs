@@ -192,12 +192,21 @@ fn end_to_end_pipeline() {
 
     // 6. ref set -> op log -> op undo -> revset -------------------------------
     let commit = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
-    omo()
+    // The earlier git import recorded its refs in the op log (#32), so the
+    // seq of this op is whatever comes next; read it from the output.
+    let set = omo()
         .args(["ref", "set", "main", commit, "--repo"])
         .arg(repo)
         .assert()
         .success()
         .stdout(predicate::str::contains("set-ref main"));
+    let set_out = String::from_utf8(set.get_output().stdout.clone()).unwrap();
+    let seq = set_out
+        .split_whitespace()
+        .next()
+        .and_then(|t| t.strip_prefix('#'))
+        .expect("`ref set` prints `#<seq> set-ref …`")
+        .to_owned();
     omo()
         .args(["ref", "list", "--repo"])
         .arg(repo)
@@ -215,13 +224,13 @@ fn end_to_end_pipeline() {
         .arg(repo)
         .assert()
         .success()
-        .stdout(predicate::str::contains("#0 set-ref main"));
+        .stdout(predicate::str::contains(format!("#{seq} set-ref main")));
     omo()
         .args(["op", "undo", "--repo"])
         .arg(repo)
         .assert()
         .success()
-        .stdout(predicate::str::contains("undo of #0"));
+        .stdout(predicate::str::contains(format!("undo of #{seq}")));
     // After undo, the ref is gone.
     omo()
         .args(["ref", "list", "--repo"])
