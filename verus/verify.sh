@@ -29,6 +29,7 @@ models=(
   "$here/omoplata_algebra_model.rs"     # I1b round-trip; I10 disjoint commutation
   "$here/omoplata_resolve_model.rs"     # R1-R4 resolution splice
   "$here/omoplata_git_bridge_model.rs"  # B1 batched publication; G1-G5 git bridge
+  "$here/omoplata_certificate_model.rs" # C1-C4 merge-certificate admission
 )
 echo "== verus $("$VERUS_BIN" --version 2>/dev/null | tr '\n' ' ')"
 echo "== z3   ${VERUS_Z3_PATH:-<bundled>}"
@@ -38,4 +39,4 @@ for model in "${models[@]}"; do
   # --verify-root: each model is a standalone file, not a crate.
   "$VERUS_BIN" "$model"
 done
-echo "verus: all theorems verified (I1b, I10; R1-R4; B1; G1-G5)"
+echo "verus: all theorems verified (I1b, I10; R1-R4; B1; G1-G5; C1-C4)"

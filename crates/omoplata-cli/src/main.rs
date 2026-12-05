@@ -14,9 +14,9 @@ mod report;
 mod resolve;
 mod sync;
 use omoplata_algebra::{
-    diff, dynamic_validate, kernel, merge3, rebase, Admission, Conflict, Doc, Validated,
+    diff, kernel, merge3, rebase, validate_admitted, Admission, Conflict, Doc, Validated,
 };
-use omoplata_drivers::{select_driver, MergeInput};
+use omoplata_drivers::{Evidence, MergeInput, Verdict};
 use omoplata_git::{
     export_matches_source, export_repo, fetch_local, import_repo, verify_repo, GitError,
 };
@@ -105,10 +105,11 @@ enum Command {
     ///
     /// Selects the driver from the base path's extension (§4 Tier 2): `.rs`
     /// files use the Rust structural driver, everything else the line fallback.
-    /// A *clean* driver result is then passed through the trusted kernel
-    /// (`kernel::certify`, §3 P1 / §6 I8): the kernel independently derives its
-    /// own merge and admits the proposal only if it matches — otherwise it
-    /// downgrades to a conflict. Prints the merged output to stdout, the
+    /// A *clean* driver result is then passed through the trusted kernel's
+    /// admission gate (§3 P1 / §6 I8): the kernel admits it when the driver's
+    /// merge certificate verifies or when it equals the kernel's own witnessed
+    /// line merge; otherwise the kernel's own clean line merge replaces it, or
+    /// the merge is downgraded to a conflict. Prints the merged output to stdout, the
     /// `<driver> merge: N conflict(s)` summary and the kernel verdict to stderr;
     /// exits 0 only if the merge is clean *and* kernel-admitted.
     ///
@@ -1813,12 +1814,25 @@ fn reconcile_core(
                     if version == base_text {
                         continue;
                     }
-                    let out = select_driver(path).merge(&MergeInput {
+                    // Every merge that reaches the reconciled trunk passes the
+                    // kernel's admission gate (I8): a driver proposal the
+                    // kernel cannot check is replaced by the kernel's own merge
+                    // or becomes a carried conflict value, never landed as is.
+                    let gated = omoplata_drivers::admitted_merge(&MergeInput {
                         base: base_text,
                         left,
                         right: version,
                         path,
                     })?;
+                    if let Verdict::Replaced { reason } | Verdict::Downgraded { reason } =
+                        &gated.verdict
+                    {
+                        eprintln!(
+                            "kernel: {path}: {} proposal not admitted ({reason})",
+                            gated.proposer
+                        );
+                    }
+                    let out = gated.output;
                     if !out.conflicts.is_empty() {
                         conflicted.insert(path.clone());
                         // Remember base/onto/mine for `omo resolve show`.
@@ -3579,15 +3593,18 @@ fn cmd_merge(base: PathBuf, left: PathBuf, right: PathBuf) -> anyhow::Result<i32
 ///
 /// The driver is chosen from the base path's extension: `.rs` uses the Rust
 /// structural driver, everything else the line fallback. The driver is an
-/// **untrusted proposer**: when it returns a *clean* result, that result is
-/// passed through `kernel::certify`, which independently re-derives the merge
-/// and admits the proposal only if it matches the kernel's own witnessed answer.
-/// A proposal the kernel cannot witness is **downgraded to a conflict** — making
-/// the untrusted-proposer / trusted-kernel split visible.
+/// **untrusted proposer**: its clean result goes through the admission gate
+/// ([`omoplata_drivers::gate`]). The kernel admits it when the driver's merge
+/// certificate verifies (every input byte accounted for, every unit merged
+/// admissibly, order kept) or when it equals the kernel's own witnessed line
+/// merge. Otherwise the kernel's own clean line merge replaces it, or, when the
+/// kernel has none, the merge is **downgraded to a conflict**. The same gate
+/// guards `omo land`, `omo push` and `omo reconcile`.
 ///
 /// The merged output goes to stdout; the `<driver> merge: N conflict(s)` summary
 /// and the kernel verdict go to stderr. Exit 0 only when the merge is clean
-/// *and* kernel-admitted; a driver conflict or a kernel downgrade exits non-zero.
+/// *and* kernel-admitted; a driver conflict or a kernel downgrade exits 1, and
+/// an admitted merge carrying conflict values from its inputs exits 3.
 ///
 /// # Dynamic validation (P9)
 ///
@@ -3616,20 +3633,20 @@ fn cmd_merge_file(
         std::fs::read_to_string(&right).with_context(|| format!("reading {}", right.display()))?;
 
     let path = base.to_string_lossy();
-    let driver = select_driver(&path);
-    let out = driver.merge(&MergeInput {
+    let input = MergeInput {
         base: &base_text,
         left: &left_text,
         right: &right_text,
         path: &path,
-    })?;
-
+    };
+    let gated = omoplata_drivers::admitted_merge(&input)?;
+    let out = &gated.output;
     let n = out.conflicts.len();
     let k = out.carried.len();
 
     // A driver conflict is already honest; report and exit non-zero. Nothing
     // provisional to validate — the validator is not run (P9).
-    if !out.is_mergeable() {
+    if gated.verdict == Verdict::DriverConflict {
         print!("{}", out.merged);
         if k == 0 {
             eprintln!("{} merge: {n} conflict(s)", out.driver);
@@ -3639,13 +3656,44 @@ fn cmd_merge_file(
         return Ok(1);
     }
 
+    eprintln!("{} merge: 0 conflict(s)", gated.proposer);
+    match &gated.verdict {
+        Verdict::Admitted(Evidence::Certificate { units }) => {
+            eprintln!("kernel: admitted (merge certificate: {units} units)");
+        }
+        Verdict::Admitted(Evidence::Witness(witness)) => {
+            eprintln!(
+                "kernel: admitted (commutation witness: {} hunks p, {} hunks q)",
+                witness.p.hunks().len(),
+                witness.q.hunks().len()
+            );
+        }
+        Verdict::Replaced { reason } => {
+            eprintln!(
+                "kernel: {} proposal not admitted ({reason}); using the kernel's own line merge",
+                gated.proposer
+            );
+        }
+        Verdict::Downgraded { reason } => {
+            // A kernel downgrade is already a conflict — nothing provisional to
+            // validate (P9). Report and exit non-zero, validator not run.
+            print!("{}", out.merged);
+            eprintln!(
+                "kernel: downgraded to conflict ({} proposal not independently witnessed: {reason})",
+                gated.proposer
+            );
+            return Ok(1);
+        }
+        Verdict::DriverConflict => {}
+    }
+
     // No NEW conflicts, but conflict values from the inputs rode through
-    // (§5.4, P3: "rebase maps over conflicts"). The merge is mergeable — the
-    // rest of the file integrated structurally — but the output is not a
-    // candidate final document, so the kernel and validator are not run.
-    // Exit 3 distinguishes "landable, carrying unresolved values" from success
-    // (0), fresh conflict (1) and usage/runtime errors (2); `omo conflicts`
-    // lists the values.
+    // (§5.4, P3: "rebase maps over conflicts"). The merge is admitted — the
+    // rest of the file integrated and the kernel checked it — but the output is
+    // not a candidate final document, so the validator is not run. Exit 3
+    // distinguishes "landable, carrying unresolved values" from success (0),
+    // fresh conflict (1) and usage/runtime errors (2); `omo conflicts` lists
+    // the values.
     if k > 0 {
         print!("{}", out.merged);
         eprintln!(
@@ -3653,37 +3701,6 @@ fn cmd_merge_file(
             out.driver
         );
         return Ok(exit::CARRIED);
-    }
-
-    eprintln!("{} merge: {n} conflict(s)", out.driver);
-
-    // The driver proposed a clean merge. Gate it through the trusted kernel: the
-    // kernel re-derives the merge from base/left/right and admits the proposal
-    // only if it matches its own witnessed result.
-    let base_doc = Doc::from_str(&base_text);
-    let left_doc = Doc::from_str(&left_text);
-    let right_doc = Doc::from_str(&right_text);
-    let proposed = Doc::from_str(&out.merged);
-    let admission = kernel::certify(&base_doc, &left_doc, &right_doc, &proposed);
-
-    match &admission {
-        Admission::Merged { witness, .. } => {
-            eprintln!(
-                "kernel: admitted (commutation witness: {} hunks p, {} hunks q)",
-                witness.p.hunks().len(),
-                witness.q.hunks().len()
-            );
-        }
-        Admission::Conflict(_) => {
-            // A kernel downgrade is already a conflict — nothing provisional to
-            // validate (P9). Report and exit non-zero, validator not run.
-            print!("{}", out.merged);
-            eprintln!(
-                "kernel: downgraded to conflict ({} proposal not independently witnessed)",
-                out.driver
-            );
-            return Ok(1);
-        }
     }
 
     // The merge is clean and kernel-admitted — but that admission is only
@@ -3697,7 +3714,15 @@ fn cmd_merge_file(
         Some(cmd) => {
             let passed = run_validator(&cmd, &out.merged)?;
             let reason = format!("validator `{cmd}` exited non-zero");
-            match dynamic_validate(&base_doc, &left_doc, &right_doc, admission, passed, &reason) {
+            let verdict = validate_admitted(
+                &Doc::from_str(&base_text),
+                &Doc::from_str(&left_text),
+                &Doc::from_str(&right_text),
+                Doc::from_str(&out.merged),
+                passed,
+                &reason,
+            );
+            match verdict {
                 Validated::Accepted(result) => {
                     print!("{result}");
                     eprintln!("dynamic validation PASSED");

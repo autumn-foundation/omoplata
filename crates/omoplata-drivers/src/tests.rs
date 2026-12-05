@@ -6,14 +6,30 @@ use crate::{
 };
 
 fn structural(base: &str, left: &str, right: &str) -> crate::DriverOutput {
-    RustStructuralDriver::new()
+    let out = RustStructuralDriver::new()
         .merge(&MergeInput {
             base,
             left,
             right,
             path: "lib.rs",
         })
-        .expect("structural merge")
+        .expect("structural merge");
+    // Every mergeable proposal carries a certificate the kernel admits: the
+    // driver never relies on the kernel's line-merge fallback for its own
+    // battery.
+    if out.is_mergeable() {
+        let cert = out
+            .certificate
+            .as_ref()
+            .expect("mergeable output has a certificate");
+        assert_eq!(
+            omoplata_algebra::verify_certificate(base, left, right, &out.merged, cert),
+            Ok(()),
+            "certificate refused for merged output:\n{}",
+            out.merged
+        );
+    }
+    out
 }
 
 fn line(base: &str, left: &str, right: &str) -> crate::DriverOutput {
@@ -640,6 +656,226 @@ mod carried_props {
                 .merge(&MergeInput { base: &base, left: &left, right: &right, path: "f.txt" })
                 .unwrap();
             prop_assert_eq!(crate::count_marker_blocks(&out.merged), out.conflicts.len());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Trivia conservation (I11) and the admission gate
+// ---------------------------------------------------------------------------
+
+/// Regression: a one-sided doc-comment edit was dropped when the other side
+/// edited elsewhere, because the driver kept the base's leading trivia.
+#[test]
+fn one_sided_doc_comment_edit_is_kept() {
+    let base = "/// doc a\nfn a() {\n    1\n}\n\nfn b() {\n    2\n}\n";
+    let left = "/// doc a CHANGED\nfn a() {\n    1\n}\n\nfn b() {\n    2\n}\n";
+    let right = "/// doc a\nfn a() {\n    1\n}\n\nfn b() {\n    2\n}\n\nfn c() {}\n";
+    let out = structural(base, left, right);
+    assert!(out.is_clean());
+    assert_eq!(
+        out.merged,
+        "/// doc a CHANGED\nfn a() {\n    1\n}\n\nfn b() {\n    2\n}\n\nfn c() {}\n"
+    );
+}
+
+/// Regression: an attribute added on one side (`#[derive]` is trivia to the
+/// segmenter) was dropped when the other side added an item.
+#[test]
+fn one_sided_attribute_is_kept() {
+    let base = "struct S;\n\nfn a() {}\n";
+    let left = "#[derive(Debug)]\nstruct S;\n\nfn a() {}\n";
+    let right = "struct S;\n\nfn a() {}\n\nfn z() {}\n";
+    let out = structural(base, left, right);
+    assert!(out.is_clean());
+    assert_eq!(
+        out.merged,
+        "#[derive(Debug)]\nstruct S;\n\nfn a() {}\n\nfn z() {}\n"
+    );
+}
+
+/// Regression: a comment appended after the last item on one side was dropped
+/// (the driver always emitted the base's trailing text).
+#[test]
+fn one_sided_trailing_comment_is_kept() {
+    let base = "fn a() {}\n";
+    let left = "fn a() {}\n// trailing note\n";
+    let right = "fn a() {}\nfn c() {}\n";
+    let out = structural(base, left, right);
+    assert!(out.is_clean());
+    assert!(out.merged.contains("// trailing note"), "{}", out.merged);
+    assert!(out.merged.contains("fn c() {}"), "{}", out.merged);
+}
+
+/// Doc-comment edits on both sides to the same item conflict honestly, with
+/// both versions inside the markers.
+#[test]
+fn two_sided_doc_comment_edits_conflict() {
+    let base = "/// doc\nfn a() {}\n\nfn b() {}\n";
+    let left = "/// doc L\nfn a() {}\n\nfn b() {}\n";
+    let right = "/// doc R\nfn a() {}\n\nfn b() {}\n";
+    let out = structural(base, left, right);
+    assert!(!out.is_mergeable());
+    assert!(out.merged.contains("/// doc L"));
+    assert!(out.merged.contains("/// doc R"));
+}
+
+/// Delete on one side, doc-comment edit on the other: delete/modify conflict,
+/// not a silent drop of the edited doc comment.
+#[test]
+fn delete_against_doc_edit_conflicts() {
+    let base = "fn keep() {}\n\n/// doc\nfn a() {}\n";
+    let left = "fn keep() {}\n";
+    let right = "fn keep() {}\n\n/// doc CHANGED\nfn a() {}\n";
+    let out = structural(base, left, right);
+    assert!(!out.is_mergeable(), "{}", out.merged);
+}
+
+fn gated(path: &str, base: &str, left: &str, right: &str) -> crate::GatedMerge {
+    crate::admitted_merge(&MergeInput {
+        base,
+        left,
+        right,
+        path,
+    })
+    .expect("gate")
+}
+
+#[test]
+fn gate_admits_two_sided_append_by_certificate() {
+    let g = gated(
+        "lib.rs",
+        "fn a() {}\n",
+        "fn a() {}\n\nfn b() {}\n",
+        "fn a() {}\n\nfn c() {}\n",
+    );
+    assert!(matches!(
+        g.verdict,
+        crate::Verdict::Admitted(crate::Evidence::Certificate { .. })
+    ));
+    assert_eq!(g.output.merged, "fn a() {}\n\nfn b() {}\n\nfn c() {}\n");
+}
+
+#[test]
+fn gate_admits_identical_line_edits() {
+    // The whole-file line kernel refuses identical edits on both sides; the
+    // line driver's region certificate admits them.
+    let g = gated("notes.txt", "a\nb\n", "a\nB\n", "a\nB\n");
+    assert!(g.is_admitted(), "{:?}", g.verdict);
+    assert_eq!(g.output.merged, "a\nB\n");
+}
+
+#[test]
+fn gate_reports_driver_conflicts_unchanged() {
+    let g = gated("notes.txt", "a\nb\n", "a\nX\n", "a\nY\n");
+    assert_eq!(g.verdict, crate::Verdict::DriverConflict);
+    assert!(!g.output.conflicts.is_empty());
+}
+
+/// A lying proposer: claims a clean merge that silently drops the left edit.
+fn lying(base: &str, left: &str, right: &str, certificate: bool) -> crate::GatedMerge {
+    let input = MergeInput {
+        base,
+        left,
+        right,
+        path: "lib.rs",
+    };
+    let mut out = RustStructuralDriver::new().merge(&input).expect("merge");
+    out.merged = right.to_owned();
+    if !certificate {
+        out.certificate = None;
+    }
+    crate::gate::gate(&input, out)
+}
+
+#[test]
+fn gate_replaces_a_wrong_proposal_with_the_kernel_merge() {
+    // Disjoint line edits: the kernel has its own clean merge.
+    let base = "fn a() {\n    1\n}\n\nfn b() {\n    2\n}\n";
+    let left = "fn a() {\n    10\n}\n\nfn b() {\n    2\n}\n";
+    let right = "fn a() {\n    1\n}\n\nfn b() {\n    20\n}\n";
+    for certificate in [true, false] {
+        let g = lying(base, left, right, certificate);
+        assert!(
+            matches!(g.verdict, crate::Verdict::Replaced { .. }),
+            "{:?}",
+            g.verdict
+        );
+        assert_eq!(g.output.driver, "kernel");
+        assert_eq!(
+            g.output.merged,
+            "fn a() {\n    10\n}\n\nfn b() {\n    20\n}\n"
+        );
+    }
+}
+
+#[test]
+fn gate_downgrades_a_wrong_proposal_the_kernel_cannot_merge() {
+    // Two appends: only the (honest) structural certificate could admit this,
+    // and the lie breaks it. The kernel's own line merge conflicts.
+    let g = lying(
+        "fn a() {}\n",
+        "fn a() {}\n\nfn b() {}\n",
+        "fn a() {}\n\nfn c() {}\n",
+        true,
+    );
+    assert!(
+        matches!(g.verdict, crate::Verdict::Downgraded { .. }),
+        "{:?}",
+        g.verdict
+    );
+    assert!(!g.output.conflicts.is_empty());
+    assert!(g.output.merged.contains(omoplata_algebra::CONFLICT_START));
+}
+
+mod gate_props {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// A small Rust file: a selection of items, each optionally doc-commented.
+    fn rust_file() -> impl Strategy<Value = String> {
+        let item = prop::sample::select(vec![
+            "fn a() {}",
+            "fn a() { 1 }",
+            "fn b() {}",
+            "fn b() { 2 }",
+            "fn c() {}",
+            "struct S;",
+            "#[derive(Debug)]\nstruct S;",
+            "/// doc\nfn a() {}",
+            "/// other\nfn a() {}",
+            "impl S {\n    fn m() {}\n}",
+            "impl S {\n    fn m() {}\n\n    fn n() {}\n}",
+            "// note",
+        ]);
+        prop::collection::vec(item, 0..5).prop_map(|items| {
+            let mut s = items.join("\n\n");
+            s.push('\n');
+            s
+        })
+    }
+
+    proptest! {
+        /// Whatever the driver does, an admitted gate output is checked: it is
+        /// either certificate-verified or equal to a witnessed line merge, and
+        /// a one-sided change is never lost.
+        #[test]
+        fn admitted_output_is_checked(base in rust_file(), left in rust_file(), right in rust_file()) {
+            let g = gated("lib.rs", &base, &left, &right);
+            if let Some(cert) = &g.output.certificate {
+                if g.is_admitted() {
+                    prop_assert_eq!(
+                        omoplata_algebra::verify_certificate(&base, &left, &right, &g.output.merged, cert),
+                        Ok(())
+                    );
+                }
+            }
+            if right == base && g.is_admitted() {
+                prop_assert_eq!(&g.output.merged, &left);
+            }
+            if left == base && g.is_admitted() {
+                prop_assert_eq!(&g.output.merged, &right);
+            }
         }
     }
 }

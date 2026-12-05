@@ -128,3 +128,6 @@ merging a broken tree. This keeps the driver safe on partial/invalid sources.
   structural result to a conflict / non-zero exit. This is expected: the driver's
   merged text is still emitted, and callers assert on merged content, not the
   exit code. Hosting a structural kernel admission check is later work.
+  *Superseded by [ADR-0013](0013-kernel-gate-on-every-merge-path.md):* the Rust
+  driver now emits a merge certificate the kernel checks, and the same gate
+  guards the landing path.

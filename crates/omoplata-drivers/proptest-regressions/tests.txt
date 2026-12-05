@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c6e7d4e2d5bf2f4b15e36d7e6dd7f436941b230b32a2cd6c8e72832e5c54da44 # shrinks to base = "impl S {\n    fn m() {}\n\n    fn n() {}\n}\n", left = "fn a() {}\n\nimpl S {\n    fn m() {}\n}\n", right = "impl S {\n    fn m() {}\n\n    fn n() {}\n}\n"

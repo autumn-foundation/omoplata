@@ -59,21 +59,33 @@
 //! # Driver-layer trust
 //!
 //! This driver is **untrusted by design** (design doc §7 crate table, and §4
-//! principle **P1**): it is a *proposer*. In the full system its output is a
-//! candidate merge that the verified kernel admits only after checking tree
-//! equality and trivia conservation (invariant **I11**). This crate does not
-//! yet host that kernel check; the driver's own discipline is to degrade to an
-//! honest [`Conflict`](omoplata_algebra::Conflict) value rather than guess, and
-//! never to drop or silently pick a side of a genuine conflict.
+//! principle **P1**): it is a *proposer*. Alongside a clean merge it emits a
+//! [`MergeCertificate`] — one unit per item, each item together with the
+//! trivia in front of it, plus the trailing text — and the kernel admits the
+//! merge only if the certificate verifies (trivia conservation, invariant
+//! **I11**; per-unit admissibility, **I8**). See [`crate::gate`]. The driver's
+//! own discipline is still to degrade to an honest
+//! [`Conflict`](omoplata_algebra::Conflict) value rather than guess, and never
+//! to drop or silently pick a side of a genuine conflict.
+//!
+//! # Units: trivia belongs to the item it precedes
+//!
+//! A doc comment, an attribute such as `#[derive(..)]`, and the blank lines
+//! before an item are separate syntax nodes, so the segmenter puts them in the
+//! gap before the item. The driver merges each item *together with* that gap,
+//! so a one-sided edit to a doc comment or attribute is kept when the other side
+//! edits elsewhere, and a doc-comment edit on both sides conflicts honestly. The
+//! text after the last item is merged three-way too.
 //!
 //! # Reassembly order
 //!
-//! The merged output is assembled deterministically (design doc's canonical-order
-//! discipline): **surviving base items in base order, then items added only on
-//! the left in left order, then items added only on the right in right order**,
-//! each carrying the inter-item text (blank lines, free comments) that preceded
-//! it in its source, followed by the base file's trailing text. The same order
-//! applies to container members during recursion.
+//! The merged output is assembled deterministically: surviving base units in
+//! base order, with each unit a side added placed right after the nearest
+//! preceding unit on that side that survives from the base (or at the start),
+//! left additions before right additions at the same spot, followed by the
+//! merged trailing text. Additions therefore land where their author put them,
+//! next to the trivia written for that spot. The same order applies to container
+//! members during recursion.
 //!
 //! # Parse fallback
 //!
@@ -87,7 +99,10 @@
 //! field is therefore `"line"`, honestly reflecting what ran) rather than
 //! erroring or guessing on a broken tree.
 
-use omoplata_algebra::{merge3, Conflict, Doc, CONFLICT_END, CONFLICT_SEP, CONFLICT_START};
+use omoplata_algebra::{
+    merge3, Conflict, Doc, MergeCertificate, Segment, Unit, UnitBody, CONFLICT_END, CONFLICT_SEP,
+    CONFLICT_START,
+};
 use omoplata_identity::{
     extract_definitions, match_definitions, parses_cleanly, Definition, DefinitionKind, MatchStatus,
 };
@@ -158,7 +173,7 @@ impl MergeDriver for RustStructuralDriver {
             _ => return LineDriver::new().merge(input),
         };
 
-        Ok(structural_merge(&base, &left, &right, MAX_CONTAINER_DEPTH))
+        Ok(structural_merge(&base, &left, &right, MAX_CONTAINER_DEPTH).0)
     }
 }
 
@@ -445,14 +460,60 @@ fn pair(base: &Segmentation, side: &Segmentation) -> Pairing {
 }
 
 // ---------------------------------------------------------------------------
-// Per-item resolution
+// Units: an item together with its leading trivia
 // ---------------------------------------------------------------------------
 
-/// The outcome of resolving a single base item across both sides.
+/// One merge unit of a segmentation: item `pos` together with the text that
+/// precedes it (blank lines, comments, doc comments, attributes).
+///
+/// Trivia belongs to the item it precedes. Merging the two together is what
+/// keeps a one-sided edit to a doc comment or a `#[derive]` from being dropped
+/// when the other side edits elsewhere (I11, trivia conservation).
+#[derive(Clone, Copy)]
+struct UnitRef<'a> {
+    pos: usize,
+    lead: &'a str,
+    item: &'a Item,
+}
+
+impl UnitRef<'_> {
+    /// The unit's true text, conflict markers included.
+    fn full(&self) -> String {
+        format!("{}{}", self.lead, self.item.original_text)
+    }
+
+    /// The unit as a certificate segment.
+    fn segment(&self) -> Segment {
+        Segment::new(self.pos, self.full())
+    }
+}
+
+impl Segmentation {
+    /// Unit `i`: item `i` and the gap before it.
+    fn unit(&self, i: usize) -> Option<UnitRef<'_>> {
+        Some(UnitRef {
+            pos: i,
+            lead: self.gaps.get(i)?,
+            item: self.items.get(i)?,
+        })
+    }
+
+    /// The text after the last item.
+    fn trailing(&self) -> &str {
+        self.gaps.last().map_or("", String::as_str)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-unit resolution
+// ---------------------------------------------------------------------------
+
+/// The outcome of resolving a single base unit across both sides. Every text
+/// here is a full unit text (leading trivia included).
 enum Resolution {
-    /// Keep this text as the item's merged body.
+    /// Keep this text as the unit's merged text.
     Keep(String),
-    /// The item is deleted on both sides (or deleted one side, untouched other).
+    /// The unit is deleted on both sides (or deleted one side, untouched other).
     Drop,
     /// A definition-level conflict: rendered text plus the structured values.
     Conflict {
@@ -467,6 +528,20 @@ enum Resolution {
     },
 }
 
+impl Resolution {
+    /// The certificate body for a flat (non-container) resolution.
+    fn flat_body(&self) -> UnitBody {
+        let merged = match self {
+            Self::Keep(t) => Some(t.clone()),
+            Self::Drop => None,
+            Self::Conflict { rendered, .. } | Self::Carry { rendered, .. } => {
+                Some(rendered.clone())
+            }
+        };
+        UnitBody::Flat { merged }
+    }
+}
+
 /// Split a text into owned lines (the shape of [`Conflict`]'s fields).
 fn lines(text: &str) -> Vec<String> {
     text.split('\n').map(str::to_owned).collect()
@@ -477,116 +552,179 @@ fn render_conflict(left: &str, right: &str) -> String {
     format!("{CONFLICT_START}\n{left}\n{CONFLICT_SEP}\n{right}\n{CONFLICT_END}")
 }
 
-/// Resolve one base item given its counterpart on each side (`None` = deleted
-/// there). Comparison is on **original** (marker-inclusive) text, so a side
-/// that collapses a carried conflict registers as a change — a resolution.
-fn resolve_base_item(
-    base: &Item,
-    left: Option<&Item>,
-    right: Option<&Item>,
-    depth: usize,
+/// The leading trivia every present unit shares, kept outside the conflict
+/// markers: the whole lead when all present leads agree (so a carried value
+/// stays pinned inside its item, as before), else their longest common prefix
+/// that ends a line (so markers still start at a line start).
+fn shared_lead(leads: &[&str]) -> String {
+    let Some(first) = leads.first() else {
+        return String::new();
+    };
+    if leads.iter().all(|l| l == first) {
+        return (*first).to_owned();
+    }
+    let common = leads
+        .iter()
+        .map(|l| {
+            first
+                .bytes()
+                .zip(l.bytes())
+                .take_while(|(a, b)| a == b)
+                .count()
+        })
+        .min()
+        .unwrap_or(0);
+    first
+        .get(..common)
+        .and_then(|p| p.rfind('\n'))
+        .and_then(|nl| first.get(..=nl))
+        .unwrap_or("")
+        .to_owned()
+}
+
+/// A conflict between the unit's versions (`None` = absent on that side).
+/// The shared lead stays outside the markers; everything else of each side
+/// goes inside, so no side's trivia is lost in the rendering either.
+fn unit_conflict(
+    base: Option<UnitRef<'_>>,
+    left: Option<UnitRef<'_>>,
+    right: Option<UnitRef<'_>>,
 ) -> Resolution {
-    match (left, right) {
-        (Some(l), Some(r)) => {
-            let left_changed = l.original_text != base.original_text;
-            let right_changed = r.original_text != base.original_text;
-            match (left_changed, right_changed) {
-                (false, false) => {
-                    if base.carried.is_empty() {
-                        Resolution::Keep(base.original_text.clone())
-                    } else {
-                        // Nobody resolved the base's conflict: it rides through.
-                        Resolution::Carry {
-                            rendered: base.original_text.clone(),
-                            carried: base.carried.clone(),
-                        }
-                    }
-                }
-                (true, false) => keep_or_carry(l),
-                (false, true) => keep_or_carry(r),
-                (true, true) => {
-                    if !l.carried.is_empty() || !r.carried.is_empty() {
-                        // Both sides touched a definition and at least one of
-                        // them still carries an unresolved conflict: nest
-                        // honestly — full texts, markers included.
-                        return Resolution::Conflict {
-                            rendered: render_conflict(&l.original_text, &r.original_text),
-                            conflicts: vec![Conflict {
-                                base: lines(&base.original_text),
-                                left: lines(&l.original_text),
-                                right: lines(&r.original_text),
-                            }],
-                        };
-                    }
-                    // Both sides edited this definition. If it is a container
-                    // (impl/mod/trait) with an unchanged frame, merge its
-                    // members at definition granularity; else line-merge the
-                    // interior.
-                    if let Some(res) = try_container_merge(base, l, r, depth) {
-                        return res;
-                    }
-                    let merged = merge3(
-                        &Doc::from_str(&base.text),
-                        &Doc::from_str(&l.text),
-                        &Doc::from_str(&r.text),
-                    );
-                    if merged.is_clean() {
-                        Resolution::Keep(merged.merged.to_string())
-                    } else {
-                        Resolution::Conflict {
-                            rendered: merged.merged.to_string(),
-                            conflicts: merged.conflicts,
-                        }
-                    }
-                }
-            }
-        }
-        // Deleted on the right.
-        (Some(l), None) => {
-            if l.original_text == base.original_text {
-                Resolution::Drop // deleted one side, untouched the other ⇒ drop
+    let leads: Vec<&str> = [base, left, right]
+        .iter()
+        .flatten()
+        .map(|u| u.lead)
+        .collect();
+    let shared = shared_lead(&leads);
+    let rest = |u: Option<UnitRef<'_>>| -> String {
+        u.map(|u| u.full().get(shared.len()..).unwrap_or_default().to_owned())
+            .unwrap_or_default()
+    };
+    let (b, l, r) = (rest(base), rest(left), rest(right));
+    Resolution::Conflict {
+        rendered: format!("{shared}{}", render_conflict(&l, &r)),
+        conflicts: vec![Conflict {
+            base: if base.is_some() {
+                lines(&b)
             } else {
-                // delete/modify ⇒ conflict.
-                Resolution::Conflict {
-                    rendered: render_conflict(&l.original_text, ""),
-                    conflicts: vec![Conflict {
-                        base: lines(&base.original_text),
-                        left: lines(&l.original_text),
-                        right: Vec::new(),
-                    }],
-                }
-            }
-        }
-        // Deleted on the left.
-        (None, Some(r)) => {
-            if r.original_text == base.original_text {
-                Resolution::Drop
+                Vec::new()
+            },
+            left: if left.is_some() {
+                lines(&l)
             } else {
-                Resolution::Conflict {
-                    rendered: render_conflict("", &r.original_text),
-                    conflicts: vec![Conflict {
-                        base: lines(&base.original_text),
-                        left: Vec::new(),
-                        right: lines(&r.original_text),
-                    }],
-                }
-            }
-        }
-        // Deleted on both sides.
-        (None, None) => Resolution::Drop,
+                Vec::new()
+            },
+            right: if right.is_some() {
+                lines(&r)
+            } else {
+                Vec::new()
+            },
+        }],
     }
 }
 
-/// Keep a changed side's text, as a ride-through when it carries conflicts.
-fn keep_or_carry(side: &Item) -> Resolution {
-    if side.carried.is_empty() {
-        Resolution::Keep(side.original_text.clone())
+/// Resolve one base unit given its counterpart on each side (`None` = deleted
+/// there), returning the resolution and its certificate body. Comparison is on
+/// **original** (marker-inclusive) full text, so a side that collapses a
+/// carried conflict, or edits only the item's doc comment, registers as a
+/// change.
+fn resolve_base_item(
+    base: UnitRef<'_>,
+    left: Option<UnitRef<'_>>,
+    right: Option<UnitRef<'_>>,
+    depth: usize,
+) -> (Resolution, UnitBody) {
+    let res = match (left, right) {
+        (Some(l), Some(r)) => {
+            let (bf, lf, rf) = (base.full(), l.full(), r.full());
+            match (lf != bf, rf != bf) {
+                (false, false) => keep_or_carry(base),
+                (true, false) => keep_or_carry(l),
+                (false, true) => keep_or_carry(r),
+                (true, true) if lf == rf => keep_or_carry(l),
+                (true, true) => {
+                    if !l.item.carried.is_empty() || !r.item.carried.is_empty() {
+                        // Both sides touched a definition and at least one of
+                        // them still carries an unresolved conflict: nest
+                        // honestly — full texts, markers included.
+                        unit_conflict(Some(base), Some(l), Some(r))
+                    } else if let Some(out) = try_container_merge(base, l, r, depth) {
+                        // A container (impl/mod/trait) with an unchanged frame:
+                        // merge its members at definition granularity.
+                        return out;
+                    } else {
+                        line_merge_unit(base, l, r)
+                    }
+                }
+            }
+        }
+        // Deleted on one side: drop when the other side left it untouched,
+        // else delete/modify ⇒ conflict.
+        (Some(l), None) if l.full() == base.full() => Resolution::Drop,
+        (None, Some(r)) if r.full() == base.full() => Resolution::Drop,
+        (Some(_), None) | (None, Some(_)) => unit_conflict(Some(base), left, right),
+        // Deleted on both sides.
+        (None, None) => Resolution::Drop,
+    };
+    let body = res.flat_body();
+    (res, body)
+}
+
+/// Line-merge a unit both sides edited. When all three leads agree the lead
+/// is kept outside and only the item interiors are merged (the conflict
+/// rendering is unchanged from item-only merging); otherwise the full texts
+/// are merged, so trivia edits are merged too.
+fn line_merge_unit(base: UnitRef<'_>, l: UnitRef<'_>, r: UnitRef<'_>) -> Resolution {
+    let (prefix, b, lt, rt) = if base.lead == l.lead && base.lead == r.lead {
+        (
+            base.lead,
+            base.item.text.clone(),
+            l.item.text.clone(),
+            r.item.text.clone(),
+        )
     } else {
-        Resolution::Carry {
-            rendered: side.original_text.clone(),
-            carried: side.carried.clone(),
+        ("", base.full(), l.full(), r.full())
+    };
+    let merged = merge3(&Doc::from_str(&b), &Doc::from_str(&lt), &Doc::from_str(&rt));
+    let text = format!("{prefix}{}", merged.merged);
+    if merged.is_clean() {
+        Resolution::Keep(text)
+    } else {
+        Resolution::Conflict {
+            rendered: text,
+            conflicts: merged.conflicts,
         }
     }
+}
+
+/// Keep a unit's full text, as a ride-through when it carries conflicts.
+fn keep_or_carry(side: UnitRef<'_>) -> Resolution {
+    if side.item.carried.is_empty() {
+        Resolution::Keep(side.full())
+    } else {
+        Resolution::Carry {
+            rendered: side.full(),
+            carried: side.item.carried.clone(),
+        }
+    }
+}
+
+/// Merge the text after the last item (the file's trailing comments and
+/// newline, or a container's text before its closing brace). One-sided and
+/// identical changes are taken as they are; otherwise a line merge.
+fn merge_trailing(base: &str, left: &str, right: &str) -> (String, Vec<Conflict>) {
+    if left == right || right == base {
+        return (left.to_owned(), Vec::new());
+    }
+    if left == base {
+        return (right.to_owned(), Vec::new());
+    }
+    let m = merge3(
+        &Doc::from_str(base),
+        &Doc::from_str(left),
+        &Doc::from_str(right),
+    );
+    (m.merged.to_string(), m.conflicts)
 }
 
 // ---------------------------------------------------------------------------
@@ -654,21 +792,27 @@ fn split_container(text: &str) -> Option<ContainerParts> {
     })
 }
 
-/// Attempt member-granularity merge of a container edited on both sides.
+/// Attempt member-granularity merge of a container unit edited on both sides.
 ///
 /// Applies only when all three items are the same recursable kind and their
-/// headers and footers are byte-identical; otherwise `None`, and the caller
-/// falls back to the interior line merge.
-fn try_container_merge(base: &Item, l: &Item, r: &Item, depth: usize) -> Option<Resolution> {
-    if depth == 0 {
+/// leads, headers and footers are byte-identical; otherwise `None`, and the
+/// caller falls back to the line merge.
+fn try_container_merge(
+    base: UnitRef<'_>,
+    l: UnitRef<'_>,
+    r: UnitRef<'_>,
+    depth: usize,
+) -> Option<(Resolution, UnitBody)> {
+    if depth == 0 || base.lead != l.lead || base.lead != r.lead {
         return None;
     }
-    if !(recursable(base.def.kind) && l.def.kind == base.def.kind && r.def.kind == base.def.kind) {
+    let kind = base.item.def.kind;
+    if !(recursable(kind) && l.item.def.kind == kind && r.item.def.kind == kind) {
         return None;
     }
-    let bp = split_container(&base.text)?;
-    let lp = split_container(&l.text)?;
-    let rp = split_container(&r.text)?;
+    let bp = split_container(&base.item.text)?;
+    let lp = split_container(&l.item.text)?;
+    let rp = split_container(&r.item.text)?;
     if !(bp.header == lp.header && bp.header == rp.header) {
         return None;
     }
@@ -676,165 +820,242 @@ fn try_container_merge(base: &Item, l: &Item, r: &Item, depth: usize) -> Option<
         return None;
     }
 
-    let out = structural_merge(&bp.members, &lp.members, &rp.members, depth - 1);
-    let rendered = format!("{}{}{}", bp.header, out.merged, bp.footer);
-    if out.conflicts.is_empty() && out.carried.is_empty() {
-        Some(Resolution::Keep(rendered))
+    let (out, inner) = structural_merge(&bp.members, &lp.members, &rp.members, depth - 1);
+    let prefix = format!("{}{}", base.lead, bp.header);
+    let rendered = format!("{prefix}{}{}", out.merged, bp.footer);
+    let res = if out.conflicts.is_empty() && out.carried.is_empty() {
+        Resolution::Keep(rendered)
     } else if out.conflicts.is_empty() {
-        Some(Resolution::Carry {
+        Resolution::Carry {
             rendered,
             carried: out.carried,
-        })
+        }
     } else {
         // Fresh member-level conflicts (carried ones, if any, are folded into
         // the conflict list so no value is lost at this boundary).
         let mut conflicts = out.conflicts;
         conflicts.extend(out.carried);
-        Some(Resolution::Conflict {
+        Resolution::Conflict {
             rendered,
             conflicts,
-        })
-    }
+        }
+    };
+    let body = UnitBody::Container {
+        prefix,
+        inner: Box::new(inner),
+        suffix: bp.footer,
+    };
+    Some((res, body))
 }
 
 // ---------------------------------------------------------------------------
 // The merge
 // ---------------------------------------------------------------------------
 
-/// Run the full definition-granularity structural merge over three segmentations.
+/// Accumulates the merged text, the conflict lists and the certificate.
+#[derive(Default)]
+struct Assembly {
+    merged: String,
+    conflicts: Vec<Conflict>,
+    carried: Vec<Conflict>,
+    units: Vec<Unit>,
+}
+
+impl Assembly {
+    /// Emit a resolved unit and record it in the certificate.
+    fn emit(&mut self, sides: [Option<UnitRef<'_>>; 3], res: Resolution, body: UnitBody) {
+        match res {
+            Resolution::Keep(text) => self.merged.push_str(&text),
+            Resolution::Drop => {}
+            Resolution::Conflict {
+                rendered,
+                mut conflicts,
+            } => {
+                self.conflicts.append(&mut conflicts);
+                self.merged.push_str(&rendered);
+            }
+            Resolution::Carry {
+                rendered,
+                mut carried,
+            } => {
+                self.carried.append(&mut carried);
+                self.merged.push_str(&rendered);
+            }
+        }
+        let [b, l, r] = sides;
+        self.units.push(Unit {
+            base: b.map(|u| u.segment()),
+            left: l.map(|u| u.segment()),
+            right: r.map(|u| u.segment()),
+            body,
+        });
+    }
+}
+
+/// `ids` sorted ascending (side order).
+fn sorted(ids: &[usize]) -> Vec<usize> {
+    let mut v = ids.to_vec();
+    v.sort_unstable();
+    v
+}
+
+/// For every item of a side, the base index of the nearest item at or before
+/// it on that side that pairs with a base item; `None` when there is none.
+/// An added item's anchor is where it is emitted.
+fn anchors(pairing: &Pairing, side_len: usize) -> Vec<Option<usize>> {
+    let mut side_to_base = vec![None; side_len];
+    for (b, s) in pairing.base_to_side.iter().enumerate() {
+        if let Some(slot) = s.and_then(|s| side_to_base.get_mut(s)) {
+            *slot = Some(b);
+        }
+    }
+    let mut out = Vec::with_capacity(side_len);
+    let mut last = None;
+    for paired in side_to_base {
+        if paired.is_some() {
+            last = paired;
+        }
+        out.push(last);
+    }
+    out
+}
+
+/// The added units of both sides and where each is anchored.
+struct Adds<'s> {
+    left: &'s Segmentation,
+    right: &'s Segmentation,
+    left_added: Vec<usize>,
+    right_added: Vec<usize>,
+    left_anchor: &'s [Option<usize>],
+    right_anchor: &'s [Option<usize>],
+    consumed_right: Vec<bool>,
+}
+
+impl Adds<'_> {
+    /// Emit the units anchored at `anchor`: left adds in left order (each
+    /// deduplicated against a right add of the same identity), then the
+    /// remaining right adds in right order.
+    fn emit(&mut self, asm: &mut Assembly, anchor: Option<usize>) {
+        let left_here: Vec<usize> = self
+            .left_added
+            .iter()
+            .copied()
+            .filter(|&j| self.left_anchor.get(j).copied().flatten() == anchor)
+            .collect();
+        for lj in left_here {
+            let Some(lu) = self.left.unit(lj) else {
+                continue;
+            };
+            // Look for an unconsumed right-added item with the same (kind, path).
+            let counterpart = self.right_added.iter().copied().find(|&rj| {
+                !self.consumed_right.get(rj).copied().unwrap_or(true)
+                    && self.right.item_at(rj).is_some_and(|ri| {
+                        ri.def.kind == lu.item.def.kind && ri.def.path == lu.item.def.path
+                    })
+            });
+            let Some(ru) = counterpart.and_then(|rj| self.right.unit(rj)) else {
+                let res = keep_or_carry(lu);
+                let body = res.flat_body();
+                asm.emit([None, Some(lu), None], res, body);
+                continue;
+            };
+            if let Some(slot) = self.consumed_right.get_mut(ru.pos) {
+                *slot = true;
+            }
+            // Added on both: identical ⇒ include once; differing ⇒ conflict.
+            let res = if ru.full() == lu.full() {
+                keep_or_carry(lu)
+            } else {
+                unit_conflict(None, Some(lu), Some(ru))
+            };
+            let body = res.flat_body();
+            asm.emit([None, Some(lu), Some(ru)], res, body);
+        }
+        let right_here: Vec<usize> = self
+            .right_added
+            .iter()
+            .copied()
+            .filter(|&j| self.right_anchor.get(j).copied().flatten() == anchor)
+            .collect();
+        for rj in right_here {
+            if self.consumed_right.get(rj).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some(ru) = self.right.unit(rj) else {
+                continue;
+            };
+            let res = keep_or_carry(ru);
+            let body = res.flat_body();
+            asm.emit([None, None, Some(ru)], res, body);
+        }
+    }
+}
+
+/// Run the full definition-granularity structural merge over three
+/// segmentations, returning the driver output and the certificate the kernel
+/// checks it against.
 fn structural_merge(
     base: &Segmentation,
     left: &Segmentation,
     right: &Segmentation,
     depth: usize,
-) -> DriverOutput {
+) -> (DriverOutput, MergeCertificate) {
     let left_pair = pair(base, left);
     let right_pair = pair(base, right);
+    let mut asm = Assembly::default();
 
-    // (leading gap, body) segments accumulated in canonical order.
-    let mut out: Vec<(String, String)> = Vec::new();
-    let mut conflicts: Vec<Conflict> = Vec::new();
-    let mut carried: Vec<Conflict> = Vec::new();
+    // Each added unit is anchored after the nearest preceding unit on its own
+    // side that survives from the base (or at the start), so it lands where
+    // its author put it, with the trivia written for that spot.
+    let left_anchor = anchors(&left_pair, left.items.len());
+    let right_anchor = anchors(&right_pair, right.items.len());
+    let mut adds = Adds {
+        left,
+        right,
+        left_added: sorted(&left_pair.added),
+        right_added: sorted(&right_pair.added),
+        left_anchor: &left_anchor,
+        right_anchor: &right_anchor,
+        consumed_right: vec![false; right.items.len()],
+    };
 
-    // 1. Surviving base items, in base order.
-    for (i, item) in base.items.iter().enumerate() {
-        let l = left_pair
-            .base_to_side
-            .get(i)
-            .copied()
-            .flatten()
-            .and_then(|n| left.item_at(n));
-        let r = right_pair
-            .base_to_side
-            .get(i)
-            .copied()
-            .flatten()
-            .and_then(|n| right.item_at(n));
-        let leading = base.gaps.get(i).cloned().unwrap_or_default();
-        match resolve_base_item(item, l, r, depth) {
-            Resolution::Keep(body) => out.push((leading, body)),
-            Resolution::Drop => { /* item removed: its leading gap goes too */ }
-            Resolution::Conflict {
-                rendered,
-                conflicts: mut cs,
-            } => {
-                conflicts.append(&mut cs);
-                out.push((leading, rendered));
-            }
-            Resolution::Carry {
-                rendered,
-                carried: mut cv,
-            } => {
-                carried.append(&mut cv);
-                out.push((leading, rendered));
-            }
+    adds.emit(&mut asm, None);
+    for i in 0..base.items.len() {
+        // A surviving base unit, in base order …
+        if let Some(b) = base.unit(i) {
+            let paired = |p: &Pairing| p.base_to_side.get(i).copied().flatten();
+            let l = paired(&left_pair).and_then(|n| left.unit(n));
+            let r = paired(&right_pair).and_then(|n| right.unit(n));
+            let (res, body) = resolve_base_item(b, l, r, depth);
+            asm.emit([Some(b), l, r], res, body);
         }
+        // … then the units each side added right after it.
+        adds.emit(&mut asm, Some(i));
     }
 
-    // 2. Items added only on the left, then reconcile with right-added of the
-    //    same identity; 3. remaining right-added. `consumed_right` tracks which
-    //    right-added indices were matched to a left-added item.
-    let mut consumed_right = vec![false; right.items.len()];
+    // 4. The trailing text closes the document.
+    let (bt, lt, rt) = (base.trailing(), left.trailing(), right.trailing());
+    let (trailing, mut tc) = merge_trailing(bt, lt, rt);
+    asm.merged.push_str(&trailing);
+    asm.conflicts.append(&mut tc);
+    asm.units.push(Unit {
+        base: Some(Segment::new(base.items.len(), bt)),
+        left: Some(Segment::new(left.items.len(), lt)),
+        right: Some(Segment::new(right.items.len(), rt)),
+        body: UnitBody::Flat {
+            merged: Some(trailing),
+        },
+    });
 
-    for &lj in &left_pair.added {
-        let Some(litem) = left.item_at(lj) else {
-            continue;
-        };
-        let leading = left.gaps.get(lj).cloned().unwrap_or_default();
-        // Look for a right-added item with the same (kind, path).
-        let counterpart = right_pair.added.iter().copied().find(|&rj| {
-            !consumed_right.get(rj).copied().unwrap_or(true)
-                && right.item_at(rj).is_some_and(|ri| {
-                    ri.def.kind == litem.def.kind && ri.def.path == litem.def.path
-                })
-        });
-        match counterpart {
-            Some(rj) => {
-                if let Some(slot) = consumed_right.get_mut(rj) {
-                    *slot = true;
-                }
-                let ritem = right.item_at(rj);
-                let rtext = ritem.map(|it| it.original_text.as_str()).unwrap_or("");
-                if rtext == litem.original_text {
-                    // Added on both, identical ⇒ include once.
-                    push_added(&mut out, &mut conflicts, &mut carried, leading, litem);
-                } else {
-                    // Added on both, same name/kind but differing ⇒ conflict.
-                    conflicts.push(Conflict {
-                        base: Vec::new(),
-                        left: lines(&litem.original_text),
-                        right: lines(rtext),
-                    });
-                    out.push((leading, render_conflict(&litem.original_text, rtext)));
-                }
-            }
-            None => push_added(&mut out, &mut conflicts, &mut carried, leading, litem),
-        }
-    }
-
-    // 3. Right-added items with no left counterpart, in right order.
-    for &rj in &right_pair.added {
-        if consumed_right.get(rj).copied().unwrap_or(false) {
-            continue;
-        }
-        let Some(ritem) = right.item_at(rj) else {
-            continue;
-        };
-        let leading = right.gaps.get(rj).cloned().unwrap_or_default();
-        push_added(&mut out, &mut conflicts, &mut carried, leading, ritem);
-    }
-
-    // Assemble: each segment is its leading gap followed by its body, then the
-    // base file's trailing gap closes the document.
-    let mut merged = String::new();
-    for (gap, body) in &out {
-        merged.push_str(gap);
-        merged.push_str(body);
-    }
-    if let Some(trailing) = base.gaps.last() {
-        merged.push_str(trailing);
-    }
-
-    DriverOutput {
-        merged,
-        conflicts,
-        carried,
+    let cert = MergeCertificate { units: asm.units };
+    let out = DriverOutput {
+        certificate: asm.conflicts.is_empty().then(|| cert.clone()),
+        merged: asm.merged,
+        conflicts: asm.conflicts,
+        carried: asm.carried,
         driver: "rust-structural",
-    }
-}
-
-/// Emit an added item, propagating any conflict values it carries.
-fn push_added(
-    out: &mut Vec<(String, String)>,
-    _conflicts: &mut [Conflict],
-    carried: &mut Vec<Conflict>,
-    leading: String,
-    item: &Item,
-) {
-    if !item.carried.is_empty() {
-        carried.extend(item.carried.iter().cloned());
-    }
-    out.push((leading, item.original_text.clone()));
+    };
+    (out, cert)
 }
 
 // ---------------------------------------------------------------------------

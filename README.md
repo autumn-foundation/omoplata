@@ -247,9 +247,14 @@ shipped** — recorded here so the reductions stay honest:
   `omo conflicts <file>` lists them pinned to their definitions. `omo rebase` /
   `omo autorebase` carry conflicts as values through the change graph and op log
   rather than blocking.
-- **Kernel admission is a live boundary:** `omo merge-file` passes every clean
-  driver proposal through `kernel::certify`, downgrading to a Conflict when the
-  kernel cannot independently witness it; `omo admit` runs the kernel directly.
+- **Kernel admission is a live boundary on every merge path (ADR-0013):** every
+  clean driver proposal, in `omo merge-file` and in the reconciliation behind
+  `omo land` / `omo push` / `omo reconcile`, passes one admission gate. The
+  kernel admits it by a **merge certificate** (every input byte accounted for,
+  each unit merged by an admissible rule, every side's order kept; Verus C1-C4)
+  or by a whole-file commutation witness; otherwise the kernel's own clean line
+  merge replaces it, or it is downgraded to a Conflict. `omo admit` runs the
+  kernel directly.
 
 **Genuinely still reduced or not implemented from the design doc:**
 
@@ -261,9 +266,8 @@ shipped** — recorded here so the reductions stay honest:
   thresholds and named-reviewer policies await the bi-temporal approval model
   (§5.6). **Batch disjointness and backport certificates use identity/support
   witnesses**, not the general I5 commutation certificate (future work, ADR-0009).
-- The **I8 kernel-admission check** is hosted at `merge-file`/`admit`, but is not
-  yet threaded as a mandatory gate through the landing path or every driver call
-  site — future work.
+- **Certificates for Mergiraf.** Mergiraf proposals carry no certificate, so they
+  are admitted only when they equal the kernel's own line merge (ADR-0013).
 - Git **packfile/delta decoding** (index v2, packfile v2/v3, `OFS_DELTA`, `REF_DELTA`) and **wire-protocol fetch over local transport** (`omo git fetch`) are implemented, closing the I9 `import → export → bit-identical` loop across both loose and packed objects. Outstanding git future work is **push (`receive-pack`)** (which requires a packfile encoder) and **networked (`http`/`ssh`) socket transports** (not offline-testable).
 - Multi-language structural drivers **beyond Rust**, any **server/forge**, and any
   **UI beyond the CLI** are explicitly out of v1 scope.

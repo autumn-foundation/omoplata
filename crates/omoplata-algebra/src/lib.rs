@@ -38,6 +38,7 @@
 //! assert_eq!(apply(&patch, &base).unwrap(), target);
 //! ```
 
+pub mod certificate;
 mod commute;
 mod doc;
 pub mod kernel;
@@ -46,16 +47,22 @@ mod patch;
 pub mod rebase;
 pub mod validation;
 
+pub use certificate::{
+    line_certificate, unit_admissible, verify_certificate, CertificateError, MergeCertificate,
+    Segment, Side, Unit, UnitBody,
+};
 pub use commute::{combine, commute, Commutation};
 pub use doc::Doc;
 pub use kernel::{admit, certify, verify_witness, Admission, CommutationWitness};
-pub use merge::{merge3, Conflict, Merge, CONFLICT_END, CONFLICT_SEP, CONFLICT_START};
+pub use merge::{
+    merge3, merge3_regions, Conflict, Merge, Region, CONFLICT_END, CONFLICT_SEP, CONFLICT_START,
+};
 pub use patch::{apply, diff, ApplyError, Hunk, Patch};
 pub use rebase::{
     rebase, rebase_merge, rebase_stack, resolve, resolve_all, Rebased, REBASE_MINE, REBASE_ONTO,
     REBASE_SEP,
 };
-pub use validation::{dynamic_validate, Validated};
+pub use validation::{dynamic_validate, validate_admitted, Validated};
 
 #[cfg(test)]
 mod tests;

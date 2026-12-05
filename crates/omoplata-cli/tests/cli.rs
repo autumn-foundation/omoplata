@@ -260,14 +260,12 @@ fn revset_unknown_ref_fails() {
 }
 
 #[test]
-fn merge_file_rust_structural_downgraded_by_kernel() {
-    // Both sides append a new top-level fn at the same location: the Rust
-    // structural driver (an untrusted proposer) merges cleanly, but the two
-    // appends land at the same line-level anchor, so the trusted kernel cannot
-    // produce an independent commutation witness for the driver's chosen order.
-    // The LCF gate downgrades the proposal to a conflict (I8): the driver's
-    // clean output still appears on stdout, but the kernel refuses to admit it
-    // and the exit code is non-zero.
+fn merge_file_rust_two_sided_append_admitted_by_certificate() {
+    // Both sides append a new top-level fn at the same location. The two
+    // appends land at the same line-level anchor, so the whole-file line kernel
+    // has no commutation witness for them; the structural driver's merge
+    // certificate (each item a unit, every input byte accounted for) is what
+    // the kernel checks and admits (I8/I11).
     let dir = tempdir().unwrap();
     let base = dir.path().join("base.rs");
     let left = dir.path().join("left.rs");
@@ -281,13 +279,58 @@ fn merge_file_rust_structural_downgraded_by_kernel() {
         .arg(&left)
         .arg(&right)
         .assert()
-        .failure()
-        .stdout(predicate::str::contains("fn c()"))
-        .stdout(predicate::str::contains("fn d()"))
+        .success()
+        .stdout("fn a() {}\n\nfn b() {}\n\nfn c() {}\n\nfn d() {}\n")
         .stderr(predicate::str::contains(
             "rust-structural merge: 0 conflict(s)",
         ))
-        .stderr(predicate::str::contains("kernel: downgraded to conflict"));
+        .stderr(predicate::str::contains(
+            "kernel: admitted (merge certificate",
+        ));
+}
+
+#[test]
+fn merge_file_keeps_one_sided_doc_comment_edit() {
+    // Regression: the structural driver used to keep the base's doc comment
+    // when the other side edited elsewhere, silently dropping the left edit.
+    let dir = tempdir().unwrap();
+    let base = dir.path().join("base.rs");
+    let left = dir.path().join("left.rs");
+    let right = dir.path().join("right.rs");
+    std::fs::write(&base, "/// doc\nfn a() {}\n").unwrap();
+    std::fs::write(&left, "/// doc CHANGED\nfn a() {}\n").unwrap();
+    std::fs::write(&right, "/// doc\nfn a() {}\n\nfn b() {}\n").unwrap();
+    omo()
+        .arg("merge-file")
+        .arg(&base)
+        .arg(&left)
+        .arg(&right)
+        .assert()
+        .success()
+        .stdout("/// doc CHANGED\nfn a() {}\n\nfn b() {}\n");
+}
+
+#[test]
+fn merge_file_admits_identical_edits() {
+    // Both sides make the same change: the whole-file line kernel has no
+    // witness for identical hunks, but the line driver's region certificate
+    // admits taking the shared change once.
+    let dir = tempdir().unwrap();
+    let base = dir.path().join("base.txt");
+    let left = dir.path().join("left.txt");
+    let right = dir.path().join("right.txt");
+    std::fs::write(&base, "a\nb\n").unwrap();
+    std::fs::write(&left, "a\nB\n").unwrap();
+    std::fs::write(&right, "a\nB\n").unwrap();
+    omo()
+        .arg("merge-file")
+        .arg(&base)
+        .arg(&left)
+        .arg(&right)
+        .assert()
+        .success()
+        .stdout("a\nB\n")
+        .stderr(predicate::str::contains("kernel: admitted"));
 }
 
 #[test]

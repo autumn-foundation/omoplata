@@ -64,12 +64,14 @@
 //! ```
 
 mod error;
+pub mod gate;
 mod line;
 mod mergiraf;
 pub mod resolve;
 pub mod rust;
 
 pub use error::DriverError;
+pub use gate::{admitted_merge, Evidence, GatedMerge, Verdict};
 pub use line::LineDriver;
 pub use mergiraf::{mergiraf_available, parse_diff3_conflicts, supports_extension, MergirafDriver};
 pub use rust::RustStructuralDriver;
@@ -112,6 +114,11 @@ pub struct DriverOutput {
     pub carried: Vec<omoplata_algebra::Conflict>,
     /// The name of the driver that produced this output.
     pub driver: &'static str,
+    /// The driver's checkable claim about a clean merge, for the kernel's
+    /// certificate admission ([`omoplata_algebra::verify_certificate`]).
+    /// `None` when the driver offers no certificate (it then has to match the
+    /// kernel's own line merge to be admitted; see [`gate`]).
+    pub certificate: Option<omoplata_algebra::MergeCertificate>,
 }
 
 impl DriverOutput {

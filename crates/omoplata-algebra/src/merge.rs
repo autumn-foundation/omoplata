@@ -81,6 +81,48 @@ impl Merge {
 /// `merge_takes_the_changed_side` and `merge_identical_edits`.
 #[must_use]
 pub fn merge3(base: &Doc, left: &Doc, right: &Doc) -> Merge {
+    let mut merged: Vec<String> = Vec::new();
+    let mut conflicts: Vec<Conflict> = Vec::new();
+    for region in merge3_regions(base, left, right) {
+        emit_region(
+            &region.base,
+            &region.left,
+            &region.right,
+            &mut merged,
+            &mut conflicts,
+        );
+    }
+    Merge {
+        merged: Doc::from_lines(merged),
+        conflicts,
+    }
+}
+
+/// One aligned region of a three-way merge: the base, left, and right line
+/// spans that [`merge3`] classifies as a unit.
+///
+/// Stable runs (lines matched in all three) are regions whose three spans are
+/// equal; change regions differ on at least one side. Concatenating every
+/// region's `base` (resp. `left`, `right`) in order reproduces that document's
+/// lines exactly — the decomposition is total and faithful, which is what lets
+/// a line merge be stated as a kernel-checkable
+/// [`MergeCertificate`](crate::certificate::MergeCertificate).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Region {
+    /// The base lines of this region.
+    pub base: Vec<String>,
+    /// The left side's lines for this region.
+    pub left: Vec<String>,
+    /// The right side's lines for this region.
+    pub right: Vec<String>,
+}
+
+/// Align `base`, `left`, and `right` into the ordered [`Region`]s [`merge3`]
+/// classifies.
+///
+/// Every line of each document belongs to exactly one region, in order.
+#[must_use]
+pub fn merge3_regions(base: &Doc, left: &Doc, right: &Doc) -> Vec<Region> {
     let b = base.lines();
     let l = left.lines();
     let r = right.lines();
@@ -96,23 +138,36 @@ pub fn merge3(base: &Doc, left: &Doc, right: &Doc) -> Merge {
         lb[o] = Some(bx);
     }
 
-    let mut merged: Vec<String> = Vec::new();
-    let mut conflicts: Vec<Conflict> = Vec::new();
+    let mut regions: Vec<Region> = Vec::new();
     let (mut i, mut a, mut bx) = (0usize, 0usize, 0usize);
 
     loop {
-        // Emit a stable run: base lines matched, at the current cursors, in both
+        // A stable run: base lines matched, at the current cursors, in both
         // sides simultaneously. These are the sync anchors between regions.
+        let start = i;
         while i < b.len() && la[i] == Some(a) && lb[i] == Some(bx) {
-            merged.push(b[i].clone());
             i += 1;
             a += 1;
             bx += 1;
         }
+        if i > start {
+            let run = b[start..i].to_vec();
+            regions.push(Region {
+                base: run.clone(),
+                left: run.clone(),
+                right: run,
+            });
+        }
         if i >= b.len() {
             // Trailing change region: whatever remains of each side after the
             // last common base line.
-            emit_region(&[], &l[a..], &r[bx..], &mut merged, &mut conflicts);
+            if a < l.len() || bx < r.len() {
+                regions.push(Region {
+                    base: Vec::new(),
+                    left: l[a..].to_vec(),
+                    right: r[bx..].to_vec(),
+                });
+            }
             break;
         }
 
@@ -129,16 +184,17 @@ pub fn merge3(base: &Doc, left: &Doc, right: &Doc) -> Merge {
             (l.len(), r.len())
         };
 
-        emit_region(&b[i..j], &l[a..a2], &r[bx..b2], &mut merged, &mut conflicts);
+        regions.push(Region {
+            base: b[i..j].to_vec(),
+            left: l[a..a2].to_vec(),
+            right: r[bx..b2].to_vec(),
+        });
         i = j;
         a = a2;
         bx = b2;
     }
 
-    Merge {
-        merged: Doc::from_lines(merged),
-        conflicts,
-    }
+    regions
 }
 
 /// Classify and emit one change region.
