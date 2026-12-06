@@ -65,7 +65,8 @@ level the result is exactly the changed side.
 - The **line driver** certifies a clean `merge3` with one unit per aligned
   region (`merge3_regions`). This admits identical edits on both sides, which
   the whole-file line kernel cannot witness.
-- **Mergiraf** emits no certificate.
+- **Mergiraf** returns only merged text. Its proposal gets an *aligned
+  certificate* derived from the outside (§4).
 
 ### 3. One gate (`omoplata_drivers::gate::admitted_merge`)
 
@@ -84,6 +85,50 @@ The gate has two kinds of output, a checked merge or conflict values, as I8
 requires. Admitted merges that carry conflict values from their inputs are now
 checked too; `merge-file` used to skip the kernel for them.
 
+### 4. Aligned certificates for Mergiraf (amendment, Dec 2026)
+
+Mergiraf is a separate GPL program behind a process boundary; it reports a
+merged file and an exit code, not the units it merged. So the certificate is
+derived outside it, by `omoplata_drivers::align_certificate`, from the three
+inputs and the proposal alone:
+
+1. Each input is split into lines that keep their `\n`, so units reassemble
+   every input byte for byte.
+2. Left and right are each diffed against the base with the kernel's own line
+   `diff`. Each hunk is a base range and its replacement on that side.
+3. Hunks are grouped. A hunk the other side does not touch is a one-sided unit.
+   Two *pure insertions at the same base position*, one per side, become two
+   one-sided units; their order in the result is read from the proposal.
+   Hunks whose base ranges overlap become one unit present on all three
+   sides, merged only if both agree, one side is unchanged, or the line kernel
+   `admit`s that unit. Unchanged lines are stable units.
+4. The proposal must be exactly the units' merged texts in order; otherwise
+   there is no certificate.
+
+The derivation is an untrusted proposer like Mergiraf itself: the gate still
+runs `verify_certificate`, and a wrong cut can only cost a clean merge. The
+kernel is unchanged. C5 in `verus/omoplata_certificate_model.rs` proves what
+the cut relies on: over a level where no unit is changed on both sides, the
+merged text is every unit's changed version in order, so two insertions at one
+anchor both reach the result and nothing else does.
+
+This admits the case Mergiraf adds over a line merge in practice: two agents
+appending members to one Python or JavaScript class (`kernel: admitted (merge
+certificate: N units)`). It does not admit merges whose output contains a line
+neither side wrote, because the kernel never sees the syntax that would
+justify it. Mergiraf's output for such merges stays a proposal the kernel
+replaces or downgrades.
+
+Alternatives considered:
+
+- **Parse Mergiraf's `--debug` output or its review store.** Both are
+  undocumented and change between releases; the brief pins a stable CLI only.
+- **Link Mergiraf as a library to get its merge tree.** GPL-3.0-only and an
+  explicitly unstable API (see `mergiraf.rs`).
+- **A new token-level unit kind** so a comma-only change could be certified.
+  It needs a tokenizer per language in the kernel, which is the parsing the
+  kernel is designed not to do. Deferred.
+
 ## Consequences
 
 - `omo merge-file` admits clean Rust structural merges it used to downgrade;
@@ -93,8 +138,11 @@ checked too; `merge-file` used to skip the kernel for them.
   refuses a proposal, `land` says so on stderr.
 - Two sides adding an identical item with different blank lines before it no
   longer dedupe; they conflict. Units compare with their trivia.
-- Mergiraf proposals are admitted only when they equal the kernel's own line
-  merge. A Mergiraf certificate is future work.
+- Mergiraf proposals are admitted by an aligned certificate (§4) when the
+  line-aligned cut reproduces them, else only when they equal the kernel's own
+  line merge. A proposal that writes a line neither side wrote (a JSON comma
+  added after the previous last key, a reformatted declaration) is still
+  downgraded.
 - Order checking assumes the proposer's added units can sit next to surviving
   ones in any order the sides allow; for Rust items that order carries no
   meaning beyond `macro_rules!` textual scoping, which the driver keeps by

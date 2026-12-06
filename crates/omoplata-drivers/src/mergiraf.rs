@@ -35,6 +35,12 @@
 //! this driver returns are the source of truth (§5.4), and the marker-rendered
 //! text is a human view derived from them.
 //!
+//! A clean Mergiraf merge carries a merge certificate derived by
+//! [`align_certificate`](crate::align_certificate): the proposal is lined up
+//! against the three inputs and cut into units the kernel checks (ADR-0013).
+//! Mergiraf proposals the line-aligned cut cannot explain carry no
+//! certificate, and the gate falls back to the kernel's own line merge.
+//!
 //! # Availability
 //!
 //! Mergiraf is optional. [`mergiraf_available`] performs a cached
@@ -49,7 +55,7 @@ use std::sync::OnceLock;
 
 use omoplata_algebra::Conflict;
 
-use crate::{DriverError, DriverOutput, MergeDriver, MergeInput};
+use crate::{align_certificate, DriverError, DriverOutput, MergeDriver, MergeInput};
 
 /// The stable conflict-marker labels passed to `mergiraf` so its diff3 output is
 /// deterministic and matches this crate's parser. `left`/`base`/`right` line up
@@ -167,12 +173,15 @@ impl MergeDriver for MergirafDriver {
         match code {
             Some(0) => {
                 let merged = read_out(&out_path)?;
+                // Mergiraf explains nothing, so derive the claim from the
+                // outside; the gate still verifies it (ADR-0013).
+                let certificate = align_certificate(input.base, input.left, input.right, &merged);
                 Ok(DriverOutput {
                     merged,
                     conflicts: Vec::new(),
                     carried: Vec::new(),
                     driver: self.name(),
-                    certificate: None,
+                    certificate,
                 })
             }
             Some(1) => {
