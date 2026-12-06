@@ -274,7 +274,8 @@ fn walk(
 ///
 /// # Errors
 /// [`GitError::Wire`] if `git receive-pack` cannot be spawned or exits
-/// non-zero, [`GitError::WireProto`] on a malformed advertisement or report,
+/// non-zero, [`GitError::BadRef`] if two updates name the same ref,
+/// [`GitError::WireProto`] on a malformed advertisement or report,
 /// [`GitError::MissingObject`] if `src` lacks an object the new tips reach,
 /// or a pack-writing or read error. If the remote reports that it could not
 /// unpack the pack, that is a [`GitError::Wire`] error and no ref moved.
@@ -283,6 +284,16 @@ pub fn push_local(
     src: &mut GitObjectSource,
     updates: &[RefUpdate],
 ) -> Result<WirePush, GitError> {
+    // Two updates of one ref cannot both be applied, and the remote would
+    // report them under one name. Refuse before anything is spawned, as git
+    // does ("multiple updates for ref … not allowed").
+    let mut dsts = HashSet::new();
+    if let Some(dup) = updates.iter().find(|u| !dsts.insert(u.dst.as_str())) {
+        return Err(GitError::BadRef {
+            name: dup.dst.clone(),
+            reason: "more than one update for this ref in one push",
+        });
+    }
     let dir = resolve_local_path(url_or_path);
     let mut child = spawn_service("receive-pack", &dir)?;
     match push_session(&mut child, src, updates) {

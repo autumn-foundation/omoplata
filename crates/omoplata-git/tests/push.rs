@@ -450,3 +450,30 @@ fn push_to_a_shallow_remote_sends_what_is_behind_its_boundary() {
     assert_eq!(git(&remote, &["rev-parse", "old"]), first.hex());
     assert_eq!(git(&remote, &["log", "--format=%s", "old"]), "first");
 }
+
+#[test]
+fn two_updates_of_one_ref_are_refused_before_anything_is_sent() {
+    if !git_available() {
+        eprintln!("note: `git` not on PATH; skipping");
+        return;
+    }
+    let (work, root) = source_repo();
+    let remote = bare_remote(work.path(), "remote.git");
+    let head = GitOid::from_hex(&git(&root, &["rev-parse", "HEAD"])).unwrap();
+    let first = GitOid::from_hex(&git(&root, &["rev-parse", "HEAD~1"])).unwrap();
+    let mut src = GitObjectSource::new(&root.join(".git"));
+    let err = push_local(
+        remote.to_str().unwrap(),
+        &mut src,
+        &[
+            update("refs/tags/release", Some(first), false),
+            update("refs/tags/release", Some(head), false),
+        ],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, omoplata_git::GitError::BadRef { name, .. } if name == "refs/tags/release"),
+        "{err}"
+    );
+    assert!(read_refs(&remote).unwrap().is_empty(), "no ref moved");
+}
