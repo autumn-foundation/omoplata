@@ -98,8 +98,10 @@ fn rebase(p: &Patch, other: &Patch) -> Patch {
 /// PROOF OBLIGATION (I5 — commutation soundness): if this returns
 /// [`Commutation::Independent`], then
 /// `apply(apply(base, p), q_rebased) == apply(apply(base, q), p_rebased)`
-/// exactly (and both equal the fully-merged document). Guarded by
-/// `disjoint_commutes_both_orders`.
+/// exactly (and both equal the fully-merged document). Machine-checked against a
+/// model of this function (`i5_commutation_sound` in
+/// `verus/omoplata_commute_model.rs`); `disjoint_commutes_both_orders` ties this
+/// code to that model.
 ///
 /// PROOF OBLIGATION (I8 — admission, no third output): the result is either a
 /// witnessed [`Commutation::Independent`] or an [`Commutation::Overlap`]; there

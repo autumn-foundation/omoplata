@@ -15,8 +15,8 @@
 //     I5 "fall out"): disjoint-support patches commute
 //     -> proof fn `i10_disjoint_commute`  (discharged for the length-preserving
 //        core, in which the non-rebased commutation literally holds; the
-//        general length-changing case needs coordinate rebase and remains
-//        property-tested — see ADR-0003).
+//        general length-changing case needs coordinate rebase and is proven
+//        in `omoplata_commute_model.rs` — see ADR-0003).
 //
 // WHAT THIS IS NOT. The *shipping* `diff`/`apply`/`commute` functions are not
 // themselves Verus-verified — they remain trusted-by-testing, guarded by the
@@ -183,8 +183,8 @@ spec fn splice(base: Doc, start: nat, remove: Seq<int>, insert: Seq<int>) -> Doc
 // composable core in which the doc's non-rebased I10 statement
 //   apply(apply(base,p),q) == apply(apply(base,q),p)   (disjoint supports)
 // holds *without* the coordinate-rebase machinery. (The general
-// length-changing case needs rebase; see the README/ADR note — it remains
-// property-tested, not yet discharged here.)
+// length-changing case needs rebase and is proven in
+// `omoplata_commute_model.rs`, `i5_commutation_sound`.)
 //
 // Directional core: p lies wholly before q. design doc §4 Tier 0.
 proof fn i10_commute_ordered(
