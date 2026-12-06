@@ -26,6 +26,22 @@
 //       G5  idempotence: a second run with nothing new changes nothing
 //           -> `bridge_idempotent`
 //
+//   * Merging diverged git work into trunk (`merge_trees` in
+//     `crates/omoplata-cli/src/tree_merge.rs` and the merge commits `bridge`
+//     writes, ADR-0014):
+//       T1  no one-sided change is lost: a path only one side changed takes
+//           that side's content, and a change git made reaches the result
+//           whenever the path merges without a driver -> `t1_*`
+//       T2  the per-path decision is symmetric in ours/theirs -> `t2_symmetric`
+//       T3  a side with nothing new leaves the other tree unchanged, path for
+//           path -> `t3_nothing_new`
+//       M1  a merge commit fast-forwards both of its parents' branches, so the
+//           bridged branch can be pushed to the git branch it merged
+//           -> `m1_merge_fast_forwards_both`
+//       M2  merge states keep G1/G2 and only they may repeat their parent's
+//           tree; with no merges the bridge is exactly the old one
+//           -> `fold_m_extends`, `fold_m_tip`, `fold_m_without_merges`
+//
 // The shipping functions are not themselves verified; they are tested against
 // these properties (`crates/omoplata-store/src/batch.rs` tests,
 // `crates/omoplata-cli/tests/git_roundtrip.rs`). No `assume`, `admit`, or
@@ -266,6 +282,170 @@ pub proof fn bridge_runs_compose(b: Bridge, h: Seq<int>, h2: Seq<int>)
     fold_extends(run(b, h).chain, rest);
     assert(h2.subrange(b.covered as int, h2.len() as int) =~= a + rest);
     fold_concat(b.chain, a, rest);
+}
+
+// ===== Merging diverged git work into trunk (ADR-0014) =======================
+//
+// A path's content in one tree is `Option<int>`: `None` when the path is
+// absent. `merge3` is the per-path decision `tree_merge::trivial` makes;
+// `None` means both sides changed the path differently and a driver (through
+// the kernel gate, model C1-C4) must decide.
+
+pub open spec fn merge3(b: Option<int>, o: Option<int>, t: Option<int>) -> Option<Option<int>> {
+    if o == t || t == b {
+        Some(o)
+    } else if o == b {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+// T1: if only theirs (git) changed a path, the merge is theirs, deletions
+// included; if only ours (omo) changed it, the merge is ours.
+pub proof fn t1_one_sided(b: Option<int>, o: Option<int>, t: Option<int>)
+    ensures
+        o == b ==> merge3(b, o, t) == Some(t),
+        t == b ==> merge3(b, o, t) == Some(o),
+{
+}
+
+// T1, stated as "no dropped edit": whenever a path merges without a driver, a
+// change either side made is in the result.
+pub proof fn t1_changes_reach_the_result(b: Option<int>, o: Option<int>, t: Option<int>)
+    requires merge3(b, o, t).is_some(),
+    ensures
+        t != b ==> merge3(b, o, t) == Some(t),
+        o != b ==> merge3(b, o, t) == Some(o),
+{
+}
+
+// T2: swapping the sides never changes whether, or how, a path merges.
+pub proof fn t2_symmetric(b: Option<int>, o: Option<int>, t: Option<int>)
+    ensures merge3(b, o, t) == merge3(b, t, o),
+{
+}
+
+// A whole tree: path -> content.
+pub open spec fn merge_tree(
+    b: spec_fn(int) -> Option<int>,
+    o: spec_fn(int) -> Option<int>,
+    t: spec_fn(int) -> Option<int>,
+) -> spec_fn(int) -> Option<Option<int>> {
+    |p: int| merge3(b(p), o(p), t(p))
+}
+
+// T3: when git has nothing new (theirs is the base), the merge is ours on every
+// path, with no driver call; and the other way round.
+pub proof fn t3_nothing_new(b: spec_fn(int) -> Option<int>, o: spec_fn(int) -> Option<int>)
+    ensures
+        forall|p: int| #[trigger] merge_tree(b, o, b)(p) == Some(o(p)),
+        forall|p: int| #[trigger] merge_tree(b, b, o)(p) == Some(o(p)),
+{
+}
+
+// Git ancestry: a commit's ancestor set includes itself and its parents'
+// ancestor sets.
+pub open spec fn commit_ancestors(c: int, parents: Seq<Set<int>>) -> Set<int>
+    decreases parents.len(),
+{
+    if parents.len() == 0 {
+        Set::empty().insert(c)
+    } else {
+        commit_ancestors(c, parents.drop_last()).union(parents.last())
+    }
+}
+
+proof fn commit_ancestors_contains_parents(c: int, parents: Seq<Set<int>>, i: int)
+    requires 0 <= i < parents.len(),
+    ensures parents[i].subset_of(commit_ancestors(c, parents)),
+    decreases parents.len(),
+{
+    if i < parents.len() - 1 {
+        commit_ancestors_contains_parents(c, parents.drop_last(), i);
+    }
+}
+
+proof fn commit_ancestors_contains_self(c: int, parents: Seq<Set<int>>)
+    ensures commit_ancestors(c, parents).contains(c),
+    decreases parents.len(),
+{
+    if parents.len() > 0 {
+        commit_ancestors_contains_self(c, parents.drop_last());
+    }
+}
+
+// M1: the bridged merge commit m (parents: the previous bridged commit p and
+// the merged git commit g) has every ancestor of p and of g, so moving
+// `omo/trunk` from p to m and moving git `main` from g to m are both
+// fast-forwards.
+pub proof fn m1_merge_fast_forwards_both(m: int, p: Set<int>, g: Set<int>)
+    ensures
+        p.subset_of(commit_ancestors(m, seq![p, g])),
+        g.subset_of(commit_ancestors(m, seq![p, g])),
+        commit_ancestors(m, seq![p, g]).contains(m),
+{
+    commit_ancestors_contains_parents(m, seq![p, g], 0);
+    commit_ancestors_contains_parents(m, seq![p, g], 1);
+    commit_ancestors_contains_self(m, seq![p, g]);
+}
+
+// The bridge with merge states: a merge state always writes a commit (it adds
+// the git parent even when the tree repeats); any other state is `step`.
+pub open spec fn step_m(c: Seq<int>, x: int, merge: bool) -> Seq<int> {
+    if merge { c.push(x) } else { step(c, x) }
+}
+
+pub open spec fn fold_m(c: Seq<int>, h: Seq<(int, bool)>) -> Seq<int>
+    decreases h.len(),
+{
+    if h.len() == 0 { c } else { step_m(fold_m(c, h.drop_last()), h.last().0, h.last().1) }
+}
+
+// M2 / G1: a run with merges still only appends.
+pub proof fn fold_m_extends(c: Seq<int>, h: Seq<(int, bool)>)
+    ensures is_prefix(c, fold_m(c, h)),
+    decreases h.len(),
+{
+    if h.len() == 0 {
+        assert(c.subrange(0, c.len() as int) =~= c);
+    } else {
+        let p = fold_m(c, h.drop_last());
+        fold_m_extends(c, h.drop_last());
+        if h.last().1 {
+            assert(p.push(h.last().0).subrange(0, p.len() as int) =~= p);
+        } else {
+            step_extends(p, h.last().0);
+        }
+        prefix_trans(c, p, fold_m(c, h));
+    }
+}
+
+// M2 / G2: the tip is still trunk's latest state.
+pub proof fn fold_m_tip(c: Seq<int>, h: Seq<(int, bool)>)
+    requires h.len() > 0,
+    ensures fold_m(c, h).len() > 0, fold_m(c, h).last() == h.last().0,
+{
+}
+
+// M2: with no merge states, the bridge is exactly the bridge of ADR-0012, so
+// G3-G5 carry over unchanged.
+pub proof fn fold_m_without_merges(c: Seq<int>, h: Seq<(int, bool)>)
+    requires forall|i: int| 0 <= i < h.len() ==> !(#[trigger] h[i]).1,
+    ensures fold_m(c, h) == fold(c, h.map_values(|e: (int, bool)| e.0)),
+    decreases h.len(),
+{
+    if h.len() > 0 {
+        let hd = h.drop_last();
+        assert forall|i: int| 0 <= i < hd.len() implies !(#[trigger] hd[i]).1 by {
+            assert(hd[i] == h[i]);
+        }
+        fold_m_without_merges(c, hd);
+        assert(h.map_values(|e: (int, bool)| e.0).drop_last() =~= hd.map_values(
+            |e: (int, bool)| e.0,
+        ));
+        assert(!h[h.len() - 1].1);
+    }
 }
 
 fn main() {

@@ -163,46 +163,83 @@ pub fn write_git_tree(
     map: &mut GitMap,
     stats: &mut WriteStats,
 ) -> Result<GitOid, GitError> {
-    // Fast path: the base tree is already this exact omoplata tree.
-    if let Some(base_oid) = base {
-        if map.get(&base_oid).is_some_and(|e| &e.omo == tree) {
-            stats.reused += 1;
-            return Ok(base_oid);
-        }
+    let bases: Vec<GitOid> = base.into_iter().collect();
+    write_git_tree_from(repo, tree, &bases, src, map, stats)
+}
+
+/// [`write_git_tree`] for a commit with several parents (a merge, ADR-0014).
+///
+/// `bases` are the parents' git trees, first parent first. A path takes its
+/// mode from the first base that has it, so a file the second parent added
+/// keeps its executable bit, and a subtree or blob is reused from whichever
+/// base already holds exactly that omoplata content.
+///
+/// # Errors
+/// As [`write_git_tree`].
+pub fn write_git_tree_from(
+    repo: &Repository,
+    tree: &ObjectId,
+    bases: &[GitOid],
+    src: &mut GitObjectSource,
+    map: &mut GitMap,
+    stats: &mut WriteStats,
+) -> Result<GitOid, GitError> {
+    // Fast path: a base tree is already this exact omoplata tree.
+    if let Some(&reuse) = bases
+        .iter()
+        .find(|b| map.get(b).is_some_and(|e| &e.omo == tree))
+    {
+        stats.reused += 1;
+        return Ok(reuse);
     }
     let Object::Tree(omo_tree) = repo.read_object(tree)? else {
         return Err(GitError::Decode("expected an omoplata tree"));
     };
-    let base_entries: HashMap<String, GitTreeEntry> = match base {
-        Some(base_oid) => match src.get(base_oid)? {
+    // One name -> entry table per base, in parent order.
+    let mut base_entries: Vec<HashMap<String, GitTreeEntry>> = Vec::with_capacity(bases.len());
+    for base_oid in bases {
+        base_entries.push(match src.get(*base_oid)? {
             Some(GitObject::Tree(entries)) => {
                 entries.into_iter().map(|e| (e.name.clone(), e)).collect()
             }
             _ => HashMap::new(),
-        },
-        None => HashMap::new(),
-    };
+        });
+    }
 
     let mut entries = Vec::with_capacity(omo_tree.entries().len());
     for entry in omo_tree.entries() {
-        let prior = base_entries.get(&entry.name);
+        let priors: Vec<&GitTreeEntry> = base_entries
+            .iter()
+            .filter_map(|b| b.get(&entry.name))
+            .collect();
         let (mode, child) = match entry.kind {
             EntryKind::Tree => {
-                let base_sub = prior
+                let subs: Vec<GitOid> = priors
+                    .iter()
                     .filter(|p| is_tree_mode(&p.mode))
-                    .map(|p| GitOid::from_bytes(p.oid));
-                let child = write_git_tree(repo, &entry.id, base_sub, src, map, stats)?;
+                    .map(|p| GitOid::from_bytes(p.oid))
+                    .collect();
+                let child = write_git_tree_from(repo, &entry.id, &subs, src, map, stats)?;
                 ("40000".to_owned(), child)
             }
             EntryKind::Blob => {
-                let prior_blob = prior.filter(|p| !is_tree_mode(&p.mode));
-                let mode = prior_blob.map_or_else(|| "100644".to_owned(), |p| p.mode.clone());
-                let reuse = prior_blob
-                    .map(|p| GitOid::from_bytes(p.oid))
-                    .filter(|g| map.get(g).is_some_and(|e| e.omo == entry.id));
-                let child = if let Some(git) = reuse {
+                let blobs: Vec<&&GitTreeEntry> =
+                    priors.iter().filter(|p| !is_tree_mode(&p.mode)).collect();
+                let reuse = blobs
+                    .iter()
+                    .find(|p| {
+                        map.get(&GitOid::from_bytes(p.oid))
+                            .is_some_and(|e| e.omo == entry.id)
+                    })
+                    .copied();
+                // The mode of the base whose content is reused, else the
+                // first base that has the path, else a regular file.
+                let mode = reuse
+                    .or_else(|| blobs.first().copied())
+                    .map_or_else(|| "100644".to_owned(), |p| p.mode.clone());
+                let child = if let Some(p) = reuse {
                     stats.reused += 1;
-                    git
+                    GitOid::from_bytes(p.oid)
                 } else {
                     write_git_blob(repo, &entry.id, src, map, stats)?
                 };
@@ -412,6 +449,71 @@ mod tests {
         assert!(entries.iter().all(|e| e.mode == "100644"));
         assert_eq!(stats.written, 3);
         assert_eq!(map.get(&git).unwrap().omo, tree);
+    }
+
+    #[test]
+    fn merge_tree_takes_modes_and_reuse_from_either_parent() {
+        // omo tree: a.txt (from the first parent) and run.sh (added by the
+        // second parent as an executable).
+        let (dir, repo, tree) = repo_with_tree(&[("a.txt", b"a"), ("run.sh", b"#!/bin/sh\n")]);
+        let git_dir = dir.path().join("git");
+        std::fs::create_dir_all(git_dir.join("objects")).unwrap();
+        let mut src = GitObjectSource::new(&git_dir);
+        let mut map = GitMap::default();
+        let mut stats = WriteStats::default();
+        let mut blob = |bytes: &[u8]| {
+            let git =
+                write_if_absent(&mut src, &GitObject::Blob(bytes.to_vec()), &mut stats).unwrap();
+            let omo = repo.write_blob(bytes.to_vec()).unwrap();
+            map.insert(git, MapKind::Blob, omo).unwrap();
+            git
+        };
+        let a = blob(b"a");
+        let run = blob(b"#!/bin/sh\n");
+        let entry = |mode: &str, name: &str, oid: GitOid| GitTreeEntry {
+            mode: mode.into(),
+            name: name.into(),
+            oid: *oid.as_bytes(),
+        };
+        let first = write_if_absent(
+            &mut src,
+            &GitObject::Tree(vec![entry("100644", "a.txt", a)]),
+            &mut stats,
+        )
+        .unwrap();
+        let second = write_if_absent(
+            &mut src,
+            &GitObject::Tree(vec![
+                entry("100644", "a.txt", a),
+                entry("100755", "run.sh", run),
+            ]),
+            &mut stats,
+        )
+        .unwrap();
+        let mut stats = WriteStats::default();
+        let git = write_git_tree_from(
+            &repo,
+            &tree,
+            &[first, second],
+            &mut src,
+            &mut map,
+            &mut stats,
+        )
+        .unwrap();
+        let Some(GitObject::Tree(entries)) = src.get(git).unwrap() else {
+            panic!("tree not written");
+        };
+        let run_entry = entries.iter().find(|e| e.name == "run.sh").unwrap();
+        assert_eq!(run_entry.mode, "100755", "the second parent's mode is kept");
+        assert_eq!(stats.reused, 2, "both blobs are reused from the parents");
+        // Single-parent conversion of the same tree loses nothing it had.
+        let mut stats = WriteStats::default();
+        let one =
+            write_git_tree(&repo, &tree, Some(first), &mut src, &mut map, &mut stats).unwrap();
+        let Some(GitObject::Tree(entries)) = src.get(one).unwrap() else {
+            panic!("tree not written");
+        };
+        assert!(entries.iter().all(|e| e.mode == "100644"));
     }
 
     #[test]

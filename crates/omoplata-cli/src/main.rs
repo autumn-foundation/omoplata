@@ -13,6 +13,7 @@ mod git_bridge;
 mod report;
 mod resolve;
 mod sync;
+mod tree_merge;
 use omoplata_algebra::{
     diff, kernel, merge3, rebase, validate_admitted, Admission, Conflict, Doc, Validated,
 };
@@ -602,6 +603,13 @@ enum GitCommand {
         /// left it): `HEAD`, a branch name, or a full ref name.
         #[arg(long, default_value = "HEAD")]
         trunk: String,
+        /// When trunk and git have both moved since they last agreed, merge
+        /// the imported tip into trunk (ADR-0014): a three-way merge over the
+        /// best common ancestor, every both-sides edit through the kernel
+        /// gate. The next `omo git bridge` writes it as a two-parent commit.
+        /// Exits 1 and leaves trunk alone if the merge conflicts.
+        #[arg(long)]
+        merge: bool,
     },
     /// Print the imported commit graph, newest-first.
     ///
@@ -677,6 +685,10 @@ enum GitCommand {
         /// Destination omoplata repository (defaults to the current directory).
         #[arg(long)]
         repo: Option<PathBuf>,
+        /// Merge a diverged trunk with the fetched tip, as `omo git import
+        /// --merge` does (ADR-0014).
+        #[arg(long)]
+        merge: bool,
     },
 }
 
@@ -984,7 +996,8 @@ fn run() -> anyhow::Result<i32> {
                 git_dir,
                 repo,
                 trunk,
-            } => cmd_git_import(git_dir, repo, &trunk).map(|()| 0),
+                merge,
+            } => cmd_git_import(git_dir, repo, &trunk, merge),
             GitCommand::Bridge {
                 git_dir,
                 queue,
@@ -995,7 +1008,11 @@ fn run() -> anyhow::Result<i32> {
             GitCommand::Id { oid, repo } => cmd_git_id(repo, &oid).map(|()| 0),
             GitCommand::Log { git_dir } => cmd_git_log(git_dir).map(|()| 0),
             GitCommand::Export { git_dir, out_dir } => cmd_git_export(git_dir, out_dir),
-            GitCommand::Fetch { repo_url, repo } => cmd_git_fetch(repo_url, repo).map(|()| 0),
+            GitCommand::Fetch {
+                repo_url,
+                repo,
+                merge,
+            } => cmd_git_fetch(repo_url, repo, merge),
         },
         Command::Dup {
             files,
@@ -3328,7 +3345,12 @@ fn cmd_git_verify(git_dir: PathBuf) -> anyhow::Result<i32> {
 /// Enforces I9 (the gate runs first inside `import_repo`), walks the commit DAG
 /// from refs, and imports every reachable object, printing the per-type counts
 /// and the number of git→omoplata oid mappings.
-fn cmd_git_import(git_dir: PathBuf, repo: Option<PathBuf>, trunk: &str) -> anyhow::Result<()> {
+fn cmd_git_import(
+    git_dir: PathBuf,
+    repo: Option<PathBuf>,
+    trunk: &str,
+    merge: bool,
+) -> anyhow::Result<i32> {
     let repo = Repository::open(resolve(repo)?)?;
     let import = import_repo(&git_dir, &repo)?;
     println!("imported commits: {}", import.commits);
@@ -3338,9 +3360,8 @@ fn cmd_git_import(git_dir: PathBuf, repo: Option<PathBuf>, trunk: &str) -> anyho
     println!("refs walked:      {}", import.refs.len());
     println!("git -> omoplata mappings: {}", import.mapping_count());
     print_shallow(&import);
-    let record = git_bridge::record_import(&repo, &import, trunk)?;
-    print_import_record(&record);
-    Ok(())
+    let record = git_bridge::record_import(&repo, &import, trunk, merge)?;
+    Ok(print_import_record(&record))
 }
 
 /// Report shallow boundary commits imported as roots (#30).
@@ -3354,8 +3375,9 @@ fn print_shallow(import: &omoplata_git::GitImport) {
     }
 }
 
-/// Report what an import recorded in the working model (#32).
-fn print_import_record(record: &git_bridge::ImportRecord) {
+/// Report what an import recorded in the working model (#32), returning the
+/// exit code: 1 when a `--merge` conflicted (ADR-0011, ADR-0014), else 0.
+fn print_import_record(record: &git_bridge::ImportRecord) -> i32 {
     println!("op-log entries:   {}", record.ops);
     println!(
         "id map entries:   {} (see `omo git id <git-oid>`)",
@@ -3382,8 +3404,40 @@ fn print_import_record(record: &git_bridge::ImportRecord) {
             short(&commit.hex())
         ),
         git_bridge::TrunkOutcome::Unchanged => println!("trunk: already at the imported tip"),
+        git_bridge::TrunkOutcome::Merged {
+            git_ref,
+            commit,
+            base,
+            from_git,
+            merged,
+        } => println!(
+            "trunk: merged {git_ref} (git {}) over base {}: {from_git} path(s) from git, \
+             {merged} merged through the kernel gate; run `omo git bridge` to write the merge \
+             commit",
+            short(&commit.hex()),
+            short(&base.hex())
+        ),
+        git_bridge::TrunkOutcome::Conflicted {
+            git_ref,
+            commit,
+            base,
+            conflicts,
+        } => {
+            println!(
+                "trunk: not moved (merging {git_ref} (git {}) over base {} conflicts in {} \
+                 path(s); merge the bridged branch in git instead)",
+                short(&commit.hex()),
+                short(&base.hex()),
+                conflicts.len()
+            );
+            for (path, kind) in conflicts {
+                println!("  conflict ({kind}): {path}");
+            }
+            return 1;
+        }
         git_bridge::TrunkOutcome::Kept(reason) => println!("trunk: not moved ({reason})"),
     }
+    exit::OK
 }
 
 /// `omo git bridge <git-dir>` — write omo landings into git as commits (#34).
@@ -3502,7 +3556,7 @@ fn cmd_git_export(git_dir: PathBuf, out_dir: PathBuf) -> anyhow::Result<i32> {
 /// transport against the source repository, importing the received packfile into
 /// the destination omoplata repo. Prints the advertised refs, the number of
 /// packfile bytes received, and the imported per-type counts.
-fn cmd_git_fetch(repo_url: String, repo: Option<PathBuf>) -> anyhow::Result<()> {
+fn cmd_git_fetch(repo_url: String, repo: Option<PathBuf>, merge: bool) -> anyhow::Result<i32> {
     let dest = Repository::open(resolve(repo)?)?;
     let fetch =
         fetch_local(&repo_url, &dest).with_context(|| format!("wire fetch from {repo_url}"))?;
@@ -3518,9 +3572,8 @@ fn cmd_git_fetch(repo_url: String, repo: Option<PathBuf>) -> anyhow::Result<()> 
     println!("imported blobs:   {}", fetch.import.blobs);
     println!("git -> omoplata mappings: {}", fetch.import.mapping_count());
     print_shallow(&fetch.import);
-    let record = git_bridge::record_import(&dest, &fetch.import, "HEAD")?;
-    print_import_record(&record);
-    Ok(())
+    let record = git_bridge::record_import(&dest, &fetch.import, "HEAD", merge)?;
+    Ok(print_import_record(&record))
 }
 
 /// The conventional 7-character short form of a 40-hex oid.

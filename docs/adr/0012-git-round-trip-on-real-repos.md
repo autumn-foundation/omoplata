@@ -135,3 +135,4 @@ run incremental for free.
 - The bridge does not yet emit merge commits: concurrent git-side and omo-side
   work is reported (import leaves trunk alone, bridge refuses a moved branch)
   and must be merged in git. A two-parent bridge commit is future work.
+  *(Done in ADR-0014: `omo git import --merge` and two-parent bridge commits.)*

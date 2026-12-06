@@ -61,6 +61,7 @@
 //!
 //! No `unwrap`/`expect`/`panic` appears outside tests.
 
+mod ancestry;
 mod error;
 mod export;
 mod gate;
@@ -88,7 +89,7 @@ pub use loose::{
 pub use map::{GitMap, MapEntry, MapKind};
 pub use native::{
     check_branch_writable, checked_out_branch, commit_tree, is_ancestor, update_branch,
-    write_git_commit, write_git_tree, GitObjectSource, Signature, WriteStats,
+    write_git_commit, write_git_tree, write_git_tree_from, GitObjectSource, Signature, WriteStats,
 };
 pub use object::{decode, encode, oid, GitCommit, GitObject, GitOid, GitTag, GitTreeEntry};
 pub use pack::{

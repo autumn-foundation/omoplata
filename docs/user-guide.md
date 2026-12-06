@@ -624,6 +624,7 @@ the remaining two are deliberate omissions, not pending work:
 | `git fast-import` (ish) | `omo git import <git-dir>` | Walks the commit DAG behind the I9 gate; records `git/*` refs and seeds `trunk`. Shallow clones work. |
 | `git rev-parse` (git → omo id) | `omo git id <git-oid>` | The omo id of an imported git object (a commit's is its root tree). |
 | `git commit` + `git push` of omo work | `omo git bridge <git-dir>` | Writes omo landings as git commits on `omo/trunk`; then `git push`. |
+| `git pull` (merge) into omo work | `omo git import <git-dir> --merge` | Merges git work into a diverged trunk through the kernel gate; the bridge writes the merge commit. |
 | `git cat-file --batch` → objects | `omo git export <git-dir> <out>` | Writes a byte-identical git object dir. |
 | `git clone file://…` | `omo git fetch <repo>` | Real pkt-line / upload-pack over local transport. |
 | *(no analog)* | `omo defs <file.rs>` | Lists Rust definitions with line ranges. |
@@ -817,10 +818,45 @@ branch that changed in git, and refuses the branch checked out in a worktree.
 The author defaults to `GIT_AUTHOR_NAME`/`GIT_AUTHOR_EMAIL`; pass
 `--author "Name <email>"` to override.
 
-To keep going in both directions, merge `omo/trunk` in git and run
-`omo git import` again: trunk fast-forwards to the new git tip when it descends
-from the last bridged commit and omo has nothing unbridged. Otherwise import
-says why it left trunk alone.
+To keep going in both directions, run `omo git import` again: trunk
+fast-forwards to the new git tip when it descends from the last bridged commit
+and omo has nothing unbridged. Otherwise import says why it left trunk alone.
+
+**When both sides moved** (someone pushed to git while omo landed work), add
+`--merge` (ADR-0014). Import merges the git tip into trunk over their best
+common ancestor, path by path; a file both sides edited goes through its merge
+driver and the kernel gate, so two Rust edits to different functions combine.
+The next bridge writes it as a real merge commit, and pushing `omo/trunk` to
+the git branch is a fast-forward:
+
+```console
+$ omo git import src --repo omostore
+…
+trunk: not moved (trunk and git f41447d have both moved since they last agreed; rerun with `--merge` to merge them, or merge the bridged branch in git)
+
+$ omo git import src --repo omostore --merge
+…
+trunk: merged HEAD (git f41447d) over base 645d083: 1 path(s) from git, 1 merged through the kernel gate; run `omo git bridge` to write the merge commit
+
+$ omo git bridge src --repo omostore
+1defad8 Add wave  (omo sha256:db74ebf6ad2a)
+ac84292 Merge git main (f41447d) into omo trunk  (omo sha256:f40165a8ea60)
+bridged 2 commit(s) to refs/heads/omo/trunk at ac84292 (4 git object(s) written, 1 reused)
+
+$ git -C src log --oneline --graph omo/trunk
+*   ac84292 Merge git main (f41447d) into omo trunk
+|\
+| * f41447d Add hello
+* | 1defad8 Add wave
+|/
+* 645d083 Initial commit
+```
+
+If the merge conflicts (both sides changed the same lines, one deleted a file
+the other changed, both changed a binary file, or one added a file where the
+other added a directory), import lists each path as
+`conflict (<kind>): <path>`, exits 1, and leaves trunk alone. Merge
+`omo/trunk` into the git branch in git instead; the next import fast-forwards.
 
 **Shallow clones** (`git clone --depth N`, the CI default) import too. Their
 boundary commits become roots, exactly as git treats them, and
@@ -1177,7 +1213,7 @@ what is not yet the real thing:
   definition must match the source queue's landed history); batch landing still
   refuses any pair touching a shared definition rather than checking whether
   their edits are line-disjoint (ADR-0009 future work).
-- **Git transport is local, and the bridge writes into a local repo.** There is no `git push` / `receive-pack` (which requires packfile encoding), and no networked (http/ssh) git socket transports: `omo git bridge` writes commits into a local git repository and you push with git. The bridge does not write merge commits yet, so concurrent git-side and omo-side work must be merged in git. `omo git fetch` works over the local `file://` / path transport — a real pkt-line / upload-pack clone — and full packfile/delta decoding (`OFS_DELTA`/`REF_DELTA`) is supported across `omo git fetch`, `import`, `verify`, and `export`.
+- **Git transport is local, and the bridge writes into a local repo.** There is no `git push` / `receive-pack` (which requires packfile encoding), and no networked (http/ssh) git socket transports: `omo git bridge` writes commits into a local git repository and you push with git. Concurrent git-side and omo-side work merges with `omo git import --merge` (ADR-0014), but a merge that conflicts must still be done in git: conflict values are not carried into git. `omo git fetch` works over the local `file://` / path transport — a real pkt-line / upload-pack clone — and full packfile/delta decoding (`OFS_DELTA`/`REF_DELTA`) is supported across `omo git fetch`, `import`, `verify`, and `export`.
 - **Real embeddings need the network on first use.** The offline default is a
   deterministic hashing stand-in (fully reproducible, no download). The real
   `all-MiniLM-L6-v2` model requires `--features fastembed` and a one-time ~87 MB

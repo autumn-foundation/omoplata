@@ -416,3 +416,232 @@ fn workspace_from_refuses_a_non_empty_directory() {
         .failure()
         .stderr(predicate::str::contains("cannot start from"));
 }
+
+/// Import, start a workspace on trunk, and land `files` as submission `s1`.
+fn land_on_imported_trunk(
+    work: &Path,
+    clone: &Path,
+    store: &Path,
+    files: &[(&str, &str)],
+) -> std::path::PathBuf {
+    omo()
+        .args(["git", "import"])
+        .arg(clone)
+        .arg("--repo")
+        .arg(store)
+        .assert()
+        .success();
+    let ws = work.join("w1");
+    omo()
+        .args(["workspace", "add", "w1"])
+        .arg(&ws)
+        .args(["--from", "trunk", "--repo"])
+        .arg(store)
+        .assert()
+        .success();
+    for (path, text) in files {
+        std::fs::write(ws.join(path), text).unwrap();
+    }
+    land(store, "s1", "Omo side", "ws/w1");
+    ws
+}
+
+/// Commit `files` on the clone's checked-out `main`, returning the commit.
+fn git_commit(clone: &Path, files: &[(&str, &str)], message: &str) -> String {
+    for (path, text) in files {
+        std::fs::write(clone.join(path), text).unwrap();
+    }
+    git(clone, &["add", "-A"]);
+    git(clone, &["commit", "-q", "-m", message]);
+    git(clone, &["rev-parse", "HEAD"])
+}
+
+fn import(clone: &Path, store: &Path, merge: bool) -> assert_cmd::assert::Assert {
+    let mut cmd = omo();
+    cmd.args(["git", "import"])
+        .arg(clone)
+        .arg("--repo")
+        .arg(store);
+    if merge {
+        cmd.arg("--merge");
+    }
+    cmd.assert()
+}
+
+#[test]
+fn diverged_trunk_merges_and_bridges_a_two_parent_commit() {
+    if !git_available() {
+        eprintln!("note: `git` not on PATH; skipping git round-trip test");
+        return;
+    }
+    let (work, clone, store) = fixture();
+    let fork = git(&clone, &["rev-parse", "HEAD"]);
+    // omo adds a file and a definition at the end of lib/a.rs ...
+    land_on_imported_trunk(
+        work.path(),
+        &clone,
+        &store,
+        &[
+            ("pilot.rs", "pub fn pilot() {}\n"),
+            ("lib/a.rs", "pub fn a() {}\n\npub fn a2() {}\n"),
+        ],
+    );
+    // ... while git adds an executable script and a definition at the start.
+    std::fs::write(clone.join("tool.sh"), "#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(
+            clone.join("tool.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    git(&clone, &["add", "tool.sh"]);
+    git(&clone, &["update-index", "--chmod=+x", "tool.sh"]);
+    let git_side = git_commit(
+        &clone,
+        &[("lib/a.rs", "pub fn a0() {}\n\npub fn a() {}\n")],
+        "git side",
+    );
+
+    // Without --merge, trunk is left alone and the way forward is named.
+    import(&clone, &store, false)
+        .success()
+        .stdout(predicate::str::contains("rerun with `--merge`"));
+
+    import(&clone, &store, true)
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "trunk: merged HEAD (git {}) over base {}",
+            &git_side[..7],
+            &fork[..7]
+        )))
+        .stdout(predicate::str::contains("1 merged through the kernel gate"));
+    // A second import finds nothing new to merge.
+    import(&clone, &store, true)
+        .success()
+        .stdout(predicate::str::contains("already merged into trunk"));
+
+    // Trunk holds both sides.
+    let ws2 = work.path().join("w2");
+    omo()
+        .args(["workspace", "add", "w2"])
+        .arg(&ws2)
+        .args(["--from", "trunk", "--repo"])
+        .arg(&store)
+        .assert()
+        .success();
+    assert!(ws2.join("pilot.rs").is_file());
+    assert!(ws2.join("tool.sh").is_file());
+    assert_eq!(
+        std::fs::read_to_string(ws2.join("lib").join("a.rs")).unwrap(),
+        "pub fn a0() {}\n\npub fn a() {}\n\npub fn a2() {}\n"
+    );
+
+    // The bridge writes the omo landing, then a merge commit whose second
+    // parent is the git-side commit.
+    omo()
+        .args(["git", "bridge"])
+        .arg(&clone)
+        .arg("--repo")
+        .arg(&store)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("bridged 2 commit(s)"))
+        .stdout(predicate::str::contains("Merge git main"));
+    assert_eq!(git(&clone, &["rev-parse", "omo/trunk^2"]), git_side);
+    assert_eq!(
+        git(&clone, &["log", "-1", "--format=%s", "omo/trunk^1"]),
+        "Omo side"
+    );
+    assert_eq!(git(&clone, &["rev-parse", "omo/trunk^1^"]), fork);
+    // The script git added keeps its executable bit through the merge.
+    assert!(git(&clone, &["ls-tree", "omo/trunk", "tool.sh"]).starts_with("100755"));
+    git(&clone, &["fsck", "--no-dangling"]);
+
+    // Publishing is a fast-forward of git main, and the next import agrees.
+    git(&clone, &["merge", "-q", "--ff-only", "omo/trunk"]);
+    import(&clone, &store, true)
+        .success()
+        .stdout(predicate::str::contains(
+            "trunk: already at the imported tip",
+        ));
+    let later = git_commit(&clone, &[("NOTES.md", "later\n")], "later");
+    import(&clone, &store, false)
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "trunk: fast-forwarded to HEAD (git {})",
+            &later[..7]
+        )));
+}
+
+#[test]
+fn a_pending_merge_moves_the_next_merge_base_forward() {
+    if !git_available() {
+        eprintln!("note: `git` not on PATH; skipping git round-trip test");
+        return;
+    }
+    let (work, clone, store) = fixture();
+    land_on_imported_trunk(work.path(), &clone, &store, &[("pilot.rs", "x\n")]);
+    let g1 = git_commit(&clone, &[("NOTES.md", "one\n")], "g1");
+    import(&clone, &store, true)
+        .success()
+        .stdout(predicate::str::contains("trunk: merged"));
+    // Git edits the file it added again, before the merge was bridged. The
+    // base must be g1 (already in trunk), not the fork, or this would conflict.
+    let g2 = git_commit(&clone, &[("NOTES.md", "two\n")], "g2");
+    import(&clone, &store, true)
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "trunk: merged HEAD (git {}) over base {}",
+            &g2[..7],
+            &g1[..7]
+        )));
+    omo()
+        .args(["git", "bridge"])
+        .arg(&clone)
+        .arg("--repo")
+        .arg(&store)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("bridged 3 commit(s)"));
+    assert_eq!(git(&clone, &["rev-parse", "omo/trunk^2"]), g2);
+    assert_eq!(git(&clone, &["rev-parse", "omo/trunk^1^2"]), g1);
+    assert_eq!(git(&clone, &["show", "omo/trunk:NOTES.md"]), "two");
+    git(&clone, &["merge", "-q", "--ff-only", "omo/trunk"]);
+}
+
+#[test]
+fn conflicting_merge_exits_1_and_leaves_trunk_alone() {
+    if !git_available() {
+        eprintln!("note: `git` not on PATH; skipping git round-trip test");
+        return;
+    }
+    let (work, clone, store) = fixture();
+    let fork = git(&clone, &["rev-parse", "HEAD"]);
+    land_on_imported_trunk(
+        work.path(),
+        &clone,
+        &store,
+        &[("main.rs", "fn main() { omo(); }\n")],
+    );
+    git_commit(&clone, &[("main.rs", "fn main() { git(); }\n")], "git side");
+    import(&clone, &store, true)
+        .code(1)
+        .stdout(predicate::str::contains("conflict (content): main.rs"));
+    // Nothing was recorded: the bridge writes only the omo landing, on the fork.
+    omo()
+        .args(["git", "bridge"])
+        .arg(&clone)
+        .arg("--repo")
+        .arg(&store)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("bridged 1 commit(s)"));
+    assert_eq!(git(&clone, &["rev-parse", "omo/trunk^"]), fork);
+    assert_eq!(
+        git(&clone, &["log", "-1", "--format=%P", "omo/trunk"]),
+        fork
+    );
+}
