@@ -2568,6 +2568,10 @@ fn observe_batch_gates(
         };
         Ok(BatchGates {
             manifests,
+            // No line edits: the CLI lands through reconciliation, which is
+            // the authority on content (ADR-0016 §4), so the quadratic
+            // per-file diff the Tier-0 line rule needs is not paid here.
+            line_edits: Vec::new(),
             carried_values,
             validated,
         })

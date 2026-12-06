@@ -332,13 +332,19 @@ backport available: omo backport sub-a --to release-1.2
 backport available: omo backport sub-b --to release-1.2
 ```
 
-Two submissions that touch the **same definition** overlap and refuse the whole
-batch, naming the definition (overlapping changes serialize; land them
-separately):
+Two submissions that touch the **same definition** still batch when their edits
+are **line-disjoint**: at least one unchanged line lies between every edit of
+one and every edit of the other (ADR-0016). One agent changing the first line of
+`fn priority_of` and another changing its last line land together, even on a
+strict queue, and `reconciled/<queue>` holds both edits. Edits to the same line,
+to adjacent lines, or two insertions at the same point are not line-disjoint.
+The line merge carries them as a conflict value: a permissive queue lands it, a
+strict queue refuses it. Through the library (`land_batch_in_queue`), such a
+pair refuses the batch and names the definition and the first overlapping base
+line:
 
 ```console
-$ omo land sub-c sub-d
-error: submissions sub-c and sub-d overlap on 1 path(s) (src/lib.rs (fn priority_of)); overlapping changes serialize — land them separately
+error: submissions sub-c and sub-d overlap on 1 path(s) (src/lib.rs (fn priority_of) at base line 3); overlapping changes serialize — land them separately
 ```
 
 `omo backport` lands an already-landed submission into a second queue with its
@@ -1295,9 +1301,10 @@ what is not yet the real thing:
   (ADR-0008 Option C) yet. Approvals are counted per distinct reviewer
   (ADR-0015) but not attested: a reviewer is a name the client asserts. Backport carries
   approval across moved content under an I5 commutation certificate (a changed
-  definition must match the source queue's landed history); batch landing still
-  refuses any pair touching a shared definition rather than checking whether
-  their edits are line-disjoint (ADR-0009 future work).
+  definition must match the source queue's landed history). Batch landing
+  admits two edits to one definition only when they are line-disjoint (an
+  unchanged line between them, ADR-0016); edits inside one definition are not
+  merged at the AST level.
 - **Git transport is local, and the bridge writes into a local repo.** There are no networked (http/ssh) git socket transports: `omo git bridge` writes commits into a local git repository, and `omo git push` publishes them over the local `file://` / path transport (a real pkt-line / receive-pack push with an undeltified packfile). Pushing from a shallow clone works only when the remote already has the shallow boundary commits. Concurrent git-side and omo-side work merges with `omo git import --merge` (ADR-0014), but a merge that conflicts must still be done in git: conflict values are not carried into git. `omo git fetch` works over the local `file://` / path transport — a real pkt-line / upload-pack clone — and full packfile/delta decoding (`OFS_DELTA`/`REF_DELTA`) is supported across `omo git fetch`, `import`, `verify`, and `export`.
 - **Real embeddings need the network on first use.** The offline default is a
   deterministic hashing stand-in (fully reproducible, no download). The real

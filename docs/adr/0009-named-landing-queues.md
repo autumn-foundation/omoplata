@@ -153,7 +153,9 @@ Still open:
   revocable assertions. When that model lands, `require_approval: bool`
   generalizes to a count or reviewer-set predicate without changing the gate's
   shape.
-- **Incompatible-change batch disjointness.** The commutation backport (I5,
+- **Incompatible-change batch disjointness.** *(Shipped in
+  [ADR-0016](0016-line-disjoint-batch-landing.md): a shared definition batches
+  when the two line edits are separated by an unchanged line.)* The commutation backport (I5,
   above) reasons about a definition matching landed history; the *same* algebra
   would sharpen batch disjointness from "changed the same definition" to
   "changed the same definition *incompatibly*", letting provably line-disjoint
