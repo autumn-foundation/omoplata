@@ -117,6 +117,26 @@ The shipping gate is guarded by unit tests and proptests in
 `crates/omoplata-work/src/queue.rs` and CLI tests in
 `crates/omoplata-cli/tests/approvals.rs`.
 
+`omoplata_push_model.rs` — verified as **`15 verified, 0 errors`**, with no
+`assume` / `admit` / `external_body`. It models `omo git push` over
+`receive-pack` (ADR-0005): the per-ref update rule (`decide_update`) and the
+object walk that chooses the pack (`objects_to_send`). Objects are ints and
+`edges(o)` is what `o` points to; content addressing makes that one function on
+both sides of the wire.
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **P1** no lost work: an unforced move of an existing ref is sent only as a fast-forward of a branch; a tag needs force | `p1_no_lost_work`, `p1_tags_need_force` | fully proven |
+| **P2** a sent update always changes the ref; "up to date" sends nothing; deleting a missing ref is refused | `p2_send_changes_the_ref`, `p2_delete_and_create` | fully proven |
+| **P3** any run of unforced pushes only moves the branch forward | `p3_unforced_runs_fast_forward` | fully proven |
+| **P4** the walk from the remote's refs stays inside the remote's store, and nothing it reached is resent | `p4_haves_walk_initial`, `p4_haves_walk_step`, `p4_tips_walk_skips_haves` | fully proven |
+| **P5** connectivity: a closed remote store plus the pack is closed and holds every new tip | `p5_tips_walk_initial`, `p5_tips_walk_step`, `p5_pushed_store_is_connected` | fully proven |
+
+P4/P5 are loop invariants of the walk, proven step by step, so they hold
+whatever order the stack is drained in. The shipping code is tested against
+them in `crates/omoplata-git/tests/push.rs`, which runs `git fsck --full
+--strict` on every remote it pushes to.
+
 ## Running the proofs
 
 ```bash

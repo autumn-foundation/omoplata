@@ -56,7 +56,8 @@ jobs:
   # This job builds the Verus toolchain from source and machine-checks the
   # verified models in `verus/` (I1b diff round-trip; I10 disjoint commutation;
   # B1 batched object publication; G1-G5 git bridge, ADR-0012; C1-C4 merge
-  # certificate admission, ADR-0013; A1-A6 queue approval gate, ADR-0015).
+  # certificate admission, ADR-0013; A1-A6 queue approval gate, ADR-0015;
+  # P1-P5 git push, ADR-0005).
   #
   # It is DELIBERATELY isolated: no `needs:` and nothing `needs:` it, so a Verus
   # regression never gates build/test/dynamic-validation. It is also SLOW —
@@ -97,7 +98,7 @@ jobs:
           source ../tools/activate
           export PATH="$PWD/../tools/vargo/target/release:$PATH"
           vargo build --release
-      - name: Machine-check the Verus models (I1b, I10; R1-R4; B1; G1-G5; C1-C4; A1-A6)
+      - name: Machine-check the Verus models (I1b, I10; R1-R4; B1; G1-G5; C1-C4; A1-A6; P1-P5)
         run: |
           set -euo pipefail
           VERUS_BIN="$RUNNER_TEMP/verus-src/source/target-verus/release/verus" \
