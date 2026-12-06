@@ -17,8 +17,8 @@ else degrades to an honest, first-class conflict.
 > ADR-0009: submissions with approvals, named merge queues with per-queue policy,
 > Tier-0 batch landing at definition granularity, and certified backports). It is
 > honest about its reductions: the merge kernel's
-> **invariant I1b is machine-checked in Verus** (with I10 disjoint commutation
-> proven for the length-preserving core; I5-proper still property-tested — see
+> **invariants I1b and I5 are machine-checked in Verus** (I5 including the
+> length-changing rebase case, against a model of the shipping code; see
 > ADR-0003 and [`verus/`](verus/)) and the
 > semantic layer uses a **deterministic hashing embedder** as its offline default,
 > with **real transformer embeddings available behind an opt-in `fastembed`
@@ -171,9 +171,9 @@ never a silently wrong merge.
 ## Design-doc traceability
 
 Each soundness-relevant invariant from §6 is currently guarded as noted. Per
-ADR-0003, I1b is **machine-checked in Verus** against a faithful model
-([`verus/`](verus/)) and I10 (disjoint commutation) is Verus-checked for its
-length-preserving core; the remaining invariants are guarded by executable
+ADR-0003, I1b and I5 are **machine-checked in Verus** against a faithful model
+([`verus/`](verus/)), I5 including the general length-changing rebase case; the
+remaining invariants are guarded by executable
 property or round-trip tests against the shipping code — the adversarial battery
 §6 describes running against "the executable code". The Verus module verifies a
 model of the algorithm shape; the shipping functions themselves stay
@@ -182,7 +182,7 @@ trusted-by-testing, with the proptests as their differential oracle.
 | Invariant | Meaning | Where | Current guard |
 |-----------|---------|-------|---------------|
 | I1b | Diff faithfulness: `apply(a, diff(a,b)) == b` | `omoplata-algebra` | **Verus-checked (model)** + property test (round-trip) |
-| I5 | Commutation soundness: commuting patches yield the same tree in either order | `omoplata-algebra` | Property test; **I10 enabling lemma Verus-checked (length-preserving core)**, general I5 in progress |
+| I5 | Commutation soundness: commuting patches yield the same tree in either order | `omoplata-algebra` | **Verus-checked (model), general length-changing case** + property test (both orders) |
 | I6 | Supersession well-formedness: the change graph is acyclic, no orphaned obsolescence | `omoplata-identity` | Unit/graph-invariant tests |
 | I7 | Op-log invertibility: `undo ∘ op ≡ identity` on repository state | `omoplata-work` | Property/unit tests |
 | I9 | Git round-trip fidelity: `export(import(x)) ≡ x` bit-identically | `omoplata-git` | Round-trip gate (tested, not proven — as designed) |
@@ -195,18 +195,18 @@ This build scaffolds the design doc's core faithfully but stands several externa
 systems and the formal-proof layer in with honest reductions. Read this section as
 the definitive statement of what is *not* yet the real thing:
 
-- **Verus formal proofs → checked (I1b) / partial (I5) (ADR-0003).** Verus
+- **Verus formal proofs → checked for I1b and I5, partial overall (ADR-0003).** Verus
   `0.2026.07.21.1beb0fa` builds and runs in this environment, so the "not
   installable" premise is retired. **I1b (diff faithfulness/round-trip) is now
   machine-checked** in Verus against a faithful `Seq<int>` model
-  ([`verus/`](verus/), `verified, 0 errors`), and **I10 (disjoint-support
-  commutation) is proven for the length-preserving core**. The general
-  length-changing **I5** (which needs coordinate rebase), plus I1a, I6, I7, I8,
-  I11, I12, remain proof obligations guarded by property tests, not yet
+  ([`verus/`](verus/), `verified, 0 errors`), and **I5 (commutation
+  soundness) is proven in general**, for multi-hunk, length-changing patches
+  through the coordinate rebase. I1a, I6, I7, the rest of I8 beyond `commute`,
+  I11 and I12 remain proof obligations guarded by property tests, not yet
   machine-checked. The Verus module checks a *model* of the algorithm shape; the
   shipping `diff`/`apply`/`commute` stay trusted-by-testing, with the proptests
   as their differential oracle. The design doc's "proven kernel" claim is thus
-  *delivered for I1b*, *partial for I5*, and approximated elsewhere.
+  *delivered for I1b and I5*, and approximated elsewhere.
 - **Real embedding model: opt-in, hashing stand-in by default (ADR-0006).** The
   semantic layer (`dup`, `similar`) uses a deterministic hashing embedder behind a
   pluggable `Embedder` trait as its **offline default**. A **real** transformer
