@@ -129,9 +129,9 @@ directory); `init`/`status` take a positional path.
 | Command | Description | Example |
 |---------|-------------|---------|
 | `omo git verify <git-dir>` | Run the I9 round-trip gate over every loose object; prints per-type counts and `PASS`/`FAIL`. | `omo git verify path/.git` |
-| `omo git import <git-dir> [--repo DIR] [--trunk REF]` | Enforce the gate, walk the commit graph from refs, and import every reachable object (commits/tags/trees/blobs). Shallow clones import with their boundary as roots. Records each git ref as a `git/*` omo ref in the op log, saves the git ↔ omo id map, and seeds an empty `trunk` from `HEAD`. | `omo git import path/.git` |
+| `omo git import <git-dir> [--repo DIR] [--trunk REF] [--merge]` | Enforce the gate, walk the commit graph from refs, and import every reachable object (commits/tags/trees/blobs). Shallow clones import with their boundary as roots. Records each git ref as a `git/*` omo ref in the op log, saves the git ↔ omo id map, and seeds an empty `trunk` from `HEAD`. With `--merge`, a trunk that diverged from git is merged with the tip through the kernel gate (exit 1 on conflict, ADR-0014). | `omo git import path/.git --merge` |
 | `omo git id <git-oid> [--repo DIR]` | Print the omo id of an imported or bridged git object (a commit's is its root tree). | `omo git id 3cc9b85` |
-| `omo git bridge <git-dir> [--queue Q] [--branch B] [--author "N <e>"]` | Write omo landings into a git repo as commits on `omo/<queue>`, fast-forward only and incremental; then `git push`. | `omo git bridge . && git push origin omo/trunk:main` |
+| `omo git bridge <git-dir> [--queue Q] [--branch B] [--author "N <e>"]` | Write omo landings into a git repo as commits on `omo/<queue>`, fast-forward only and incremental (a merged git commit becomes a second parent); then `git push`. | `omo git bridge . && git push origin omo/trunk:main` |
 | `omo git log <git-dir>` | Print the imported commit graph newest-first as `<short-oid> <subject>  (parents: …)`. | `omo git log path/.git` |
 | `omo git export <git-dir> <out-dir>` | Import then exact-mode export every object back out as loose objects; prints `exported N objects; round-trip vs source: PASS/FAIL`. | `omo git export path/.git out/` |
 
@@ -266,6 +266,11 @@ shipped** — recorded here so the reductions stay honest:
   thresholds and named-reviewer policies await the bi-temporal approval model
   (§5.6). **Batch disjointness and backport certificates use identity/support
   witnesses**, not the general I5 commutation certificate (future work, ADR-0009).
+- **Diverged git and omo work merges, but conflicts go to git (ADR-0014).**
+  `omo git import --merge` merges git-side work into a diverged trunk through
+  the kernel gate and the bridge writes a two-parent commit; a merge that
+  conflicts is refused (exit 1) rather than carried, because git cannot hold
+  conflict values.
 - **Certificates for Mergiraf.** Mergiraf proposals carry no certificate, so they
   are admitted only when they equal the kernel's own line merge (ADR-0013).
 - Git **packfile/delta decoding** (index v2, packfile v2/v3, `OFS_DELTA`, `REF_DELTA`) and **wire-protocol fetch over local transport** (`omo git fetch`) are implemented, closing the I9 `import → export → bit-identical` loop across both loose and packed objects. Outstanding git future work is **push (`receive-pack`)** (which requires a packfile encoder) and **networked (`http`/`ssh`) socket transports** (not offline-testable).

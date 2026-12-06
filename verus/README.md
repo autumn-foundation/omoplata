@@ -34,6 +34,11 @@ of the git round trip (ADR-0012):
 | **G3** no bridged commit repeats its parent's tree | `fold_no_stutter` | fully proven |
 | **G4** bridging incrementally equals bridging once | `fold_concat`, `bridge_runs_compose` | fully proven |
 | **G5** a run with nothing new changes nothing | `bridge_idempotent` | fully proven |
+| **T1** merging diverged git work (ADR-0014): a path only one side changed takes that side's content; a change either side made reaches the result whenever no driver is needed | `t1_one_sided`, `t1_changes_reach_the_result` | fully proven |
+| **T2** the per-path merge decision is symmetric in ours/theirs | `t2_symmetric` | fully proven |
+| **T3** a side with nothing new leaves the other tree unchanged on every path | `t3_nothing_new` | fully proven |
+| **M1** a bridged merge commit fast-forwards both its parents' branches | `m1_merge_fast_forwards_both` | fully proven |
+| **M2** with merge states the bridge still only appends and ends at trunk's latest state; without them it is exactly the G1-G5 bridge | `fold_m_extends`, `fold_m_tip`, `fold_m_without_merges` | fully proven |
 
 As with the algebra model, the shipping `ObjectBatch` and `git bridge` code is
 tested against these properties rather than verified itself.

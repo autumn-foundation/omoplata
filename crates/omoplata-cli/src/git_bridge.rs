@@ -9,7 +9,10 @@
 //! * [`record_import`] persists the git ↔ omo id map, records every imported
 //!   git ref as a `git/…` omo ref through the op log, and seeds an empty
 //!   `trunk` with the imported trunk tip (or fast-forwards a trunk that the
-//!   bridge last synchronized).
+//!   bridge last synchronized). With `--merge`, a trunk that diverged from
+//!   git is merged with the imported tip instead (ADR-0014): a gated
+//!   three-way merge over the best common ancestor, recorded so the next
+//!   bridge run writes it as a two-parent git commit.
 //! * [`bridge`] turns each new state of `reconciled/<queue>` in the op log into
 //!   a git commit on a git branch (default `refs/heads/omo/<queue>`), parented
 //!   on the last bridged commit, and moves the branch only forward.
@@ -26,7 +29,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use omoplata_git::{
     check_branch_writable, commit_tree, is_ancestor, resolve_git_dir, update_branch,
-    write_git_commit, write_git_tree, GitImport, GitMap, GitObjectSource, GitOid, MapKind,
+    write_git_commit, write_git_tree_from, GitImport, GitMap, GitObjectSource, GitOid, MapKind,
     Signature, WriteStats,
 };
 use omoplata_identity::{CommitId, Submission};
@@ -49,6 +52,20 @@ pub(crate) struct BridgeState {
     pub tree: Option<String>,
     /// The git commit holding that tree.
     pub commit: Option<String>,
+    /// Git commits merged into trunk since the agreement point (ADR-0014),
+    /// keyed by the op-log sequence number of the merge. The bridge writes
+    /// each as the second parent of the commit for that trunk state.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub merges: BTreeMap<u64, MergedGit>,
+}
+
+/// A git commit merged into trunk and not yet bridged (ADR-0014).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MergedGit {
+    /// The merged git commit.
+    pub commit: String,
+    /// The git ref it was imported from.
+    pub git_ref: String,
 }
 
 impl BridgeState {
@@ -89,6 +106,19 @@ impl BridgeState {
             .transpose()
             .context("bridge state names a malformed git commit")
     }
+
+    /// What omo trunk already holds of git: the agreement point plus every git
+    /// commit merged since.
+    fn git_heads(&self) -> anyhow::Result<Vec<GitOid>> {
+        let mut heads: Vec<GitOid> = self.commit_oid()?.into_iter().collect();
+        for merged in self.merges.values() {
+            heads.push(
+                GitOid::from_hex(&merged.commit)
+                    .context("bridge state names a malformed merged git commit")?,
+            );
+        }
+        Ok(heads)
+    }
 }
 
 /// The omo ref an imported git ref is recorded under: `HEAD` → `git/HEAD`,
@@ -107,8 +137,40 @@ pub(crate) enum TrunkOutcome {
     Advanced { git_ref: String, commit: GitOid },
     /// Trunk already is the imported tip.
     Unchanged,
+    /// Trunk had diverged from git and was merged with the imported tip
+    /// (`--merge`, ADR-0014).
+    Merged {
+        git_ref: String,
+        commit: GitOid,
+        /// The best common ancestor the three-way merge used.
+        base: GitOid,
+        /// Paths that took git's content.
+        from_git: usize,
+        /// Paths both sides changed, merged through the kernel gate.
+        merged: usize,
+    },
+    /// Trunk had diverged and the merge conflicts; trunk was left alone.
+    Conflicted {
+        git_ref: String,
+        commit: GitOid,
+        base: GitOid,
+        /// `(path, kind)` for every conflicting path.
+        conflicts: Vec<(String, &'static str)>,
+    },
     /// Trunk was left alone, for the stated reason.
     Kept(String),
+}
+
+/// What an import should do to trunk.
+enum Decision {
+    /// Trunk already is the imported tip.
+    Unchanged,
+    /// Seed or fast-forward trunk to the tip.
+    Move(TrunkOutcome),
+    /// Leave trunk alone, for the stated reason.
+    Keep(String),
+    /// Trunk and git diverged from `base`; a merge would reconcile them.
+    Diverged { base: GitOid },
 }
 
 /// What [`record_import`] recorded.
@@ -132,6 +194,7 @@ pub(crate) fn record_import(
     repo: &Repository,
     import: &GitImport,
     trunk_ref: &str,
+    merge: bool,
 ) -> anyhow::Result<ImportRecord> {
     let map_path = GitMap::path_in(repo);
     let mut map = GitMap::load(&map_path)?;
@@ -183,9 +246,17 @@ pub(crate) fn record_import(
                 &tree,
             )?;
             match decision {
-                None => TrunkOutcome::Unchanged,
-                Some(kept @ TrunkOutcome::Kept(_)) => kept,
-                Some(moved) => {
+                Decision::Unchanged => TrunkOutcome::Unchanged,
+                Decision::Keep(reason) => TrunkOutcome::Kept(reason),
+                Decision::Diverged { .. } if !merge => TrunkOutcome::Kept(format!(
+                    "trunk and git {} have both moved since they last agreed; rerun with \
+                     `--merge` to merge them, or merge the bridged branch in git",
+                    short_hex(commit)
+                )),
+                Decision::Diverged { base } => {
+                    merge_into_trunk(repo, &mut log, &mut state, import, &git_ref, commit, base)?
+                }
+                Decision::Move(moved) => {
                     let note = format!("git import {} ({git_ref})", commit.hex());
                     let target = CommitId::new(tree.clone());
                     log.set_ref(
@@ -204,6 +275,7 @@ pub(crate) fn record_import(
                         seq: Some(seq),
                         tree: Some(tree),
                         commit: Some(commit.hex()),
+                        merges: BTreeMap::new(),
                     };
                     moved
                 }
@@ -214,7 +286,7 @@ pub(crate) fn record_import(
     log.save(&log_path)?;
     if matches!(
         trunk,
-        TrunkOutcome::Seeded { .. } | TrunkOutcome::Advanced { .. }
+        TrunkOutcome::Seeded { .. } | TrunkOutcome::Advanced { .. } | TrunkOutcome::Merged { .. }
     ) {
         state.save(repo)?;
     }
@@ -226,8 +298,11 @@ pub(crate) fn record_import(
     })
 }
 
-/// Decide what an import does to trunk; `None` means trunk already is the
-/// imported tip.
+fn short_hex(oid: GitOid) -> String {
+    oid.hex().chars().take(7).collect()
+}
+
+/// Decide what an import does to trunk.
 fn decide_trunk(
     refs: &BTreeMap<String, CommitId>,
     registry: &QueueRegistry,
@@ -236,34 +311,159 @@ fn decide_trunk(
     git_ref: &str,
     commit: GitOid,
     tree: &str,
-) -> anyhow::Result<Option<TrunkOutcome>> {
+) -> anyhow::Result<Decision> {
     let current = refs.get("reconciled/trunk").map(ToString::to_string);
     if current.is_none() && !trunk_has_landings(refs, registry) {
-        return Ok(Some(TrunkOutcome::Seeded {
+        return Ok(Decision::Move(TrunkOutcome::Seeded {
             git_ref: git_ref.to_owned(),
             commit,
         }));
     }
     if current.as_deref() == Some(tree) && state.commit.as_deref() == Some(commit.hex().as_str()) {
-        return Ok(None);
+        return Ok(Decision::Unchanged);
     }
+    let heads = state.git_heads()?;
+    if !heads.is_empty() && import.ancestors_of(&heads).contains(&commit) {
+        // Git has nothing trunk lacks.
+        return Ok(Decision::Keep(if state.merges.is_empty() {
+            format!(
+                "trunk is ahead of git {}; run `omo git bridge` and push the bridged branch",
+                short_hex(commit)
+            )
+        } else {
+            format!(
+                "git {} is already merged into trunk; run `omo git bridge` to write the \
+                 merge commit",
+                short_hex(commit)
+            )
+        }));
+    }
+    let last = state.commit_oid()?;
     let fast_forward = current.is_some()
         && current == state.tree
-        && state
-            .commit_oid()?
-            .is_some_and(|last| import.is_ancestor(last, commit));
-    Ok(Some(if fast_forward {
-        TrunkOutcome::Advanced {
+        && state.merges.is_empty()
+        && last.is_some_and(|last| import.is_ancestor(last, commit));
+    if fast_forward {
+        return Ok(Decision::Move(TrunkOutcome::Advanced {
             git_ref: git_ref.to_owned(),
             commit,
-        }
-    } else {
-        TrunkOutcome::Kept(
-            "trunk has omo landings that are not in git yet; run `omo git bridge` \
-             and merge the bridged branch in git before importing again"
+        }));
+    }
+    if current.is_none() || last.is_none() {
+        return Ok(Decision::Keep(
+            "trunk has omo landings but no point where it agreed with git; run \
+             `omo git bridge` and merge the bridged branch in git"
                 .to_owned(),
+        ));
+    }
+    let bases = import.merge_bases(&heads, commit);
+    Ok(match bases.as_slice() {
+        [base] => Decision::Diverged { base: *base },
+        [] => Decision::Keep(format!(
+            "trunk's git history and {} share no commit in this import (is the last bridged \
+             commit in this repository?)",
+            short_hex(commit)
+        )),
+        many => Decision::Keep(format!(
+            "trunk and git {} have {} best common ancestors (a criss-cross history); merge \
+             them in git",
+            short_hex(commit),
+            many.len()
+        )),
+    })
+}
+
+/// The branch a merged ref names, for commit messages: `HEAD` is resolved to
+/// the branch that points at the same commit (`main`, then `master`, then the
+/// first by name), since "Merge git HEAD" says nothing once it is in history.
+fn branch_name(import: &GitImport, git_ref: &str, commit: GitOid) -> String {
+    if git_ref != "HEAD" {
+        return git_ref.to_owned();
+    }
+    let at_commit: Vec<&str> = import
+        .refs
+        .iter()
+        .filter(|(name, oid)| {
+            name.starts_with("refs/heads/") && import.peel_to_commit(*oid) == Some(commit)
+        })
+        .map(|(name, _)| name.as_str())
+        .collect();
+    ["refs/heads/main", "refs/heads/master"]
+        .into_iter()
+        .find(|n| at_commit.contains(n))
+        .or_else(|| at_commit.first().copied())
+        .unwrap_or(git_ref)
+        .to_owned()
+}
+
+/// Merge the imported tip `commit` into trunk over `base` (ADR-0014). On a
+/// clean merge, trunk moves to the merged tree and the merge is recorded in
+/// `state` for the bridge; on a conflict, nothing is written.
+fn merge_into_trunk(
+    repo: &Repository,
+    log: &mut OpLog,
+    state: &mut BridgeState,
+    import: &GitImport,
+    git_ref: &str,
+    commit: GitOid,
+    base: GitOid,
+) -> anyhow::Result<TrunkOutcome> {
+    let tree_of = |c: GitOid| {
+        import
+            .omo_id_of_commit(c)
+            .cloned()
+            .with_context(|| format!("git commit {} has no imported tree", c.hex()))
+    };
+    let base_tree = tree_of(base)?;
+    let theirs = tree_of(commit)?;
+    let ours: ObjectId = log
+        .refs_now()
+        .get("reconciled/trunk")
+        .context("trunk has no reconciled head to merge into")?
+        .as_str()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("reconciled/trunk is not an object id"))?;
+    let merge = crate::tree_merge::merge_trees(repo, &base_tree, &ours, &theirs)?;
+    let Some(merged) = merge.tree else {
+        return Ok(TrunkOutcome::Conflicted {
+            git_ref: git_ref.to_owned(),
+            commit,
+            base,
+            conflicts: merge
+                .conflicts
+                .iter()
+                .map(|(path, kind)| (path.clone(), kind.as_str()))
+                .collect(),
+        });
+    };
+    let note = format!("git merge {} ({git_ref}) into trunk", commit.hex());
+    log.set_ref(
+        omoplata_work::queue_ref("trunk", &omoplata_identity::ChangeId::new(IMPORT_CHANGE)),
+        Some(CommitId::new(theirs.to_string())),
+        Some(note.clone()),
+    );
+    let seq = log
+        .set_ref(
+            "reconciled/trunk",
+            Some(CommitId::new(merged.to_string())),
+            Some(note),
         )
-    }))
+        .seq;
+    "trunk".clone_into(&mut state.queue);
+    state.merges.insert(
+        seq,
+        MergedGit {
+            commit: commit.hex(),
+            git_ref: branch_name(import, git_ref, commit),
+        },
+    );
+    Ok(TrunkOutcome::Merged {
+        git_ref: git_ref.to_owned(),
+        commit,
+        base,
+        from_git: merge.from_theirs.len(),
+        merged: merge.merged.len(),
+    })
 }
 
 /// Choose the imported git ref that becomes trunk.
@@ -420,7 +620,8 @@ impl Run<'_> {
         else {
             return Ok(());
         };
-        if Some(&tree) == self.state.tree.as_ref() {
+        let is_merge = self.state.merges.contains_key(&op.seq);
+        if !is_merge && Some(&tree) == self.state.tree.as_ref() {
             return Ok(());
         }
         self.emit(op.seq, tree)
@@ -433,28 +634,54 @@ impl Run<'_> {
             .parse()
             .map_err(|_| anyhow::anyhow!("{} at op #{seq} is not an object id", self.head_ref))?;
         let parent = self.state.commit_oid()?;
+        // A trunk state that merged git work (ADR-0014) gets the merged git
+        // commit as its second parent.
+        let merge = self.state.merges.get(&seq).cloned();
+        let merge_parent = match &merge {
+            Some(m) => {
+                let oid = GitOid::from_hex(&m.commit)
+                    .context("bridge state names a malformed merged git commit")?;
+                anyhow::ensure!(
+                    self.src.contains(oid)?,
+                    "git commit {} merged into {} at op #{seq} is not in this git repository; \
+                     bridge into the repository it was imported from",
+                    m.commit,
+                    self.queue
+                );
+                Some(oid)
+            }
+            None => None,
+        };
         let base = match parent {
             Some(c) => commit_tree(&mut self.src, c)?,
             None => None,
         };
-        let git_tree = write_git_tree(
+        let mut bases: Vec<GitOid> = base.into_iter().collect();
+        if let Some(mp) = merge_parent {
+            bases.extend(commit_tree(&mut self.src, mp)?);
+        }
+        let git_tree = write_git_tree_from(
             self.repo,
             &omo_tree,
-            base,
+            &bases,
             &mut self.src,
             &mut self.map,
             &mut self.stats,
         )?;
         self.state.seq = Some(seq);
         self.state.tree = Some(tree.clone());
-        if base != Some(git_tree) {
+        self.state.merges.retain(|&s, _| s > seq);
+        if base != Some(git_tree) || merge_parent.is_some() {
             let names = Titles {
                 by_submission: &self.titles.0,
                 by_change: &self.titles.1,
                 submissions: &self.landed_subs,
             };
-            let (subject, message) = commit_message(self.queue, &self.landed, &names, &tree, seq);
-            let parents: Vec<GitOid> = parent.into_iter().collect();
+            let (subject, message) = match &merge {
+                Some(m) => merge_message(self.queue, m, &tree, seq),
+                None => commit_message(self.queue, &self.landed, &names, &tree, seq),
+            };
+            let parents: Vec<GitOid> = parent.into_iter().chain(merge_parent).collect();
             let commit = write_git_commit(
                 &mut self.src,
                 git_tree,
@@ -607,6 +834,22 @@ fn commit_message(
     (subject, message)
 }
 
+/// `(subject, full message)` for a trunk state that merged a git commit.
+fn merge_message(queue: &str, merged: &MergedGit, tree: &str, seq: u64) -> (String, String) {
+    let short: String = merged.commit.chars().take(7).collect();
+    let name = merged
+        .git_ref
+        .strip_prefix("refs/heads/")
+        .unwrap_or(&merged.git_ref);
+    let subject = format!("Merge git {name} ({short}) into omo {queue}");
+    let message = format!(
+        "{subject}\n\nMerged git commit {} from {} into omo queue {queue} through the \
+         kernel-gated tree merge.\n\nOmo-Tree: {tree}\nOmo-Op: {seq}\n",
+        merged.commit, merged.git_ref
+    );
+    (subject, message)
+}
+
 /// The signature for bridged commits: `--author "Name <email>"`, else
 /// `GIT_AUTHOR_NAME`/`GIT_AUTHOR_EMAIL`, else `omo <omo@localhost>`. The time is
 /// `SOURCE_DATE_EPOCH` when set (reproducible output), else now, in UTC.
@@ -710,6 +953,26 @@ mod tests {
         assert_eq!(subject, "Land ws/b on trunk");
         let (subject, _) = commit_message("trunk", &[], &legacy, "t", 3);
         assert_eq!(subject, "Update trunk (omo op #3)");
+    }
+
+    #[test]
+    fn merge_message_names_the_branch_and_keeps_trailers() {
+        let merged = MergedGit {
+            commit: "03b55c6aa1".to_owned(),
+            git_ref: "refs/heads/main".to_owned(),
+        };
+        let (subject, message) = merge_message("trunk", &merged, "sha256:ab", 9);
+        assert_eq!(subject, "Merge git main (03b55c6) into omo trunk");
+        assert!(message.contains("Merged git commit 03b55c6aa1 from refs/heads/main"));
+        assert!(message.ends_with("Omo-Tree: sha256:ab\nOmo-Op: 9\n"));
+    }
+
+    #[test]
+    fn bridge_state_without_merges_still_loads_and_omits_them() {
+        let old = r#"{"queue":"trunk","seq":3,"tree":"sha256:ab","commit":"cd"}"#;
+        let state: BridgeState = serde_json::from_str(old).unwrap();
+        assert!(state.merges.is_empty());
+        assert!(!serde_json::to_string(&state).unwrap().contains("merges"));
     }
 
     #[test]
