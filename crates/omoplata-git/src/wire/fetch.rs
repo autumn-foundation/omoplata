@@ -153,7 +153,7 @@ pub fn fetch_local(url_or_path: &str, repo: &Repository) -> Result<WireFetch, Gi
 }
 
 /// Resolve a `file://` URL or a local path to a filesystem path for the repo dir.
-fn resolve_local_path(url_or_path: &str) -> PathBuf {
+pub(crate) fn resolve_local_path(url_or_path: &str) -> PathBuf {
     if let Some(rest) = url_or_path.strip_prefix("file://") {
         // `file:///abs/path` → an authority-less URL; strip a leading `localhost`
         // authority if present, otherwise the remainder is already the path.
@@ -167,52 +167,78 @@ fn resolve_local_path(url_or_path: &str) -> PathBuf {
 /// Spawn `git upload-pack <dir>` (falling back to the `git-upload-pack` binary),
 /// with stdin/stdout piped and stderr discarded.
 fn spawn_upload_pack(dir: &std::path::Path) -> Result<std::process::Child, GitError> {
-    // Ensure protocol **v0**: never let an inherited `GIT_PROTOCOL=version=2`
-    // change the framing this client speaks.
-    let subcommand = Command::new("git")
-        .arg("upload-pack")
-        .arg(dir)
-        .env_remove("GIT_PROTOCOL")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn();
-    match subcommand {
+    spawn_service("upload-pack", dir)
+}
+
+/// Spawn the server side of a local-transport git service — `git <service>
+/// <dir>`, falling back to the dashed `git-<service>` helper — with
+/// stdin/stdout piped and stderr discarded.
+///
+/// `GIT_PROTOCOL` is scrubbed so an inherited `version=2` can never change the
+/// v0 framing the clients in this module speak.
+pub(crate) fn spawn_service(
+    service: &str,
+    dir: &std::path::Path,
+) -> Result<std::process::Child, GitError> {
+    let spawn = |program: &str, args: &[&str]| {
+        Command::new(program)
+            .args(args)
+            .arg(dir)
+            .env_remove("GIT_PROTOCOL")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+    };
+    match spawn("git", &[service]) {
         Ok(child) => Ok(child),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // Some environments only ship the dashed helper on PATH.
-            Command::new("git-upload-pack")
-                .arg(dir)
-                .env_remove("GIT_PROTOCOL")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e2| {
-                    GitError::Wire(format!(
-                        "could not spawn `git upload-pack` or `git-upload-pack`: {e2}"
-                    ))
-                })
+            spawn(&format!("git-{service}"), &[]).map_err(|e2| {
+                GitError::Wire(format!(
+                    "could not spawn `git {service}` or `git-{service}`: {e2}"
+                ))
+            })
         }
         Err(e) => Err(GitError::Wire(format!(
-            "could not spawn `git upload-pack`: {e}"
+            "could not spawn `git {service}`: {e}"
         ))),
     }
 }
 
 /// The parsed ref advertisement: `(name-sorted refs, server capabilities)`.
-type Advertisement = (Vec<(String, GitOid)>, HashSet<String>);
+pub(crate) type Advertisement = (Vec<(String, GitOid)>, HashSet<String>);
+
+/// An [`Advertisement`] plus the advertised shallow boundary commits.
+pub(crate) type ShallowAdvertisement = (Vec<(String, GitOid)>, HashSet<String>, HashSet<GitOid>);
 
 /// Read the ref advertisement: a run of `"<oid> <ref>"` pkt-lines terminated by a
 /// flush-pkt. The first line additionally carries `"\0<capabilities>"`. Peeled
 /// (`^{}`) tag lines and the empty-repo `capabilities^{}` placeholder are
 /// dropped. Returns `(name-sorted refs, server capabilities)`.
-fn read_advertisement<R: Read>(reader: &mut R) -> Result<Advertisement, GitError> {
+pub(crate) fn read_advertisement<R: Read>(reader: &mut R) -> Result<Advertisement, GitError> {
+    read_advertisement_with_shallow(reader).map(|(refs, caps, _)| (refs, caps))
+}
+
+/// [`read_advertisement`], also returning the `shallow <oid>` lines a shallow
+/// repository's `receive-pack` advertises after its refs: the commits whose
+/// parents that repository does not have.
+pub(crate) fn read_advertisement_with_shallow<R: Read>(
+    reader: &mut R,
+) -> Result<ShallowAdvertisement, GitError> {
     let mut refs: Vec<(String, GitOid)> = Vec::new();
     let mut caps: HashSet<String> = HashSet::new();
+    let mut shallow: HashSet<GitOid> = HashSet::new();
     let mut first = true;
     while let Some(line) = read_pkt_line(reader)? {
         let line = trim_trailing_newline(&line);
+        if let Some(hex) = line.strip_prefix(b"shallow ") {
+            let hex = std::str::from_utf8(hex)
+                .map_err(|_| GitError::WireProto("non-utf8 shallow line"))?;
+            shallow.insert(GitOid::from_hex(hex)?);
+            first = false;
+            continue;
+        }
         // A stray protocol banner (e.g. "version 1") is not a ref line — skip it.
         if !looks_like_ref_line(line) {
             first = false;
@@ -234,7 +260,7 @@ fn read_advertisement<R: Read>(reader: &mut R) -> Result<Advertisement, GitError
         refs.push((name, oid));
     }
     refs.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok((refs, caps))
+    Ok((refs, caps, shallow))
 }
 
 /// Whether `line` begins with 40 hex characters followed by a space — the shape

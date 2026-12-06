@@ -52,6 +52,11 @@
 //!   *"reads and writes the git object format **and wire protocol**"* — see the
 //!   crate ADR for the local-vs-networked-transport scope.
 //!
+//! - **Push** over the same local transport ([`push_local`]): ref-update
+//!   commands decided by [`decide_update`] (fast-forward unless forced), a
+//!   whole-object v2 packfile ([`write_pack`]) of exactly the objects the
+//!   remote lacks ([`objects_to_send`]), and `report-status` (ADR-0005).
+//!
 //! - Shallow clones ([`read_shallow`]): boundary commits import as roots, as
 //!   git treats them (issue #30).
 //! - The persisted git ↔ omoplata id map ([`GitMap`], issue #32).
@@ -94,10 +99,14 @@ pub use native::{
 pub use object::{decode, encode, oid, GitCommit, GitObject, GitOid, GitTag, GitTreeEntry};
 pub use pack::{
     apply_delta, pack_paths, parse_idx, parse_pack_bytes, read_all_packs, read_pack,
-    read_pack_detailed, PackDecode,
+    read_pack_detailed, write_pack, PackDecode,
 };
 pub use refs::read_refs;
 pub use shallow::{read_shallow, write_shallow, SHALLOW_FILE};
+pub use wire::{
+    decide_update, full_dst, objects_to_send, push_local, resolve_src, Decision, RefResult,
+    RefStatus, RefUpdate, Refspec, Rejection, WirePush,
+};
 pub use wire::{
     decode_wire_pack, fetch_local, read_pkt, read_pkt_line, write_flush, write_pkt_line, PktLine,
     WireFetch, FLUSH_PKT, MAX_PAYLOAD,

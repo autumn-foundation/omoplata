@@ -24,6 +24,12 @@
 //! Every reconstructed object's recomputed SHA-1 is checked against the oid the
 //! index claims, so a corrupt pack cannot smuggle in a mislabelled object.
 //!
+//! ## What is encoded
+//! - **Packfile v2** ([`write_pack`]): whole (undeltified) objects for
+//!   `omo git push` over `receive-pack`. Each entry is the inverse of the
+//!   decoder's entry header plus a zlib stream, and the pack carries git's
+//!   SHA-1 trailer.
+//!
 //! No `unwrap`/`expect`/`panic` appears outside tests.
 
 use std::collections::HashMap;
@@ -734,9 +740,145 @@ fn read_be_u64(data: &[u8], at: usize) -> Result<u64, GitError> {
     ]))
 }
 
+// ---------------------------------------------------------------------------
+// Packfile writing (the push half of the wire protocol, ADR-0005).
+// ---------------------------------------------------------------------------
+
+/// Encode `objects` as a version-2 packfile.
+///
+/// Every object is stored **whole** (undeltified): each entry is the
+/// `(type, size)` varint header followed by the zlib-deflated object body,
+/// and the pack ends with the SHA-1 of everything before it. Deltas are an
+/// optimization a receiver never requires, so a whole-object pack is a valid
+/// pack for `git receive-pack`, `git index-pack`, and [`parse_pack_bytes`].
+///
+/// The pack is the exact inverse of [`parse_pack_bytes`] on whole objects:
+/// `parse_pack_bytes(&write_pack(objs)?)` yields `objs` with their oids, in
+/// order.
+///
+/// # Errors
+/// Returns [`GitError::Pack`] if there are more than `u32::MAX` objects (the
+/// header's count field), or [`GitError::Zlib`] if deflate fails.
+pub fn write_pack(objects: &[GitObject]) -> Result<Vec<u8>, GitError> {
+    let count = u32::try_from(objects.len())
+        .map_err(|_| GitError::Pack("packfile: too many objects for one pack"))?;
+    let mut out = Vec::new();
+    out.extend_from_slice(&PACK_MAGIC);
+    out.extend_from_slice(&2u32.to_be_bytes());
+    out.extend_from_slice(&count.to_be_bytes());
+    for object in objects {
+        let body = object_body(object);
+        out.extend_from_slice(&encode_entry_header(type_id_of(object), body.len() as u64));
+        out.extend_from_slice(&crate::loose::deflate(&body)?);
+    }
+    let trailer = sha1_bytes(&out);
+    out.extend_from_slice(&trailer);
+    Ok(out)
+}
+
+/// The pack type id of a whole object.
+const fn type_id_of(object: &GitObject) -> u8 {
+    match object {
+        GitObject::Commit(_) => OBJ_COMMIT,
+        GitObject::Tree(_) => OBJ_TREE,
+        GitObject::Blob(_) => OBJ_BLOB,
+        GitObject::Tag(_) => OBJ_TAG,
+    }
+}
+
+/// An object's body: its canonical encoding with the `"{type} {len}\0"`
+/// header removed. That header always contains a NUL, so the split is total.
+fn object_body(object: &GitObject) -> Vec<u8> {
+    let mut canonical = crate::object::encode(object);
+    let header_end = canonical
+        .iter()
+        .position(|&b| b == 0)
+        .map_or(0, |nul| nul + 1);
+    canonical.drain(..header_end);
+    canonical
+}
+
+/// Encode a pack entry's `(type, size)` header: the inverse of
+/// `read_entry_header`. The first byte holds a continuation bit, the 3-bit
+/// type, and the low 4 bits of the size; each further byte holds 7 more bits.
+fn encode_entry_header(type_id: u8, size: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10);
+    let mut rest = size >> 4;
+    // `size & 0x0f` fits in a nibble, so the cast is lossless.
+    let mut byte = ((type_id & 0x07) << 4) | (size & 0x0f) as u8;
+    while rest != 0 {
+        out.push(byte | 0x80);
+        // `rest & 0x7f` fits in seven bits, so the cast is lossless.
+        byte = (rest & 0x7f) as u8;
+        rest >>= 7;
+    }
+    out.push(byte);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entry_header_encode_inverts_decode() {
+        for (ty, size) in [
+            (OBJ_BLOB, 0u64),
+            (OBJ_BLOB, 5),
+            (OBJ_TREE, 15),
+            (OBJ_TREE, 16),
+            (OBJ_TREE, 400),
+            (OBJ_COMMIT, 1 << 20),
+            (OBJ_TAG, (1 << 34) - 1),
+        ] {
+            let bytes = encode_entry_header(ty, size);
+            let mut pos = 0;
+            assert_eq!(read_entry_header(&bytes, &mut pos).unwrap(), (ty, size));
+            assert_eq!(pos, bytes.len(), "header for size {size} has no slack");
+        }
+        // The known vector from `entry_header_multi_byte_size`.
+        assert_eq!(encode_entry_header(OBJ_TREE, 400), vec![0xA0, 0x19]);
+    }
+
+    #[test]
+    fn empty_pack_is_header_plus_trailer() {
+        let pack = write_pack(&[]).unwrap();
+        assert_eq!(pack.len(), 12 + 20);
+        assert_eq!(&pack[..4], b"PACK");
+        assert_eq!(parse_pack_header(&pack).unwrap(), 0);
+        assert_eq!(&pack[12..], &sha1_bytes(&pack[..12]));
+        assert!(parse_pack_bytes(&pack).unwrap().is_empty());
+    }
+
+    #[test]
+    fn written_pack_parses_back_in_order() {
+        let blob = GitObject::Blob(b"hello\n".to_vec());
+        let tree = GitObject::Tree(vec![crate::object::GitTreeEntry {
+            mode: "100644".to_owned(),
+            name: "hello.txt".to_owned(),
+            oid: *crate::object::oid(&blob).as_bytes(),
+        }]);
+        let commit_body = format!(
+            "tree {}\nauthor A <a@x> 0 +0000\ncommitter A <a@x> 0 +0000\n\nmsg\n",
+            crate::object::oid(&tree).hex()
+        );
+        let commit =
+            GitObject::Commit(crate::object::GitCommit::parse(commit_body.as_bytes()).unwrap());
+        let objects = vec![commit, tree, blob];
+        let parsed = parse_pack_bytes(&write_pack(&objects).unwrap()).unwrap();
+        assert_eq!(parsed.len(), 3);
+        for ((oid, got), want) in parsed.iter().zip(&objects) {
+            assert_eq!(got, want);
+            assert_eq!(*oid, crate::object::oid(want));
+        }
+    }
+
+    #[test]
+    fn trailer_is_sha1_of_contents() {
+        let pack = write_pack(&[GitObject::Blob(vec![1, 2, 3])]).unwrap();
+        let body_len = pack.len() - 20;
+        assert_eq!(&pack[body_len..], &sha1_bytes(&pack[..body_len]));
+    }
 
     #[test]
     fn entry_header_single_byte() {
