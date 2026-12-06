@@ -57,9 +57,11 @@ rule is separation and not `commute`.
 
 A path with no recorded line edit on either side is judged by definition
 support alone, exactly the ADR-0009 rule. Callers that build `BatchGates` by
-hand keep working unchanged (they get the old rule). The CLI's
-`observe_batch_gates` fills `line_edits` for every changed file, Rust or not, so
-whole-file supports of non-Rust files also batch when their edits are separated.
+hand keep working unchanged (they get the old rule). A caller that wants the
+sharpened rule records `line_edit(base, new)` for every changed file, Rust or
+not, so whole-file supports of non-Rust files also batch when their edits are
+separated. `line_edit` is an LCS diff, quadratic in the file's line count, so
+compute it only where the Tier-0 decision is used.
 
 ### 4. The CLI landing path is unchanged
 
@@ -72,6 +74,10 @@ the end-to-end behaviour that matches the library rule: line-separated edits to
 one function land together on a strict queue with both edits in
 `reconciled/<queue>`, and adjacent edits are refused there because they carry a
 conflict value.
+
+The CLI's `observe_batch_gates` leaves `line_edits` empty for the same reason:
+nothing on its landing paths consumes the Tier-0 decision, and diffing a large
+file there would cost memory and time for no admission change.
 
 ## Verification
 
