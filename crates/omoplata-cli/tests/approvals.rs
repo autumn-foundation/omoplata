@@ -279,3 +279,31 @@ fn backport_into_stricter_queue_needs_its_threshold() {
     approve(r, "sub-1", "bob");
     backport().success();
 }
+
+#[test]
+fn concurrent_approvals_are_all_recorded() {
+    let dir = tempdir().unwrap();
+    let r = dir.path();
+    init(r);
+    omo()
+        .args(["queue", "add", "release", "--min-approvals", "8", "--repo"])
+        .arg(r)
+        .assert()
+        .success();
+    pending_submission(r, "sub-1", "agent-1");
+    let bin = assert_cmd::cargo::cargo_bin("omo");
+    let children: Vec<_> = (0..8)
+        .map(|i| {
+            std::process::Command::new(&bin)
+                .args(["approve", "sub-1", "--by", &format!("rev-{i}"), "--repo"])
+                .arg(r)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for mut c in children {
+        assert!(c.wait().unwrap().success());
+    }
+    land(r, "sub-1", "release").success();
+}

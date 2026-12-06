@@ -28,6 +28,11 @@ once, and it returns whether the approval was new. `Submission::reviewers()`
 lists them all. `co_reviewers` is omitted from the JSON when empty and defaults
 to empty when absent, so submissions written before this ADR load unchanged and
 single-approval submissions serialize exactly as before.
+`reviewers()` also deduplicates, because a submission read from disk or
+received by a remote authority never went through `approve` and may repeat a
+name; every count is over that list. `omo approve` holds the repository lock
+across load, approve and save, so concurrent reviewers never overwrite each
+other's approvals.
 
 `omo approve <id> --by NAME` reports the running tally:
 `approved sub-1 (by bob; 2 approvals: alice, bob)`, or `already approved …`

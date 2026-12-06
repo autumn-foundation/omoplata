@@ -163,6 +163,11 @@ impl Submission {
 
     /// Every distinct reviewer who approved, in arrival order. Empty unless
     /// the submission is approved.
+    ///
+    /// Deduplicates even though [`approve`](Self::approve) never records a
+    /// reviewer twice: a submission deserialized from disk or received by a
+    /// remote authority (`omo push`) never went through `approve`, so its
+    /// `co_reviewers` may repeat a name. Every count is over this list.
     #[must_use]
     pub fn reviewers(&self) -> Vec<&str> {
         match &self.approval {
@@ -170,9 +175,15 @@ impl Submission {
                 reviewer,
                 co_reviewers,
                 ..
-            } => std::iter::once(reviewer.as_str())
-                .chain(co_reviewers.iter().map(String::as_str))
-                .collect(),
+            } => {
+                let mut out: Vec<&str> = Vec::with_capacity(1 + co_reviewers.len());
+                for r in std::iter::once(reviewer).chain(co_reviewers) {
+                    if !out.contains(&r.as_str()) {
+                        out.push(r);
+                    }
+                }
+                out
+            }
             Approval::Pending | Approval::Rejected { .. } => Vec::new(),
         }
     }
@@ -302,6 +313,15 @@ mod tests {
             "approval":{"Approved":{"reviewer":"alice","certificates":[]}}}"#;
         let s: Submission = serde_json::from_str(legacy).unwrap();
         assert_eq!(s.reviewers(), vec!["alice"]);
+    }
+
+    #[test]
+    fn deserialized_duplicate_reviewers_count_once() {
+        let forged = r#"{"id":"sub-9","title":"t","changes":["c1"],"author":"a",
+            "approval":{"Approved":{"reviewer":"alice","co_reviewers":["alice","bob","bob"],
+            "certificates":[]}}}"#;
+        let s: Submission = serde_json::from_str(forged).unwrap();
+        assert_eq!(s.reviewers(), vec!["alice", "bob"]);
     }
 
     #[test]

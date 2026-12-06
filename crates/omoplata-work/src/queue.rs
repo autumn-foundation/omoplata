@@ -1140,6 +1140,20 @@ impl Q {
     }
 
     #[test]
+    fn deserialized_duplicate_co_reviewer_does_not_reach_threshold() {
+        let mut sub = sub_by(&[]);
+        sub.approval = omoplata_identity::Approval::Approved {
+            reviewer: "alice".to_owned(),
+            co_reviewers: vec!["alice".to_owned()],
+            certificates: Vec::new(),
+        };
+        assert!(matches!(
+            policy(2, &[], false).check_approval(&sub),
+            Err(ApprovalShortfall::TooFewApprovals { counted: 1, .. })
+        ));
+    }
+
+    #[test]
     fn duplicate_approver_does_not_reach_threshold() {
         let p = policy(2, &[], false);
         assert!(p.check_approval(&sub_by(&["alice", "alice"])).is_err());

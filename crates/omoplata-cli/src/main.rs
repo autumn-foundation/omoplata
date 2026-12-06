@@ -1470,9 +1470,14 @@ fn cmd_submit(
 ///
 /// Approvals accumulate (ADR-0015): each distinct reviewer is recorded once,
 /// and a queue's `--min-approvals` / `--reviewer` policy counts them at land
-/// time. Approving again as the same reviewer changes nothing.
+/// time. Approving again as the same reviewer changes nothing. Runs under the
+/// repository lock so concurrent approvals are never lost.
 fn cmd_approve(repo: Option<PathBuf>, id: String, by: Option<String>) -> anyhow::Result<()> {
     let repo = Repository::open(resolve(repo)?)?;
+    // Approvals accumulate, so load -> approve -> save is a read-modify-write:
+    // hold the repository lock across it, or two concurrent reviewers each
+    // save a record without the other's approval (ADR-0008).
+    let _lock = repo.lock()?;
     let sub_id = SubmissionId::new(&id);
     let mut sub = load_submission(&repo, &sub_id)?;
     let reviewer = by.unwrap_or_else(|| "reviewer".to_string());
