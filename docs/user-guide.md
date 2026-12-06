@@ -853,7 +853,8 @@ $ git -C src log --oneline --graph omo/trunk
 ```
 
 If the merge conflicts (both sides changed the same lines, one deleted a file
-the other changed, or both changed a binary file), import lists each path as
+the other changed, both changed a binary file, or one added a file where the
+other added a directory), import lists each path as
 `conflict (<kind>): <path>`, exits 1, and leaves trunk alone. Merge
 `omo/trunk` into the git branch in git instead; the next import fast-forwards.
 

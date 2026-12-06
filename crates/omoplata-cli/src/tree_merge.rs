@@ -13,6 +13,9 @@
 //!   ADR-0013), so a driver proposal reaches trunk only if the kernel checked
 //!   it. Anything the gate does not admit, a modify/delete pair, or a binary
 //!   file changed on both sides is a conflict.
+//! * a file in the result at a path another result path uses as a directory
+//!   (one side added `x`, the other `x/y`) is a conflict: no tree can hold
+//!   both, and building one would silently drop a side.
 //!
 //! The merge writes blobs and trees for its result but no ref; the caller
 //! decides whether to land it.
@@ -31,6 +34,8 @@ pub(crate) enum ConflictKind {
     ModifyDelete,
     /// Both sides added or changed a file that is not UTF-8 text.
     Binary,
+    /// One side has a file where the other has a directory of the same name.
+    FileDirectory,
 }
 
 impl ConflictKind {
@@ -39,6 +44,7 @@ impl ConflictKind {
             Self::Content => "content",
             Self::ModifyDelete => "modify/delete",
             Self::Binary => "binary",
+            Self::FileDirectory => "file/directory",
         }
     }
 }
@@ -102,6 +108,13 @@ pub(crate) fn build(
                     .insert(rest.to_owned(), id.clone());
             }
             None => {
+                anyhow::ensure!(
+                    !files
+                        .range(format!("{path}/")..)
+                        .next()
+                        .is_some_and(|(p, _)| p.starts_with(&format!("{path}/"))),
+                    "{path:?} is both a file and a directory"
+                );
                 tree.insert(path.as_str(), EntryKind::Blob, id.clone())
                     .map_err(|e| anyhow::anyhow!("invalid path {path:?}: {e}"))?;
             }
@@ -113,6 +126,22 @@ pub(crate) fn build(
             .map_err(|e| anyhow::anyhow!("invalid directory {dir:?}: {e}"))?;
     }
     Ok(repo.write_object(&Object::Tree(tree))?)
+}
+
+/// `(file, path under it)` for every file in `files` that another path uses
+/// as a directory. Only the first nested path is named per file.
+fn file_directory_collisions(files: &BTreeMap<String, ObjectId>) -> Vec<(String, String)> {
+    files
+        .keys()
+        .filter_map(|file| {
+            let dir = format!("{file}/");
+            files
+                .range(dir.clone()..)
+                .next()
+                .filter(|(nested, _)| nested.starts_with(&dir))
+                .map(|(nested, _)| (file.clone(), nested.clone()))
+        })
+        .collect()
 }
 
 fn text(repo: &Repository, id: Option<&ObjectId>) -> anyhow::Result<Option<String>> {
@@ -203,6 +232,12 @@ pub(crate) fn merge_trees(
             conflicts.push((path.clone(), ConflictKind::Content));
         }
     }
+    for (file, nested) in file_directory_collisions(&result) {
+        conflicts.push((file, ConflictKind::FileDirectory));
+        conflicts.push((nested, ConflictKind::FileDirectory));
+    }
+    conflicts.sort_by(|a, b| a.0.cmp(&b.0));
+    conflicts.dedup();
     let tree = if conflicts.is_empty() {
         Some(build(repo, &result)?)
     } else {
@@ -357,6 +392,30 @@ mod tests {
                 ("t.txt".to_owned(), ConflictKind::Content),
             ]
         );
+    }
+
+    #[test]
+    fn a_file_against_a_directory_is_a_conflict_not_a_lost_side() {
+        let (_d, repo) = store();
+        let base = tree(&repo, &[("keep", b"k")]);
+        let ours = tree(&repo, &[("keep", b"k"), ("x", b"file"), ("x.rs", b"r")]);
+        let theirs = tree(&repo, &[("keep", b"k"), ("x/y", b"nested")]);
+        let m = merge_trees(&repo, &base, &ours, &theirs).unwrap();
+        assert!(m.tree.is_none(), "no tree may drop either side");
+        assert_eq!(
+            m.conflicts,
+            [
+                ("x".to_owned(), ConflictKind::FileDirectory),
+                ("x/y".to_owned(), ConflictKind::FileDirectory),
+            ]
+        );
+        // The same collision the other way round.
+        let m = merge_trees(&repo, &base, &theirs, &ours).unwrap();
+        assert!(m.tree.is_none());
+        // `build` refuses it outright as a backstop.
+        let mut flat = flatten(&repo, &ours).unwrap();
+        flat.extend(flatten(&repo, &theirs).unwrap());
+        assert!(build(&repo, &flat).is_err());
     }
 
     #[test]

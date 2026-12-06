@@ -62,8 +62,9 @@ by path. A path one side left alone, or both changed the same way, takes the
 other side's content, including deletions (no driver). A path both sides
 changed differently goes to its driver through
 `omoplata_drivers::admitted_merge`, so a driver proposal reaches trunk only if
-the kernel checked it (ADR-0013). A gated conflict, a modify/delete pair, or a
-non-UTF-8 file changed on both sides is a conflict.
+the kernel checked it (ADR-0013). A gated conflict, a modify/delete pair, a
+non-UTF-8 file changed on both sides, or a file on one side where the other
+has a directory of the same name (`x` against `x/y`) is a conflict.
 
 On any conflict, nothing is written: import lists the paths and exits **1**
 (a fresh conflict, ADR-0011). We did not carry conflict values into trunk here.
