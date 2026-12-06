@@ -1311,12 +1311,12 @@ what is not yet the real thing:
   `all-MiniLM-L6-v2` model requires `--features fastembed` and a one-time ~87 MB
   fetch; after that it runs locally.
 - **Formal proofs are partial.** The kernel's core is **machine-checked in Verus** —
-  I1b (diff faithfulness / round-trip) and the I10 disjoint-commutation lemma for
-  the length-preserving core verify as `7 verified, 0 errors`, with no
-  `assume`/`admit`/`external_body`. `omo git push`'s ref-update rule and the
+  I1b (diff faithfulness / round-trip) and I5 (commutation soundness, including
+  multi-hunk, length-changing patches through the coordinate rebase) verify with
+  no `assume`/`admit`/`external_body`. `omo git push`'s ref-update rule and the
   "remote stays connected" property of its packs are checked too (P1-P5,
-  `verus/omoplata_push_model.rs`). The remaining invariants — general I5, plus
-  I6, I7, I8, I11, I12 — are guarded by **property and round-trip tests** against
+  `verus/omoplata_push_model.rs`). The remaining invariants — I1a, I6, I7,
+  the rest of I8, I11, I12 — are guarded by **property and round-trip tests** against
   the shipping code, not yet proven. The Verus module checks a faithful model of
   the algorithm; the shipping functions stay trusted-by-testing with the proptests
   as their differential oracle.

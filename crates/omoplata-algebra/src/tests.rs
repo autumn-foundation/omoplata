@@ -4,10 +4,11 @@
 //!
 //! These property tests guard the *shipping* `diff`/`apply`/`commute` code (they
 //! remain trusted-by-testing) and act as the differential oracle for the
-//! machine-checked companion in the top-level `verus/` directory. That Verus
-//! model proves **I1b** (diff round-trip) outright and **I10** (disjoint-support
-//! commutation) for the length-preserving core; the general length-changing
-//! **I5** is still only property-tested here (`disjoint_commutes_both_orders`).
+//! machine-checked companions in the top-level `verus/` directory. Those Verus
+//! models prove **I1b** (diff round-trip) and **I5** (commutation soundness,
+//! including multi-hunk, length-changing patches through the coordinate rebase).
+//! `disjoint_commutes_both_orders` is the differential oracle that ties the
+//! shipping `commute` to `verus/omoplata_commute_model.rs`.
 //! See `verus/README.md` and `docs/adr/0003-verification-strategy.md`.
 
 use super::*;

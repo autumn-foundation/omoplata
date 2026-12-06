@@ -20,7 +20,24 @@ checked only by the Verus binary via `verify.sh` (locally, or the isolated
 | Invariant | Theorem | Status |
 |-----------|---------|--------|
 | **I1b** diff faithfulness (round-trip) | `i1b_roundtrip`: `apply(base, diff(base,target)) == target` | fully proven |
-| **I10** disjoint-support commutation (the enabling lemma the doc says makes I5 "fall out") | `i10_disjoint_commute`: disjoint-support patches commute | proven for the **length-preserving** core |
+| **I10** disjoint-support commutation (the enabling lemma the doc says makes I5 "fall out") | `i10_disjoint_commute`: disjoint-support patches commute | proven for the **length-preserving** core (the general case is I5 below) |
+
+`omoplata_commute_model.rs` — verified as **`13 verified, 0 errors`**, with no
+`assume` / `admit` / `external_body`. It models the multi-hunk line layer of
+`patch.rs`/`commute.rs` hunk for hunk: `apply` with its overlap, range and
+context checks; `Patch::delta_before`; `rebase` (including its clamp at 0);
+`hunks_conflict`; and `commute`'s two outcomes. Patches may have any number of
+hunks and any line-count change.
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **I5** commutation soundness, general length-changing case: if both patches apply to `base` and `commute(p, q)` returns `(p_rebased, q_rebased)`, then `apply(apply(base,p), q_rebased)` and `apply(apply(base,q), p_rebased)` both succeed and are equal, and both equal the merged document (every hunk of p and q applied in position order) | `i5_commutation_sound` (via `lemma_rebased_is_merged`, `lemma_merged_symmetric`) | fully proven |
+| **I8** (commute half) `commute` has exactly two outcomes, decided by pairwise separability, and is symmetric | `i8_commute_symmetric` | fully proven |
+| non-vacuity: a concrete `+2`/`-1` pair meets every precondition of `i5_commutation_sound` | `i5_nonvacuous` | fully proven |
+
+Mutating the model breaks the proof: dropping the `delta_before` shift from
+`rebase`, or letting two insertions at the same base point count as
+separable, each makes `i5_commutation_sound` fail to verify.
 
 `omoplata_git_bridge_model.rs` — verified as **`29 verified, 0 errors`**, also
 with no `assume` / `admit` / `external_body`. It models the two state machines
@@ -59,10 +76,11 @@ value layer.
 - **I10 is proven for the length-preserving disjoint case** — the composable
   core in which the doc's non-rebased statement
   `apply(apply(base,p),q) == apply(apply(base,q),p)` literally holds, because no
-  hunk shifts the other's coordinates. The **general length-changing I5**
-  (which needs the coordinate-rebase machinery in `commute.rs`) is **not yet
-  discharged in Verus**; it remains guarded by the `disjoint_commutes_both_orders`
-  proptest. See ADR-0003.
+  hunk shifts the other's coordinates. The **general length-changing I5** (the
+  coordinate-rebase diamond in `commute.rs`) is discharged separately in
+  `omoplata_commute_model.rs` (`i5_commutation_sound`), for multi-hunk patches.
+  The `disjoint_commutes_both_orders` proptest stays as the differential oracle
+  tying the shipping code to that model. See ADR-0003.
 - The **shipping** `diff`/`apply`/`commute` are *not themselves* Verus-verified.
   They stay trusted-by-testing (proptests `diff_apply_roundtrip`,
   `disjoint_commutes_both_orders`). This module is their machine-checked

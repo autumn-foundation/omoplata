@@ -1,7 +1,7 @@
 # ADR-0003: Verus machine-checks the kernel invariants; property tests guard the shipping code
 
 - Status: Accepted
-- Date: 2026-07-22 (revised)
+- Date: 2026-07-22 (revised 2026-12-06: general I5 discharged)
 
 ## Context
 The design doc (§6, §7) places `omoplata-algebra` inside the verified
@@ -46,15 +46,40 @@ fully discharged by Z3. The model is checked only by the Verus binary (via
 the cargo workspace `members` list, so `cargo build/test --all` never compiles
 it and the normal pipeline stays green without Verus.
 
-**Honest scope of I5.** I10 is proven for the *length-preserving* disjoint case
-— the composable core in which the doc's non-rebased statement
-`apply(apply(base,p),q) == apply(apply(base,q),p)` literally holds because
-neither hunk shifts the other's coordinates. The **general, length-changing I5**
-requires the coordinate-*rebase* machinery in `commute.rs`; that diamond is
-**not yet discharged in Verus** and remains guarded by the
-`disjoint_commutes_both_orders` property test. I1a (determinism) and I8
-(admission — the two-variant `Commutation` enum) also remain property/type
-guarded, not yet Verus theorems.
+**General I5 (revised 2026-12-06).** I10 above is the *length-preserving*
+disjoint case, in which the non-rebased statement
+`apply(apply(base,p),q) == apply(apply(base,q),p)` literally holds. The
+**general, length-changing I5** needs the coordinate-*rebase* machinery in
+`commute.rs`. That diamond is now discharged in
+`verus/omoplata_commute_model.rs`, which models the multi-hunk line layer hunk
+for hunk: production `apply` (overlap, range and context checks),
+`Patch::delta_before`, `rebase` (with its clamp at 0), `hunks_conflict` and
+`commute`.
+
+| Invariant | Verus theorem | Status |
+|-----------|---------------|--------|
+| **I5** commutation soundness (any number of hunks, any line-count change) | `i5_commutation_sound`: if `p` and `q` apply to `base` and `commute(p,q) = (p', q')`, then `apply(apply(base,p),q')` and `apply(apply(base,q),p')` both succeed and are equal | **fully proven** |
+| **I8**, commute half: two outcomes, decided by pairwise separability, symmetric | `i8_commute_symmetric` | **fully proven** |
+
+```
+verification results:: 13 verified, 0 errors
+```
+
+The proof goes through a *merged* document: apply every hunk of both patches to
+the base in position order. `lemma_rebased_is_merged` shows that applying `q'`
+on top of `apply(base,p)` yields exactly that document, by induction over both
+hunk lists, with the invariant that the cursor in the `p`-applied document sits
+at the base cursor plus the prefix sum of `p`'s deltas. `lemma_merged_symmetric`
+shows the merged document does not depend on argument order, because
+`hunks_conflict` being false means exactly one of two head hunks lies first. The
+two orders therefore meet. `i5_nonvacuous` gives a concrete `+2`/`-1` pair that
+meets every precondition, and mutating the model (no delta shift in `rebase`, or
+treating two insertions at one point as separable) makes the theorem fail.
+
+The scope limit is the usual one: this is a model of the algorithm shape, so
+the `disjoint_commutes_both_orders` proptest stays as the differential oracle
+for the shipping `commute`. I1a (determinism) and the rest of I8 (kernel
+admission beyond `commute`) remain property/type guarded.
 
 ### 2. Property tests over the shipping code (`crates/omoplata-algebra/src/tests.rs`)
 The Verus module verifies a *model* of the algorithm shape; it does **not** make
@@ -77,13 +102,13 @@ model, with **no `unwrap`/`expect`/`panic` in non-test code**, so the verified
 model and the shipping code share one algorithm shape.
 
 ## Consequences
-- **I1b is now machine-checked** (model), not merely property-tested; the
+- **I1b and I5 are machine-checked** (model), not merely property-tested; the
   design doc's central "proven kernel" claim is delivered for the round-trip
-  invariant and partially for commutation (I10 core).
-- **I5 is partial in Verus.** The length-changing diamond via rebase is the next
-  target; until then the proptest is the guard and this ADR says so plainly.
+  invariant and for commutation, including the length-changing rebase diamond.
+- **The shipping code is still trusted-by-testing.** The proptests remain the
+  guard that the Rust matches the verified model.
 - **Verus is not a hard build dependency.** The workspace builds and tests
   without it; the proofs are checked by a separate, deliberately-slow CI job.
 - The M2 algebra crate is otherwise complete against the design doc's line/
-  opaque layer of §5.2; the definition-level (tree-sitter) layer and the full
-  I5/I4 proofs are later milestones.
+  opaque layer of §5.2; the definition-level (tree-sitter) layer and the I4
+  proof are later milestones.
