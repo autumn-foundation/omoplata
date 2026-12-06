@@ -1806,6 +1806,7 @@ name = "omoplata-identity"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
  "sha2",
  "tempfile",
  "thiserror",
@@ -1840,6 +1841,7 @@ dependencies = [
  "omoplata-algebra",
  "omoplata-identity",
  "omoplata-store",
+ "proptest",
  "serde",
  "serde_json",
  "tempfile",

@@ -61,7 +61,8 @@ pub use provenance::{
 };
 pub use queue::{
     land_batch_in_queue, land_submission, land_submission_in_queue, queue_ref, rust_support,
-    BatchGates, LandResult, QueueGates, QueuePolicy, QueueRegistry, WHOLE_FILE_SUPPORT,
+    ApprovalShortfall, BatchGates, LandResult, QueueGates, QueuePolicy, QueueRegistry,
+    WHOLE_FILE_SUPPORT,
 };
 pub use remote::{copy_closure, Remote, RemoteRegistry};
 pub use revset::{eval, parse, query, MapContext, RevExpr, RevsetContext};

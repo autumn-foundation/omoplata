@@ -61,10 +61,9 @@ commands (needs `omo` built at `../../target/release/omo`).
 | `develop` branch | implicit `trunk` queue |
 | `release/1.2` branch | `omo queue add release-1.2 …` |
 | CI keyed on `release/*` | the queue's `--validate` command (P9, pre-landing) |
-| branch protection / required review | `require_approval` policy |
+| branch protection / required review | `require_approval` policy, `--min-approvals N`, `--reviewer NAME`, `--exclude-author` (ADR-0015) |
 | cherry-pick hotfix to release | `omo land <sub> --queue release-1.2` |
 | "what's on 1.2?" | `public/release-1.2/*` refs, as-of-then via the op log |
 
-Design rationale, alternatives, and future work (multi-approval thresholds,
-queue verbs in revsets, batching, the landing daemon): see
+Design rationale, alternatives, and future work (queue verbs in revsets, batching, the landing daemon): see
 [ADR-0009](../../docs/adr/0009-named-landing-queues.md).

@@ -73,9 +73,18 @@ pub enum Approval {
     /// Pending review.
     Pending,
     /// Approved with optional carry-forward certificates across rebases.
+    ///
+    /// Approvals accumulate (ADR-0015): `reviewer` is the first approver and
+    /// `co_reviewers` every later, distinct one, in arrival order. A reviewer is
+    /// recorded at most once, so a queue's approval threshold counts people,
+    /// not clicks. Repositories written before ADR-0015 have no `co_reviewers`
+    /// field and load as single-approval submissions.
     Approved {
-        /// Reviewer identifier.
+        /// The first reviewer to approve.
         reviewer: String,
+        /// Later reviewers, distinct from `reviewer` and from each other.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        co_reviewers: Vec<String>,
         /// Carry-forward certificates for rebased changes in the submission.
         certificates: Vec<ApprovalCertificate>,
     },
@@ -119,12 +128,53 @@ impl Submission {
         }
     }
 
-    /// Approve this submission.
-    pub fn approve(&mut self, reviewer: impl Into<String>) {
-        self.approval = Approval::Approved {
-            reviewer: reviewer.into(),
-            certificates: Vec::new(),
-        };
+    /// Record `reviewer`'s approval (ADR-0015).
+    ///
+    /// The first approval moves a pending or rejected submission to
+    /// [`Approval::Approved`]. Later approvals by *other* reviewers accumulate
+    /// in arrival order; a reviewer who already approved is not recorded again,
+    /// so approving twice is the same as approving once. Returns `true` if the
+    /// approval was new.
+    pub fn approve(&mut self, reviewer: impl Into<String>) -> bool {
+        let reviewer = reviewer.into();
+        match &mut self.approval {
+            Approval::Approved {
+                reviewer: first,
+                co_reviewers,
+                ..
+            } => {
+                if *first == reviewer || co_reviewers.contains(&reviewer) {
+                    false
+                } else {
+                    co_reviewers.push(reviewer);
+                    true
+                }
+            }
+            Approval::Pending | Approval::Rejected { .. } => {
+                self.approval = Approval::Approved {
+                    reviewer,
+                    co_reviewers: Vec::new(),
+                    certificates: Vec::new(),
+                };
+                true
+            }
+        }
+    }
+
+    /// Every distinct reviewer who approved, in arrival order. Empty unless
+    /// the submission is approved.
+    #[must_use]
+    pub fn reviewers(&self) -> Vec<&str> {
+        match &self.approval {
+            Approval::Approved {
+                reviewer,
+                co_reviewers,
+                ..
+            } => std::iter::once(reviewer.as_str())
+                .chain(co_reviewers.iter().map(String::as_str))
+                .collect(),
+            Approval::Pending | Approval::Rejected { .. } => Vec::new(),
+        }
     }
 
     /// Attach an approval carry-forward certificate across a rebase (§5.10).
@@ -186,5 +236,84 @@ mod tests {
         } else {
             panic!("expected Approved status");
         }
+    }
+
+    fn sub() -> Submission {
+        Submission::new(
+            SubmissionId::new("sub-2"),
+            "two-reviewer change",
+            vec![ChangeId::new("c1")],
+            "agent-alpha",
+        )
+    }
+
+    #[test]
+    fn approvals_accumulate_distinct_reviewers_in_order() {
+        let mut s = sub();
+        assert!(s.reviewers().is_empty());
+        assert!(s.approve("alice"));
+        assert!(s.approve("bob"));
+        assert_eq!(s.reviewers(), vec!["alice", "bob"]);
+    }
+
+    #[test]
+    fn approving_twice_counts_once() {
+        let mut s = sub();
+        assert!(s.approve("alice"));
+        assert!(!s.approve("alice"));
+        assert!(s.approve("bob"));
+        assert!(!s.approve("bob"));
+        assert!(!s.approve("alice"));
+        assert_eq!(s.reviewers(), vec!["alice", "bob"]);
+    }
+
+    #[test]
+    fn approval_after_rejection_starts_fresh() {
+        let mut s = sub();
+        s.approval = Approval::Rejected {
+            reason: "needs tests".to_owned(),
+        };
+        assert!(s.reviewers().is_empty());
+        assert!(s.approve("carol"));
+        assert_eq!(s.reviewers(), vec!["carol"]);
+    }
+
+    #[test]
+    fn later_approvals_keep_carry_forward_certificates() {
+        let mut s = sub();
+        s.approve("alice");
+        s.add_certificate(ApprovalCertificate {
+            change_id: ChangeId::new("c1"),
+            original_commit: CommitId::new("sha256:aaa"),
+            rebased_commit: CommitId::new("sha256:bbb"),
+            approved_by: "alice".to_owned(),
+            proof_witness: "identity".to_owned(),
+        });
+        s.approve("bob");
+        let Approval::Approved { certificates, .. } = &s.approval else {
+            panic!("expected Approved");
+        };
+        assert_eq!(certificates.len(), 1);
+    }
+
+    #[test]
+    fn pre_adr_0015_json_loads_as_single_approval() {
+        let legacy = r#"{"id":"sub-9","title":"t","changes":["c1"],"author":"a",
+            "approval":{"Approved":{"reviewer":"alice","certificates":[]}}}"#;
+        let s: Submission = serde_json::from_str(legacy).unwrap();
+        assert_eq!(s.reviewers(), vec!["alice"]);
+    }
+
+    #[test]
+    fn single_approval_serializes_without_co_reviewers() {
+        let mut s = sub();
+        s.approve("alice");
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(!json.contains("co_reviewers"), "{json}");
+        s.approve("bob");
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains(r#""co_reviewers":["bob"]"#), "{json}");
+        let back: Submission = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, s);
     }
 }
