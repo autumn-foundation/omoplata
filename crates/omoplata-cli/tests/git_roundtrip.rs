@@ -497,8 +497,21 @@ fn diverged_trunk_merges_and_bridges_a_two_parent_commit() {
         )
         .unwrap();
     }
-    git(&clone, &["add", "tool.sh"]);
-    git(&clone, &["update-index", "--chmod=+x", "tool.sh"]);
+    // ... and makes main.rs executable without touching its content.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(
+            clone.join("main.rs"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    git(&clone, &["add", "tool.sh", "main.rs"]);
+    git(
+        &clone,
+        &["update-index", "--chmod=+x", "tool.sh", "main.rs"],
+    );
     let git_side = git_commit(
         &clone,
         &[("lib/a.rs", "pub fn a0() {}\n\npub fn a() {}\n")],
@@ -558,6 +571,10 @@ fn diverged_trunk_merges_and_bridges_a_two_parent_commit() {
     assert_eq!(git(&clone, &["rev-parse", "omo/trunk^1^"]), fork);
     // The script git added keeps its executable bit through the merge.
     assert!(git(&clone, &["ls-tree", "omo/trunk", "tool.sh"]).starts_with("100755"));
+    // A mode-only change on the git side survives too (omo trees hold no
+    // modes; the bridge merges them against the merge base).
+    assert!(git(&clone, &["ls-tree", "omo/trunk", "main.rs"]).starts_with("100755"));
+    assert!(git(&clone, &["ls-tree", "omo/trunk^1", "main.rs"]).starts_with("100644"));
     git(&clone, &["fsck", "--no-dangling"]);
 
     // Publishing is a fast-forward of git main, and the next import agrees.

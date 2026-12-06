@@ -127,10 +127,23 @@ pub struct QueuePolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validate: Option<String>,
     /// Whether landing requires the submission to be approved. Waivable for
-    /// experimental queues; multi-approval thresholds await the bi-temporal
-    /// approval model (§5.6) and are future work in ADR-0009.
+    /// experimental queues. When `false`, the threshold, named reviewers and
+    /// author exclusion below are ignored.
     #[serde(default = "default_true")]
     pub require_approval: bool,
+    /// How many **distinct** reviewers must approve (ADR-0015). `1` is the
+    /// pre-ADR-0015 single-approval rule; `0` is treated as `1`.
+    #[serde(default = "default_min_approvals", skip_serializing_if = "is_one")]
+    pub min_approvals: u32,
+    /// Reviewers who must each be among the approvers (ADR-0015), on top of
+    /// the threshold. A named reviewer's approval also counts toward it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_reviewers: Vec<String>,
+    /// Whether the submission's own author is barred from approving it toward
+    /// this queue (ADR-0015): their approval is recorded but never counts, and
+    /// naming them as a required reviewer can never be satisfied.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exclude_author: bool,
     /// Whether a submission whose content still **carries conflict values**
     /// (§5.4 marker blocks) may land in this queue. `trunk` defaults to
     /// permissive — the fleet keeps landing while a conflict awaits its
@@ -144,6 +157,57 @@ fn default_true() -> bool {
     true
 }
 
+const fn default_min_approvals() -> u32 {
+    1
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if signature
+const fn is_one(n: &u32) -> bool {
+    *n == 1
+}
+
+/// Why a submission does not satisfy a queue's approval policy (ADR-0015).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalShortfall {
+    /// Nobody has approved the submission (pending or rejected).
+    NotApproved,
+    /// Fewer distinct eligible reviewers approved than the queue requires.
+    TooFewApprovals {
+        /// Approvals that count toward the threshold.
+        counted: usize,
+        /// The queue's threshold.
+        required: usize,
+        /// Whether some recorded approval did not count because it was the
+        /// author's own.
+        author_excluded: bool,
+    },
+    /// Named reviewers whose approval the queue requires and that is missing
+    /// (or, with author exclusion, that is the author's own).
+    MissingReviewers(Vec<String>),
+}
+
+impl std::fmt::Display for ApprovalShortfall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotApproved => f.write_str("it has no approval"),
+            Self::TooFewApprovals {
+                counted,
+                required,
+                author_excluded,
+            } => {
+                write!(f, "it has {counted} of {required} required approvals")?;
+                if *author_excluded {
+                    f.write_str(" (the author's own approval does not count)")?;
+                }
+                Ok(())
+            }
+            Self::MissingReviewers(names) => {
+                write!(f, "it still needs approval from {}", names.join(", "))
+            }
+        }
+    }
+}
+
 impl QueuePolicy {
     /// The implicit `trunk` queue: approval required, no validator,
     /// carried conflict values allowed (§5.4 — landing throughput must not
@@ -155,7 +219,82 @@ impl QueuePolicy {
             description: Some("the implicit fleet trunk".to_owned()),
             validate: None,
             require_approval: true,
+            min_approvals: 1,
+            required_reviewers: Vec::new(),
+            exclude_author: false,
             allow_carried: true,
+        }
+    }
+
+    /// The approval threshold this policy enforces: at least one.
+    #[must_use]
+    pub fn effective_min_approvals(&self) -> usize {
+        usize::try_from(self.min_approvals.max(1)).unwrap_or(usize::MAX)
+    }
+
+    /// The approval gate every landing path runs (ADR-0015).
+    ///
+    /// Passes when the policy waives approval, or when the submission is
+    /// approved by at least [`effective_min_approvals`](Self::effective_min_approvals)
+    /// distinct eligible reviewers and every
+    /// [`required_reviewers`](Self::required_reviewers) entry is among them.
+    /// With [`exclude_author`](Self::exclude_author), the author's own approval
+    /// is not eligible. Machine-checked twin: `verus/omoplata_approval_model.rs`
+    /// (A1-A6).
+    ///
+    /// # Errors
+    ///
+    /// The first unmet requirement, checked in the order: any approval,
+    /// threshold, named reviewers.
+    pub fn check_approval(&self, submission: &Submission) -> Result<(), ApprovalShortfall> {
+        if !self.require_approval {
+            return Ok(());
+        }
+        if !submission.is_approved() {
+            return Err(ApprovalShortfall::NotApproved);
+        }
+        let reviewers = submission.reviewers();
+        let eligible = |r: &str| !self.exclude_author || r != submission.author;
+        let counted = reviewers.iter().filter(|r| eligible(r)).count();
+        let required = self.effective_min_approvals();
+        if counted < required {
+            return Err(ApprovalShortfall::TooFewApprovals {
+                counted,
+                required,
+                author_excluded: counted < reviewers.len(),
+            });
+        }
+        let missing: Vec<String> = self
+            .required_reviewers
+            .iter()
+            .filter(|name| !(reviewers.contains(&name.as_str()) && eligible(name)))
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(ApprovalShortfall::MissingReviewers(missing))
+        }
+    }
+
+    /// [`check_approval`](Self::check_approval) as a [`WorkError`]: a plain
+    /// [`WorkError::SubmissionNotApproved`] when nobody approved, else
+    /// [`WorkError::ApprovalPolicyUnmet`] naming what is missing.
+    ///
+    /// # Errors
+    ///
+    /// As above, when the gate does not pass.
+    pub fn require_approved(&self, submission: &Submission) -> Result<(), WorkError> {
+        match self.check_approval(submission) {
+            Ok(()) => Ok(()),
+            Err(ApprovalShortfall::NotApproved) => {
+                Err(WorkError::SubmissionNotApproved(submission.id.to_string()))
+            }
+            Err(shortfall) => Err(WorkError::ApprovalPolicyUnmet {
+                submission: submission.id.to_string(),
+                queue: self.name.clone(),
+                shortfall: shortfall.to_string(),
+            }),
         }
     }
 }
@@ -387,6 +526,8 @@ pub fn land_submission(
 ///
 /// * [`WorkError::SubmissionNotApproved`] — policy requires approval and the
 ///   submission has none.
+/// * [`WorkError::ApprovalPolicyUnmet`] — approved, but short of the queue's
+///   threshold or named reviewers (ADR-0015).
 /// * [`WorkError::QueueCarriedRefused`] — content carries conflict values and
 ///   the policy is strict.
 /// * [`WorkError::QueueValidationFailed`] — a validator is configured and the
@@ -399,9 +540,7 @@ pub fn land_submission_in_queue(
     change_graph: &mut ChangeGraph,
     op_log: &mut OpLog,
 ) -> Result<LandResult, WorkError> {
-    if policy.require_approval && !submission.is_approved() {
-        return Err(WorkError::SubmissionNotApproved(submission.id.to_string()));
-    }
+    policy.require_approved(submission)?;
     if gates.carried_values > 0 && !policy.allow_carried {
         return Err(WorkError::QueueCarriedRefused {
             queue: policy.name.clone(),
@@ -522,12 +661,8 @@ pub fn land_batch_in_queue(
     op_log: &mut OpLog,
 ) -> Result<Vec<LandResult>, WorkError> {
     // Approval gate for every submission first (cheapest, clearest error).
-    if policy.require_approval {
-        for sub in submissions {
-            if !sub.is_approved() {
-                return Err(WorkError::SubmissionNotApproved(sub.id.to_string()));
-            }
-        }
+    for sub in submissions {
+        policy.require_approved(sub)?;
     }
 
     // Tier-0 pairwise disjointness: two submissions overlap iff some shared
@@ -668,6 +803,9 @@ mod tests {
             description: None,
             validate: None,
             require_approval: true,
+            min_approvals: 1,
+            required_reviewers: Vec::new(),
+            exclude_author: false,
             allow_carried: false,
         };
         let gates = QueueGates {
@@ -702,6 +840,9 @@ mod tests {
             description: None,
             validate: Some("cargo test".to_owned()),
             require_approval: true,
+            min_approvals: 1,
+            required_reviewers: Vec::new(),
+            exclude_author: false,
             allow_carried: false,
         };
         let sub = approved_sub("sub-1", "c1");
@@ -729,6 +870,9 @@ mod tests {
             description: None,
             validate: None,
             require_approval: true,
+            min_approvals: 1,
+            required_reviewers: Vec::new(),
+            exclude_author: false,
             allow_carried: false,
         };
         let sub = approved_sub("sub-1", "c1");
@@ -745,6 +889,9 @@ mod tests {
             description: None,
             validate: None,
             require_approval: false,
+            min_approvals: 1,
+            required_reviewers: Vec::new(),
+            exclude_author: false,
             allow_carried: true,
         };
         let sub = Submission::new(
@@ -854,6 +1001,9 @@ mod tests {
             description: None,
             validate: Some("suite".to_owned()),
             require_approval: true,
+            min_approvals: 1,
+            required_reviewers: Vec::new(),
+            exclude_author: false,
             allow_carried: false,
         };
         let gates = BatchGates {
@@ -947,5 +1097,244 @@ impl Q {
             cg.change(&ChangeId::new("c1")).unwrap().phase,
             Phase::Public
         );
+    }
+
+    fn policy(min: u32, required: &[&str], exclude_author: bool) -> QueuePolicy {
+        QueuePolicy {
+            name: "release".to_owned(),
+            description: None,
+            validate: None,
+            require_approval: true,
+            min_approvals: min,
+            required_reviewers: required.iter().map(|r| (*r).to_owned()).collect(),
+            exclude_author,
+            allow_carried: false,
+        }
+    }
+
+    fn sub_by(reviewers: &[&str]) -> Submission {
+        let mut sub = Submission::new(
+            SubmissionId::new("sub-q"),
+            "Feature",
+            vec![ChangeId::new("c1")],
+            "agent-1",
+        );
+        for r in reviewers {
+            sub.approve(*r);
+        }
+        sub
+    }
+
+    #[test]
+    fn threshold_two_refuses_one_and_admits_two_distinct() {
+        let p = policy(2, &[], false);
+        assert_eq!(
+            p.check_approval(&sub_by(&["alice"])),
+            Err(ApprovalShortfall::TooFewApprovals {
+                counted: 1,
+                required: 2,
+                author_excluded: false
+            })
+        );
+        assert_eq!(p.check_approval(&sub_by(&["alice", "bob"])), Ok(()));
+    }
+
+    #[test]
+    fn deserialized_duplicate_co_reviewer_does_not_reach_threshold() {
+        let mut sub = sub_by(&[]);
+        sub.approval = omoplata_identity::Approval::Approved {
+            reviewer: "alice".to_owned(),
+            co_reviewers: vec!["alice".to_owned()],
+            certificates: Vec::new(),
+        };
+        assert!(matches!(
+            policy(2, &[], false).check_approval(&sub),
+            Err(ApprovalShortfall::TooFewApprovals { counted: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn duplicate_approver_does_not_reach_threshold() {
+        let p = policy(2, &[], false);
+        assert!(p.check_approval(&sub_by(&["alice", "alice"])).is_err());
+    }
+
+    #[test]
+    fn pending_submission_is_not_approved_under_any_policy() {
+        assert_eq!(
+            policy(1, &[], false).check_approval(&sub_by(&[])),
+            Err(ApprovalShortfall::NotApproved)
+        );
+        let err = policy(3, &["alice"], true)
+            .require_approved(&sub_by(&[]))
+            .unwrap_err();
+        assert!(matches!(err, WorkError::SubmissionNotApproved(_)));
+    }
+
+    #[test]
+    fn named_reviewer_is_required_on_top_of_threshold() {
+        let p = policy(1, &["lead"], false);
+        assert_eq!(
+            p.check_approval(&sub_by(&["alice", "bob"])),
+            Err(ApprovalShortfall::MissingReviewers(vec!["lead".to_owned()]))
+        );
+        assert_eq!(p.check_approval(&sub_by(&["bob", "lead"])), Ok(()));
+    }
+
+    #[test]
+    fn named_reviewer_counts_toward_threshold() {
+        let p = policy(2, &["lead"], false);
+        assert_eq!(p.check_approval(&sub_by(&["lead", "bob"])), Ok(()));
+    }
+
+    #[test]
+    fn excluded_author_approval_does_not_count() {
+        let p = policy(1, &[], true);
+        assert_eq!(
+            p.check_approval(&sub_by(&["agent-1"])),
+            Err(ApprovalShortfall::TooFewApprovals {
+                counted: 0,
+                required: 1,
+                author_excluded: true
+            })
+        );
+        assert_eq!(p.check_approval(&sub_by(&["agent-1", "bob"])), Ok(()));
+    }
+
+    #[test]
+    fn excluded_author_cannot_satisfy_named_reviewer() {
+        let p = policy(1, &["agent-1"], true);
+        assert_eq!(
+            p.check_approval(&sub_by(&["agent-1", "bob"])),
+            Err(ApprovalShortfall::MissingReviewers(vec![
+                "agent-1".to_owned()
+            ]))
+        );
+    }
+
+    #[test]
+    fn waived_approval_ignores_threshold() {
+        let mut p = policy(5, &["lead"], true);
+        p.require_approval = false;
+        assert_eq!(p.check_approval(&sub_by(&[])), Ok(()));
+    }
+
+    #[test]
+    fn zero_threshold_means_one() {
+        let p = policy(0, &[], false);
+        assert_eq!(p.effective_min_approvals(), 1);
+        assert_eq!(
+            p.check_approval(&sub_by(&[])),
+            Err(ApprovalShortfall::NotApproved)
+        );
+        assert_eq!(p.check_approval(&sub_by(&["x"])), Ok(()));
+    }
+
+    #[test]
+    fn legacy_policy_json_loads_with_single_approval_defaults() {
+        let legacy = r#"{"name":"release-1.2","require_approval":true,"allow_carried":false}"#;
+        let p: QueuePolicy = serde_json::from_str(legacy).unwrap();
+        assert_eq!(p.min_approvals, 1);
+        assert!(p.required_reviewers.is_empty());
+        assert!(!p.exclude_author);
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(!json.contains("min_approvals"), "{json}");
+    }
+
+    #[test]
+    fn shortfall_messages_name_what_is_missing() {
+        let p = policy(2, &["lead"], true);
+        let err = p.require_approved(&sub_by(&["agent-1"])).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("not approved enough for queue release"),
+            "{msg}"
+        );
+        assert!(msg.contains("0 of 2 required approvals"), "{msg}");
+        assert!(
+            msg.contains("author's own approval does not count"),
+            "{msg}"
+        );
+        let err = p.require_approved(&sub_by(&["a", "b"])).unwrap_err();
+        assert!(err.to_string().contains("needs approval from lead"));
+    }
+
+    #[test]
+    fn batch_refuses_when_one_submission_is_short_of_threshold() {
+        let p = policy(2, &[], false);
+        let ok = sub_by(&["alice", "bob"]);
+        let short = sub_by(&["alice"]);
+        let mut cg = graph_with("c1");
+        let mut log = OpLog::new();
+        let err = land_batch_in_queue(
+            &[&ok, &short],
+            &p,
+            &BatchGates::default(),
+            &mut cg,
+            &mut log,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, WorkError::ApprovalPolicyUnmet { .. }),
+            "{err}"
+        );
+        assert!(log.refs_now().is_empty());
+    }
+
+    mod gate_props {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        /// Reviewer names drawn from a small pool so duplicates and the
+        /// author ("agent-1") show up often.
+        fn names() -> impl Strategy<Value = Vec<&'static str>> {
+            prop::collection::vec(
+                prop::sample::select(vec!["agent-1", "alice", "bob", "carol", "lead"]),
+                0..8,
+            )
+        }
+
+        proptest! {
+            /// A3: one more approval never refuses what the gate admitted.
+            #[test]
+            fn another_approval_is_monotone(
+                rs in names(), extra in names(), min in 0u32..5,
+                req in prop::collection::vec(prop::sample::select(vec!["alice", "lead", "agent-1"]), 0..3),
+                excl in any::<bool>(),
+            ) {
+                let p = policy(min, &req, excl);
+                let before = sub_by(&rs);
+                let mut after = before.clone();
+                for r in &extra {
+                    after.approve(*r);
+                }
+                if p.check_approval(&before).is_ok() {
+                    prop_assert_eq!(p.check_approval(&after), Ok(()));
+                }
+            }
+
+            /// A1/A2: the verdict depends on the *set* of approvers only, and
+            /// a pass means enough distinct eligible people approved.
+            #[test]
+            fn verdict_counts_distinct_eligible_people(
+                rs in names(), min in 0u32..5, excl in any::<bool>(),
+            ) {
+                let p = policy(min, &[], excl);
+                let mut doubled = rs.clone();
+                doubled.extend(rs.iter().copied());
+                prop_assert_eq!(
+                    p.check_approval(&sub_by(&rs)).is_ok(),
+                    p.check_approval(&sub_by(&doubled)).is_ok()
+                );
+                let distinct: BTreeSet<&str> = rs
+                    .iter()
+                    .copied()
+                    .filter(|r| !excl || *r != "agent-1")
+                    .collect();
+                let expect = distinct.len() >= p.effective_min_approvals();
+                prop_assert_eq!(p.check_approval(&sub_by(&rs)).is_ok(), expect);
+            }
+        }
     }
 }
