@@ -63,6 +63,7 @@
 //! assert!(out.merged.contains("fn c()") && out.merged.contains("fn d()"));
 //! ```
 
+pub mod align;
 mod error;
 pub mod gate;
 mod line;
@@ -70,6 +71,7 @@ mod mergiraf;
 pub mod resolve;
 pub mod rust;
 
+pub use align::align_certificate;
 pub use error::DriverError;
 pub use gate::{admitted_merge, Evidence, GatedMerge, Verdict};
 pub use line::LineDriver;
@@ -237,3 +239,6 @@ fn has_extension(path: &str, ext: &str) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod align_tests;

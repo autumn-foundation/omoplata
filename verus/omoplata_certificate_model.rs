@@ -27,6 +27,13 @@
 //     base, the merged text is exactly the left side's text — the doc-comment
 //     and attribute losses fixed with this model are impossible.
 //                                                     -> `c4_level_keeps_left`
+//   * C5 (aligned cut keeps both sides): over a whole level in which no unit
+//     is changed on both sides — the shape `align_certificate` gives a
+//     Mergiraf proposal outside its joint units — the merged text is exactly
+//     every unit's changed version, in order. Two insertions at one anchor
+//     (one per side) both reach the result and nothing else does.
+//                                                     -> `c5_level_keeps_each_change`
+//                                                        `c5_twin_insertions`
 //
 // WHAT THIS IS NOT. The shipping `verify_certificate` also checks that each
 // side's units reassemble its exact text (conservation), that emitted units
@@ -161,6 +168,89 @@ proof fn c4_level_keeps_left(us: Seq<Unit>)
         }
         c4_level_keeps_left(rest);
     }
+}
+
+/// The version of a unit that a change on at most one side leaves: the side
+/// that differs from the base, or the base when neither does.
+spec fn changed_text(u: Unit) -> Text {
+    if u.r == u.b {
+        text_of(u.l)
+    } else {
+        text_of(u.r)
+    }
+}
+
+/// Every unit's changed version, in order.
+spec fn changed_level(us: Seq<Unit>) -> Text
+    decreases us.len(),
+{
+    if us.len() == 0 {
+        Seq::empty()
+    } else {
+        changed_text(us[0]) + changed_level(us.subrange(1, us.len() as int))
+    }
+}
+
+/// C5: if every unit is admitted and changed on at most one side, the merged
+/// text is every unit's changed version, in order.
+proof fn c5_level_keeps_each_change(us: Seq<Unit>)
+    requires
+        forall|i: int| 0 <= i < us.len() ==> admissible(#[trigger] us[i].b, us[i].l, us[i].r, us[i].m),
+        forall|i: int| 0 <= i < us.len() ==> #[trigger] us[i].l == us[i].b || us[i].r == us[i].b,
+    ensures
+        merged_text(us) == changed_level(us),
+    decreases us.len(),
+{
+    if us.len() > 0 {
+        let rest = us.subrange(1, us.len() as int);
+        c1_one_sided_kept(us[0].b, us[0].l, us[0].r, us[0].m);
+        assert forall|i: int| 0 <= i < rest.len() implies admissible(
+            #[trigger] rest[i].b,
+            rest[i].l,
+            rest[i].r,
+            rest[i].m,
+        ) by {
+            assert(rest[i] == us[i + 1]);
+        }
+        assert forall|i: int| 0 <= i < rest.len() implies #[trigger] rest[i].l == rest[i].b
+            || rest[i].r == rest[i].b by {
+            assert(rest[i] == us[i + 1]);
+        }
+        c5_level_keeps_each_change(rest);
+    }
+}
+
+/// C5, the case `align_certificate` exists for: a left-only insertion and a
+/// right-only insertion at one anchor, admitted as two units in either order,
+/// put exactly both insertions into the result in that order.
+proof fn c5_twin_insertions(x: Text, y: Text, mx: Option<Text>, my: Option<Text>)
+    requires
+        admissible(None, Some(x), None, mx),
+        admissible(None, None, Some(y), my),
+    ensures
+        mx == Some(x),
+        my == Some(y),
+        merged_text(seq![Unit { b: None, l: Some(x), r: None, m: mx },
+            Unit { b: None, l: None, r: Some(y), m: my }]) == x + y,
+        merged_text(seq![Unit { b: None, l: None, r: Some(y), m: my },
+            Unit { b: None, l: Some(x), r: None, m: mx }]) == y + x,
+{
+    let u = Unit { b: None, l: Some(x), r: None, m: mx };
+    let v = Unit { b: None, l: None, r: Some(y), m: my };
+    let xy = seq![u, v];
+    let yx = seq![v, u];
+    // Unfold `merged_text` over the two two-unit levels.
+    assert(xy.subrange(1, 2) =~= seq![v]);
+    assert(yx.subrange(1, 2) =~= seq![u]);
+    assert(seq![v].subrange(1, 1) =~= Seq::<Unit>::empty());
+    assert(seq![u].subrange(1, 1) =~= Seq::<Unit>::empty());
+    assert(merged_text(Seq::<Unit>::empty()) =~= Seq::<int>::empty());
+    assert(merged_text(seq![v]) =~= text_of(v.m) + merged_text(Seq::<Unit>::empty()));
+    assert(merged_text(seq![u]) =~= text_of(u.m) + merged_text(Seq::<Unit>::empty()));
+    assert(merged_text(seq![v]) =~= y);
+    assert(merged_text(seq![u]) =~= x);
+    assert(merged_text(xy) =~= text_of(u.m) + merged_text(seq![v]));
+    assert(merged_text(yx) =~= text_of(v.m) + merged_text(seq![u]));
 }
 
 fn main() {
