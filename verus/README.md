@@ -82,7 +82,7 @@ apply` performs on a carried conflict value (issue #33, ADR-0011):
 The shipping `omoplata_drivers::resolve::resolve_value` is its tested twin
 (unit tests check R1-R4 on concrete whole-definition and line-granular values).
 
-`omoplata_certificate_model.rs` — verified as **`7 verified, 0 errors`**, with
+`omoplata_certificate_model.rs` — verified as **`10 verified, 0 errors`**, with
 no `assume` / `admit` / `external_body`. It models the per-unit rule the kernel
 applies to a proposer's merge certificate (ADR-0013), with the line kernel's
 merge of a both-sides-edited unit left uninterpreted:
@@ -93,11 +93,14 @@ merge of a both-sides-edited unit left uninterpreted:
 | **C2** no invention: the result is a side's text, or the kernel's own merge of a unit both sides changed | `c2_no_invention` | fully proven |
 | **C3** the rule is symmetric in left and right (given a symmetric line kernel) | `c3_symmetric` | fully proven |
 | **C4** over a whole level, if only the left changed anything, the result is exactly the left | `c4_level_keeps_left` | fully proven |
+| **C5** over a level where no unit changed on both sides (the aligned Mergiraf cut), the result is every unit's changed version in order; two insertions at one anchor are both kept, in either order | `c5_level_keeps_each_change`, `c5_twin_insertions` | fully proven |
 
 Conservation, order and the exact-result check are string equalities the
 shipping `verify_certificate` performs directly; they are guarded by the unit
 and property tests in `crates/omoplata-algebra/src/certificate.rs` and the gate
-tests in `crates/omoplata-drivers/src/tests.rs`.
+tests in `crates/omoplata-drivers/src/tests.rs`. The aligned cut that derives a
+certificate for Mergiraf is an untrusted proposer; its property tests are in
+`crates/omoplata-drivers/src/align_tests.rs`.
 
 ## Running the proofs
 
