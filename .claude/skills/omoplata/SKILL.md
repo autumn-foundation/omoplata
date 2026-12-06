@@ -140,8 +140,11 @@ preserved instead of looking reverted. You don't manage bases; it's automatic.
 get the **structural** driver at definition granularity, recursing into
 `impl`/`mod`/`trait` members; other files use Mergiraf if present, else a line
 merge). The driver is an **untrusted proposer**: a clean proposal is passed
-through the trusted kernel, which independently re-derives the merge and
-**downgrades to a conflict** if it cannot witness the result. Read the exit code:
+through the trusted kernel, which checks the driver's merge certificate (or
+matches it against its own line merge), substitutes its own clean line merge
+when it cannot admit the proposal, and otherwise **downgrades to a conflict**.
+`omo land`, `omo push` and `omo reconcile` use the same gate, so trunk only ever
+receives kernel-checked merges. Read the exit code:
 
 - **0** — clean *and* kernel-admitted. Use the output.
 - **1** — an honest conflict (driver conflict, or kernel downgrade). The output

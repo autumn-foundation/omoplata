@@ -114,23 +114,7 @@ pub fn dynamic_validate(
 ) -> Validated {
     match admission {
         Admission::Merged { result, .. } => {
-            if passed {
-                // The provisional merge is confirmed by dynamic validation.
-                Validated::Accepted(result)
-            } else {
-                // A failed validation must not stand as a silently-accepted
-                // wrong merge (P9). Demote to a real Tier-3 conflict value
-                // carrying base + both sides' intent (I8: still a Conflict, not
-                // a third output; I12: degrade rather than select an outcome).
-                Validated::Demoted {
-                    conflict: Conflict {
-                        base: base.lines().to_vec(),
-                        left: left.lines().to_vec(),
-                        right: right.lines().to_vec(),
-                    },
-                    reason: reason.to_owned(),
-                }
-            }
+            validate_admitted(base, left, right, result, passed, reason)
         }
         // Already conflicted: there was nothing provisional to validate. Keep it
         // conflicted, unchanged.
@@ -144,6 +128,42 @@ pub fn dynamic_validate(
                 conflict,
                 reason: "merge already conflicted; nothing provisional to validate".to_owned(),
             }
+        }
+    }
+}
+
+/// Apply a validation verdict to a merge the kernel already admitted by any
+/// evidence (a commutation witness or a checked merge certificate).
+///
+/// `passed` ⇒ [`Validated::Accepted`] with `result`; otherwise
+/// [`Validated::Demoted`] to a fresh Tier-3 [`Conflict`] whose sides are the
+/// full `base`/`left`/`right` (both sides' intent preserved), carrying `reason`.
+/// This is the `Merged` arm of [`dynamic_validate`], shared so that
+/// certificate-admitted merges get the same P9 discipline.
+#[must_use]
+pub fn validate_admitted(
+    base: &Doc,
+    left: &Doc,
+    right: &Doc,
+    result: Doc,
+    passed: bool,
+    reason: &str,
+) -> Validated {
+    if passed {
+        // The provisional merge is confirmed by dynamic validation.
+        Validated::Accepted(result)
+    } else {
+        // A failed validation must not stand as a silently-accepted wrong
+        // merge (P9). Demote to a real Tier-3 conflict value carrying base +
+        // both sides' intent (I8: still a Conflict, not a third output; I12:
+        // degrade rather than select an outcome).
+        Validated::Demoted {
+            conflict: Conflict {
+                base: base.lines().to_vec(),
+                left: left.lines().to_vec(),
+                right: right.lines().to_vec(),
+            },
+            reason: reason.to_owned(),
         }
     }
 }

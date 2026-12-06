@@ -172,6 +172,7 @@ impl MergeDriver for MergirafDriver {
                     conflicts: Vec::new(),
                     carried: Vec::new(),
                     driver: self.name(),
+                    certificate: None,
                 })
             }
             Some(1) => {
@@ -182,6 +183,7 @@ impl MergeDriver for MergirafDriver {
                     conflicts,
                     carried: Vec::new(),
                     driver: self.name(),
+                    certificate: None,
                 })
             }
             other => {

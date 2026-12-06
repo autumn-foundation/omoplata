@@ -77,6 +77,23 @@ apply` performs on a carried conflict value (issue #33, ADR-0011):
 The shipping `omoplata_drivers::resolve::resolve_value` is its tested twin
 (unit tests check R1-R4 on concrete whole-definition and line-granular values).
 
+`omoplata_certificate_model.rs` — verified as **`7 verified, 0 errors`**, with
+no `assume` / `admit` / `external_body`. It models the per-unit rule the kernel
+applies to a proposer's merge certificate (ADR-0013), with the line kernel's
+merge of a both-sides-edited unit left uninterpreted:
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **C1** a one-sided change (edit, add, delete) is never lost | `c1_one_sided_kept` | fully proven |
+| **C2** no invention: the result is a side's text, or the kernel's own merge of a unit both sides changed | `c2_no_invention` | fully proven |
+| **C3** the rule is symmetric in left and right (given a symmetric line kernel) | `c3_symmetric` | fully proven |
+| **C4** over a whole level, if only the left changed anything, the result is exactly the left | `c4_level_keeps_left` | fully proven |
+
+Conservation, order and the exact-result check are string equalities the
+shipping `verify_certificate` performs directly; they are guarded by the unit
+and property tests in `crates/omoplata-algebra/src/certificate.rs` and the gate
+tests in `crates/omoplata-drivers/src/tests.rs`.
+
 ## Running the proofs
 
 ```bash

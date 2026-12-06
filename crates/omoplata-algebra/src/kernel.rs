@@ -51,9 +51,10 @@
 //!   rubber-stamped.
 //!
 //! This is the line-layer realisation of ADR-0002 ("LCF kernel/proposer
-//! admission"). The definition-level (tree-sitter) tree-equality and trivia
-//! conservation checks of §4/I11 sit above this same boundary in a later
-//! milestone; the shape of the gate does not change.
+//! admission"). Definition-level proposals are admitted above this same
+//! boundary by [`crate::certificate`]: a proposer's certificate is checked for
+//! trivia conservation (I11) and per-unit admissibility, and a unit edited on
+//! both sides is admitted only through [`admit`] here.
 //!
 //! # Example
 //!

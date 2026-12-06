@@ -9,7 +9,7 @@
 //! [`DriverOutput`](crate::DriverOutput). See
 //! `docs/adr/0004-merge-drivers.md` for the substitution rationale.
 
-use omoplata_algebra::{merge3, Doc};
+use omoplata_algebra::{line_certificate, merge3, Doc};
 
 use crate::{DriverError, DriverOutput, MergeDriver, MergeInput};
 
@@ -54,6 +54,7 @@ impl MergeDriver for LineDriver {
             conflicts: merge.conflicts,
             carried: Vec::new(),
             driver: self.name(),
+            certificate: line_certificate(input.base, input.left, input.right),
         })
     }
 }

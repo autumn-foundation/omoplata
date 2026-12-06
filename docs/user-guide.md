@@ -112,6 +112,7 @@ $ git merge-file -p left.rs base.rs right.rs   # git: textual conflict
 
 $ omo merge-file base.rs left.rs right.rs
 rust-structural merge: 0 conflict(s)
+kernel: admitted (merge certificate: 4 units)
 fn alpha() -> i32 {
     1
 }
@@ -123,14 +124,13 @@ fn beta() -> i32 {
 fn gamma() -> i32 {
     3
 }
-kernel: downgraded to conflict (rust-structural proposal not independently witnessed)
-(exit 1)
+(exit 0)
 ```
 
-Note the last line: the structural driver produced a clean answer, but the
-*kernel* would not independently witness it, so it is honestly downgraded rather
-than shipped. (More on this in §6.) A merge the kernel *can* re-derive is
-admitted — see §6.
+Note the `kernel:` line: the structural driver's answer is not taken on trust.
+The driver hands the kernel a *merge certificate* (each definition, with the
+comments and attributes in front of it, as one unit), and the kernel checks it
+before the merge counts as clean. (More on this in §6.)
 
 **Track a definition across a rename** (git sees a modified line; `omo` sees a
 renamed definition):
@@ -933,10 +933,20 @@ counts in `--json`.
 ### Kernel admission and downgrade: untrusted proposer, trusted kernel
 
 A structural merge driver (Rust-native, or Mergiraf) is an *untrusted proposer*.
-Whatever it produces is handed to a small **trusted kernel** that independently
-re-derives the merge and admits the proposal *only if it matches* — emitting a
-checked commutation witness. When the edits genuinely commute, you get an
-admitted merge:
+Whatever it produces is handed to a small **trusted kernel**, and the same gate
+runs inside `omo land`, `omo push` and `omo reconcile`, so nothing reaches a
+trunk unchecked. The kernel admits a proposal in one of two ways:
+
+- **Merge certificate.** The driver cuts each file into units (for Rust, each
+  definition together with the doc comments, attributes and blank lines in front
+  of it) and states each unit's merged text. The kernel checks that the units
+  account for every byte of all three inputs, that each unit's result is one the
+  rules allow (both sides agree, only one side changed it, or the kernel's own
+  line merge of that unit), that every side's order is kept, and that the units
+  add up to the proposed file. This is how two agents' appended functions are
+  admitted (`kernel: admitted (merge certificate: N units)`).
+- **Commutation witness.** The proposal equals the kernel's own whole-file line
+  merge, and the edits commute:
 
 ```console
 $ omo merge-file b2.rs l2.rs r2.rs           # edits to two separate fns
@@ -951,10 +961,12 @@ fn beta() -> i32 {
 }
 ```
 
-But a "clean" driver result can still be **downgraded**. When Mergiraf happily
-combines two JSON fields, the kernel's own line-level re-derivation cannot witness
-that structural rearrangement, so it honestly downgrades rather than trust the
-proposer:
+When the kernel cannot admit a proposal but has a clean line merge of its own,
+it uses that instead (`kernel: … proposal not admitted (…); using the kernel's
+own line merge`). Otherwise a "clean" driver result is **downgraded**. When
+Mergiraf happily combines two JSON fields, it offers no certificate and the
+kernel's own line-level re-derivation cannot witness that structural
+rearrangement, so it honestly downgrades rather than trust the proposer:
 
 ```console
 $ git merge-file -p l.json b.json r.json     # git: textual conflict, exit 1
@@ -967,7 +979,7 @@ mergiraf merge: 0 conflict(s)
   "author": "alice",
   "license": "MIT"
 }
-kernel: downgraded to conflict (mergiraf proposal not independently witnessed)
+kernel: downgraded to conflict (mergiraf proposal not independently witnessed: no certificate; not the kernel's witnessed line merge)
 ```
 
 This is the "no silent wrong answers" rule in action: a merge only ships as clean
