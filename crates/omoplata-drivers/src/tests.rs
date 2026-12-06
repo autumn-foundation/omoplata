@@ -879,3 +879,28 @@ mod gate_props {
         }
     }
 }
+
+/// Regression (proptest seed 21b58e03): the Rust driver's certificate is
+/// refused, the output is admitted by the kernel's line witness instead, and
+/// the refused certificate must not stay attached to the admitted merge.
+#[test]
+fn witness_admission_drops_a_refused_certificate() {
+    let base = "/// doc\nfn a() {}\n";
+    let left = "/// doc\nfn a() {}\n\nstruct S;\n";
+    let right = "impl S {\n    fn m() {}\n}\n\nstruct S;\n\n/// doc\nfn a() {}\n";
+    let g = gated("lib.rs", base, left, right);
+    assert!(
+        matches!(
+            g.verdict,
+            crate::Verdict::Admitted(crate::Evidence::Witness(_))
+        ),
+        "{:?}",
+        g.verdict
+    );
+    if let Some(cert) = &g.output.certificate {
+        assert_eq!(
+            omoplata_algebra::verify_certificate(base, left, right, &g.output.merged, cert),
+            Ok(())
+        );
+    }
+}
