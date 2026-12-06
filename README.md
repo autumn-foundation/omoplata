@@ -251,7 +251,7 @@ shipped** — recorded here so the reductions stay honest:
   clean driver proposal, in `omo merge-file` and in the reconciliation behind
   `omo land` / `omo push` / `omo reconcile`, passes one admission gate. The
   kernel admits it by a **merge certificate** (every input byte accounted for,
-  each unit merged by an admissible rule, every side's order kept; Verus C1-C4)
+  each unit merged by an admissible rule, every side's order kept; Verus C1-C5)
   or by a whole-file commutation witness; otherwise the kernel's own clean line
   merge replaces it, or it is downgraded to a Conflict. `omo admit` runs the
   kernel directly.
@@ -272,8 +272,11 @@ shipped** — recorded here so the reductions stay honest:
   the kernel gate and the bridge writes a two-parent commit; a merge that
   conflicts is refused (exit 1) rather than carried, because git cannot hold
   conflict values.
-- **Certificates for Mergiraf.** Mergiraf proposals carry no certificate, so they
-  are admitted only when they equal the kernel's own line merge (ADR-0013).
+- **Mergiraf certificates are line-aligned.** A clean Mergiraf merge carries a
+  certificate derived by lining its output up against the three inputs
+  (ADR-0013 §4), so two appends to one Python or JS class are admitted. A
+  Mergiraf output with a line neither side wrote (for example the comma JSON
+  needs after the previous last key) cannot be certified and is downgraded.
 - Git **packfile/delta decoding** (index v2, packfile v2/v3, `OFS_DELTA`, `REF_DELTA`) and **wire-protocol fetch over local transport** (`omo git fetch`) are implemented, closing the I9 `import → export → bit-identical` loop across both loose and packed objects. Outstanding git future work is **push (`receive-pack`)** (which requires a packfile encoder) and **networked (`http`/`ssh`) socket transports** (not offline-testable).
 - Multi-language structural drivers **beyond Rust**, any **server/forge**, and any
   **UI beyond the CLI** are explicitly out of v1 scope.
