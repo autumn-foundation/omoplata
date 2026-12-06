@@ -366,6 +366,15 @@ proof fn commit_ancestors_contains_parents(c: int, parents: Seq<Set<int>>, i: in
     }
 }
 
+proof fn commit_ancestors_contains_self(c: int, parents: Seq<Set<int>>)
+    ensures commit_ancestors(c, parents).contains(c),
+    decreases parents.len(),
+{
+    if parents.len() > 0 {
+        commit_ancestors_contains_self(c, parents.drop_last());
+    }
+}
+
 // M1: the bridged merge commit m (parents: the previous bridged commit p and
 // the merged git commit g) has every ancestor of p and of g, so moving
 // `omo/trunk` from p to m and moving git `main` from g to m are both
@@ -378,6 +387,7 @@ pub proof fn m1_merge_fast_forwards_both(m: int, p: Set<int>, g: Set<int>)
 {
     commit_ancestors_contains_parents(m, seq![p, g], 0);
     commit_ancestors_contains_parents(m, seq![p, g], 1);
+    commit_ancestors_contains_self(m, seq![p, g]);
 }
 
 // The bridge with merge states: a merge state always writes a commit (it adds

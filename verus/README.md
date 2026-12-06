@@ -22,7 +22,7 @@ checked only by the Verus binary via `verify.sh` (locally, or the isolated
 | **I1b** diff faithfulness (round-trip) | `i1b_roundtrip`: `apply(base, diff(base,target)) == target` | fully proven |
 | **I10** disjoint-support commutation (the enabling lemma the doc says makes I5 "fall out") | `i10_disjoint_commute`: disjoint-support patches commute | proven for the **length-preserving** core |
 
-`omoplata_git_bridge_model.rs` — verified as **`17 verified, 0 errors`**, also
+`omoplata_git_bridge_model.rs` — verified as **`29 verified, 0 errors`**, also
 with no `assume` / `admit` / `external_body`. It models the two state machines
 of the git round trip (ADR-0012):
 
