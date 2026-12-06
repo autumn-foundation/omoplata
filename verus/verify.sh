@@ -29,7 +29,7 @@ models=(
   "$here/omoplata_algebra_model.rs"     # I1b round-trip; I10 disjoint commutation
   "$here/omoplata_resolve_model.rs"     # R1-R4 resolution splice
   "$here/omoplata_git_bridge_model.rs"  # B1 batched publication; G1-G5 git bridge; T1-T3, M1-M2 git merge
-  "$here/omoplata_certificate_model.rs" # C1-C4 merge-certificate admission
+  "$here/omoplata_certificate_model.rs" # C1-C5 merge-certificate admission
   "$here/omoplata_approval_model.rs"    # A1-A6 queue approval gate (ADR-0015)
   "$here/omoplata_push_model.rs"        # P1-P5 git push ref updates and pack connectivity
 )
@@ -41,4 +41,4 @@ for model in "${models[@]}"; do
   # --verify-root: each model is a standalone file, not a crate.
   "$VERUS_BIN" "$model"
 done
-echo "verus: all theorems verified (I1b, I10; R1-R4; B1; G1-G5; T1-T3; M1-M2; C1-C4; A1-A6; P1-P5)"
+echo "verus: all theorems verified (I1b, I10; R1-R4; B1; G1-G5; T1-T3; M1-M2; C1-C5; A1-A6; P1-P5)"
