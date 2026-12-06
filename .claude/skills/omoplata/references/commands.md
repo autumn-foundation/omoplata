@@ -56,16 +56,17 @@ many agents can drive one repo safely.
 | Command | What it does |
 |---|---|
 | `omo submit <id> --title <t> <change...> [--author A] [--pending] [--repo DIR]` | Create a submission over change IDs. Auto-approves unless `--pending`. |
-| `omo approve <id> [--by NAME] [--repo DIR]` | Approve a pending submission. |
+| `omo approve <id> [--by NAME] [--repo DIR]` | Record NAME's approval. Approvals accumulate, one per distinct reviewer; approving twice counts once (ADR-0015). |
 | `omo land <id>... [--queue NAME] [--json] [--repo DIR]` | Land one or more submissions through a queue (default `trunk`), transitioning `Draft → Public`. Multiple ids = a **Tier-0 batch**. Exits 0 even when the queue now carries values; `--json` reports `.reconciled.carried`. |
 | `omo backport <id> --to <queue> [--repo DIR]` | Land an already-landed submission into a second queue, carrying approval forward under an *identity* certificate (content unchanged) or a *commutation* certificate (moved, but every changed definition matches the source queue's landed history); an invented, unreviewed definition refuses pending re-review. |
-| `omo queue add <name> [--validate CMD] [--allow-carried] [--no-approval] [--description D] [--repo DIR]` | Register a landing queue with its policy. Registered queues default strict (approval required, carried conflicts refused). |
+| `omo queue add <name> [--validate CMD] [--allow-carried] [--no-approval] [--min-approvals N] [--reviewer NAME]... [--exclude-author] [--description D] [--repo DIR]` | Register a landing queue with its policy. Registered queues default strict (approval required, carried conflicts refused). `--min-approvals N` needs N distinct reviewers, `--reviewer` names someone who must approve, `--exclude-author` stops self-approval from counting (ADR-0015). |
 | `omo queue list [--repo DIR]` | List queues (including implicit `trunk`) with their policies. |
 | `omo queue remove <name> [--repo DIR]` | Remove a queue (landed refs are kept). |
 
 ### Landing gate order (all checked before any state changes)
 
-1. **Approval** — required unless the queue policy waives it (`--no-approval`).
+1. **Approval** — required unless the queue policy waives it (`--no-approval`);
+   the queue's threshold, named reviewers and author exclusion apply (ADR-0015).
 2. **Carried conflict values** — a strict queue refuses content still carrying
    §5.4 values; `trunk` (and `--allow-carried` queues) accept them.
 3. **P9 validation** — if the queue has `--validate CMD`, the submission's

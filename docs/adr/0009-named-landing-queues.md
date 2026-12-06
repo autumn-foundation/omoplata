@@ -147,7 +147,8 @@ as reviewed (I8).
 
 Still open:
 
-- **Multi-approval thresholds and named-reviewer policies.** `Approval` is a
+- **Multi-approval thresholds and named-reviewer policies.** *(Shipped in
+  [ADR-0015](0015-multi-approval-queue-policies.md).)* `Approval` is a
   single-reviewer assertion today; §5.6 wants approvals as bi-temporal,
   revocable assertions. When that model lands, `require_approval: bool`
   generalizes to a count or reviewer-set predicate without changing the gate's

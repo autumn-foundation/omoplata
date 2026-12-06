@@ -102,6 +102,24 @@ tests in `crates/omoplata-drivers/src/tests.rs`. The aligned cut that derives a
 certificate for Mergiraf is an untrusted proposer; its property tests are in
 `crates/omoplata-drivers/src/align_tests.rs`.
 
+`omoplata_approval_model.rs` — verified as **`18 verified, 0 errors`**, with no
+`assume` / `admit` / `external_body`. It models `Submission::approve` and the
+queue approval gate `QueuePolicy::check_approval` (ADR-0015) over opaque
+reviewer tokens:
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **A1** approvals are distinct; approving twice is approving once | `a1_approve_distinct`, `a1_approve_idempotent` | fully proven |
+| **A2** a pass with threshold N means N distinct, recorded, eligible reviewers (never the excluded author) | `a2_threshold_sound` | fully proven |
+| **A3** another approval never refuses what the gate admitted | `a3_monotone` | fully proven |
+| **A4** the default policy is exactly "approved by somebody" | `a4_legacy_equivalence` | fully proven |
+| **A5** with author exclusion, the author alone never passes | `a5_author_alone_refused` | fully proven |
+| **A6** the executable gate computes exactly the spec gate | `check_approval` (exec) | fully proven |
+
+The shipping gate is guarded by unit tests and proptests in
+`crates/omoplata-work/src/queue.rs` and CLI tests in
+`crates/omoplata-cli/tests/approvals.rs`.
+
 ## Running the proofs
 
 ```bash
