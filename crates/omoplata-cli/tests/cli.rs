@@ -1949,6 +1949,88 @@ fn land_same_definition_batch_refuses_on_strict_queue() {
         .stderr(predicate::str::contains("refuses carried conflict values"));
 }
 
+// --- Line-disjoint batch landing (ADR-0016) ---------------------------------
+
+const LONG_FN: &str =
+    "fn foo() -> i32 {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    a + b + c\n}\n";
+
+/// Register a strict `release-1` queue and land `LONG_FN` on it as the base.
+fn strict_queue_with_long_fn(root: &std::path::Path) {
+    omo().arg("init").arg(root).assert().success();
+    omo()
+        .args(["queue", "add", "release-1", "--repo"])
+        .arg(root)
+        .assert()
+        .success();
+    submit_shared(root, "base", LONG_FN, "sub0");
+    omo()
+        .args(["land", "sub0", "--queue", "release-1", "--repo"])
+        .arg(root)
+        .assert()
+        .success();
+}
+
+#[test]
+fn land_line_disjoint_edits_to_one_definition_on_strict_queue() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    strict_queue_with_long_fn(root);
+
+    // Two agents edit the SAME function on lines with an unchanged line
+    // between them: they batch, and even a strict queue lands them together.
+    submit_shared(root, "a", &LONG_FN.replace("a = 1", "a = 10"), "sub-a");
+    submit_shared(root, "b", &LONG_FN.replace("c = 3", "c = 30"), "sub-b");
+    omo()
+        .args(["land", "sub-a", "sub-b", "--queue", "release-1", "--repo"])
+        .arg(root)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "landed 2 submission(s) on queue release-1",
+        ))
+        .stderr(predicate::str::contains("0 conflict value(s)"));
+
+    // The merged release line holds both edits of the one definition.
+    omo()
+        .args([
+            "switch",
+            "reconciled/release-1",
+            "--workspace",
+            "a",
+            "--force",
+            "--repo",
+        ])
+        .arg(root)
+        .assert()
+        .success();
+    let merged = std::fs::read_to_string(root.join("wc-a").join("shared.rs")).unwrap();
+    assert_eq!(
+        merged,
+        LONG_FN
+            .replace("a = 1", "a = 10")
+            .replace("c = 3", "c = 30"),
+        "both line-disjoint edits must survive"
+    );
+}
+
+#[test]
+fn land_adjacent_edits_to_one_definition_refuses_on_strict_queue() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    strict_queue_with_long_fn(root);
+
+    // Adjacent lines (no unchanged line between) are not line-disjoint: the
+    // line merge carries a conflict value and the strict queue refuses it.
+    submit_shared(root, "a", &LONG_FN.replace("a = 1", "a = 10"), "sub-a");
+    submit_shared(root, "b", &LONG_FN.replace("b = 2", "b = 20"), "sub-b");
+    omo()
+        .args(["land", "sub-a", "sub-b", "--queue", "release-1", "--repo"])
+        .arg(root)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("refuses carried conflict values"));
+}
+
 // --- Cross-time base tracking: reconcile against a change's true base --------
 
 #[test]

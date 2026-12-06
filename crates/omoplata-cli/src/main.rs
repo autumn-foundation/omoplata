@@ -2433,7 +2433,8 @@ fn find_landed(
 /// Materialize a batch of submissions' stored trees and observe the queue-gate
 /// facts: per-submission **support manifests** (`path -> {definition qualified
 /// paths}`, the Tier-0 disjointness input, computed relative to the target
-/// queue's current landed state), how many conflict values (§5.4) the content
+/// queue's current landed state) with each changed file's line edit against
+/// that same base (ADR-0016), how many conflict values (§5.4) the content
 /// carries, and — when the policy configures one — the P9 validator's verdict
 /// over the batch **as one**.
 ///
@@ -2472,6 +2473,7 @@ fn observe_batch_gates(
 
         // 2. Per submission: the support of each file relative to base.
         let mut manifests = Vec::new();
+        let mut line_edits = Vec::new();
         for (sid, tips) in sub_tips {
             let sub_dir =
                 content_dir.join(format!("sub-{}", sid.as_str().replace(['/', '\\'], "_")));
@@ -2495,11 +2497,15 @@ fn observe_batch_gates(
 
             let mut manifest: std::collections::BTreeMap<String, BTreeSet<String>> =
                 std::collections::BTreeMap::new();
+            let mut lines = std::collections::BTreeMap::new();
             for (rel, text) in &files {
                 let base_text = base.get(rel).map_or("", String::as_str);
                 if base_text == text {
                     continue; // unchanged file touches nothing
                 }
+                // The line edit against the same base: a shared definition
+                // still batches when both edits are line-separated (ADR-0016).
+                lines.insert(rel.clone(), omoplata_work::line_edit(base_text, text));
                 let support: BTreeSet<String> = if rel.ends_with(".rs") {
                     omoplata_work::rust_support(base_text, text).unwrap_or_else(whole_file_support)
                 } else {
@@ -2510,6 +2516,7 @@ fn observe_batch_gates(
                 }
             }
             manifests.push((sid.clone(), manifest));
+            line_edits.push((sid.clone(), lines));
         }
 
         // 3. Carried values and validation over the submission content only
@@ -2530,6 +2537,7 @@ fn observe_batch_gates(
         };
         Ok(BatchGates {
             manifests,
+            line_edits,
             carried_values,
             validated,
         })

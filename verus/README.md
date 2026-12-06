@@ -117,6 +117,25 @@ The shipping gate is guarded by unit tests and proptests in
 `crates/omoplata-work/src/queue.rs` and CLI tests in
 `crates/omoplata-cli/tests/approvals.rs`.
 
+`omoplata_batch_model.rs` — verified as **`17 verified, 0 errors`**, with no
+`assume` / `admit` / `external_body`. It models the Tier-0 batch collision
+check of `land_batch_in_queue` after ADR-0016 sharpened it from "changed the
+same definition" to "changed the same definition on lines that are not
+separated by an unchanged base line":
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **L1** the collision test (and the hunk test under it) is symmetric | `l1_hunks_conflict_symmetric`, `l1_pair_collides_symmetric` | fully proven |
+| **L2** every batch the old definition-only rule admitted is still admitted | `l2_sharpening_monotone` | fully proven |
+| **L3** in an admitted batch, two submissions sharing a definition have separated line edits there, and separated edits commute (the I10 premise) | `l3_admitted_pairs_commute` | fully proven |
+| **L4** any reordering of an admitted batch is admitted | `l4_permutation_admitted` | fully proven |
+| **L5** with no line edits recorded, the rule is exactly the old definition rule | `l5_no_lines_is_definition_rule` | fully proven |
+| **L6** the executable separation test computes exactly the spec | `lines_separated_exec` (exec) | fully proven |
+
+The shipping check is guarded by unit tests and a proptest (admitted pairs
+commute and `merge3` merges them cleanly) in `crates/omoplata-work/src/queue.rs`,
+and by CLI tests in `crates/omoplata-cli/tests/cli.rs`.
+
 ## Running the proofs
 
 ```bash

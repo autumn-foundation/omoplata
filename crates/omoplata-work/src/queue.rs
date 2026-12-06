@@ -28,6 +28,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use omoplata_algebra::{diff, Doc, Hunk, Patch};
 use omoplata_identity::{
     extract_definitions, parses_cleanly, ChangeGraph, ChangeId, Definition, DefinitionKind, Phase,
     Submission, SubmissionId,
@@ -619,7 +620,8 @@ pub fn queue_ref(queue: &str, change: &ChangeId) -> String {
 }
 
 /// The observed facts for a **batch** landing (§5.10 Tier-0 batching):
-/// per-submission support manifests plus the batch-wide gate observations.
+/// per-submission support manifests and line edits, plus the batch-wide gate
+/// observations.
 #[derive(Debug, Clone, Default)]
 pub struct BatchGates {
     /// Per submission: its **support** as `path -> {definition qualified paths}`
@@ -628,10 +630,92 @@ pub struct BatchGates {
     /// intersecting these — the Tier-0 support check at *definition*
     /// granularity, so two edits to disjoint definitions of one file batch.
     pub manifests: Vec<(SubmissionId, BTreeMap<String, BTreeSet<String>>)>,
+    /// Per submission: its **line edit** against the same landed base, per
+    /// changed path ([`line_edit`]). Two submissions whose supports share a
+    /// definition on a path still batch when their line edits there are
+    /// separated by an unchanged line (ADR-0016). A path with no line edit recorded is judged by definition
+    /// support alone, so missing line information can only refuse.
+    pub line_edits: Vec<(SubmissionId, BTreeMap<String, Patch>)>,
     /// Conflict values carried across the whole batch's content.
     pub carried_values: usize,
     /// The P9 validator verdict for the batch validated **as one**.
     pub validated: Option<bool>,
+}
+
+/// The line edit `base -> new` as a [`Patch`]: the input to the line-disjoint
+/// batch rule ([`BatchGates::line_edits`]).
+#[must_use]
+pub fn line_edit(base: &str, new: &str) -> Patch {
+    diff(&Doc::from_str(base), &Doc::from_str(new))
+}
+
+/// Whether two hunks against one base are **separated**: at least one
+/// unchanged base line lies strictly between them. Separation implies the
+/// algebra's commutation test (`commute` is `Independent`, I10) and is also
+/// what the line merge (`merge3`) needs to merge the pair cleanly — adjacent
+/// edits, or an insertion touching an edit, are a diff3 conflict, so Tier-0
+/// must not admit them either.
+fn hunks_separated(h: &Hunk, k: &Hunk) -> bool {
+    h.base_start + h.remove.len() < k.base_start || k.base_start + k.remove.len() < h.base_start
+}
+
+/// Where two line edits are not separated: the 1-based base line of the first
+/// non-separated hunk pair, or `None` when every hunk of one is separated from
+/// every hunk of the other.
+fn line_overlap(a: &Patch, b: &Patch) -> Option<usize> {
+    a.hunks().iter().find_map(|h| {
+        b.hunks()
+            .iter()
+            .find(|k| !hunks_separated(h, k))
+            .map(|k| h.base_start.min(k.base_start) + 1)
+    })
+}
+
+/// The colliding definitions of one submission pair (ADR-0016): on every path
+/// both changed, the definitions both supports name — unless both line edits
+/// for that path are recorded and separated, in which case the shared
+/// definition was changed on disjoint lines and the pair does not collide
+/// there. Labels are `path` (whole file) or `path (def)`, with the first
+/// overlapping base line appended when line edits were compared.
+fn pair_collisions(
+    man_a: &BTreeMap<String, BTreeSet<String>>,
+    lines_a: Option<&BTreeMap<String, Patch>>,
+    man_b: &BTreeMap<String, BTreeSet<String>>,
+    lines_b: Option<&BTreeMap<String, Patch>>,
+) -> Vec<String> {
+    let mut colliding = Vec::new();
+    for (path, support_a) in man_a {
+        let Some(support_b) = man_b.get(path) else {
+            continue;
+        };
+        let shared: Vec<&String> = support_a.intersection(support_b).collect();
+        if shared.is_empty() {
+            continue;
+        }
+        let edits = lines_a
+            .and_then(|l| l.get(path))
+            .zip(lines_b.and_then(|l| l.get(path)));
+        let at_line = match edits {
+            Some((pa, pb)) => match line_overlap(pa, pb) {
+                None => continue, // same definition, disjoint lines: batches
+                Some(line) => Some(line),
+            },
+            None => None,
+        };
+        for def in shared {
+            let mut label = if def == WHOLE_FILE_SUPPORT {
+                path.clone()
+            } else {
+                format!("{path} ({def})")
+            };
+            if let Some(line) = at_line {
+                label.push_str(&format!(" at base line {line}"));
+            }
+            colliding.push(label);
+        }
+    }
+    colliding.sort();
+    colliding
 }
 
 /// Land several submissions through a queue **as one batch** (§5.10):
@@ -639,13 +723,16 @@ pub struct BatchGates {
 /// overlapping pair refuses the whole batch with the colliding definitions
 /// named.
 ///
-/// Disjointness is the Tier-0 **definition-granularity** support check: two
-/// submissions overlap iff some file appears in both supports touching a
-/// **common definition** (or a whole non-Rust file both changed). Two agents
-/// adding different methods to the same `impl`, or editing unrelated functions
-/// of one file, have disjoint support and batch. Disjoint support is exactly
-/// what licenses order-independence (I3′), which is why the landing order
-/// within the batch carries no meaning.
+/// Disjointness is the Tier-0 support check, sharpened to lines (ADR-0016):
+/// two submissions overlap iff some file appears in both supports touching a
+/// **common definition** (or a whole non-Rust file both changed) **and** their
+/// line edits to that file are not separated by at least one unchanged line
+/// (the condition under which they commute and the line merge is clean). Two agents adding different methods
+/// to the same `impl`, editing unrelated functions of one file, or editing
+/// *different lines of the same function*, batch. Disjoint support is exactly
+/// what licenses order-independence (I3′, I10), which is why the landing order
+/// within the batch carries no meaning (Verus L1-L6 in
+/// `verus/omoplata_batch_model.rs`).
 ///
 /// All gates are applied before any landing; a refused batch mutates nothing.
 ///
@@ -665,25 +752,18 @@ pub fn land_batch_in_queue(
         policy.require_approved(sub)?;
     }
 
-    // Tier-0 pairwise disjointness: two submissions overlap iff some shared
-    // path has intersecting support (they touched a common definition).
+    // Tier-0 pairwise disjointness, sharpened to lines (ADR-0016).
+    let lines: BTreeMap<&SubmissionId, &BTreeMap<String, Patch>> =
+        gates.line_edits.iter().map(|(id, l)| (id, l)).collect();
     for (i, (id_a, man_a)) in gates.manifests.iter().enumerate() {
         for (id_b, man_b) in gates.manifests.iter().skip(i + 1) {
-            let mut colliding: Vec<String> = Vec::new();
-            for (path, support_a) in man_a {
-                if let Some(support_b) = man_b.get(path) {
-                    let shared: Vec<&String> = support_a.intersection(support_b).collect();
-                    for def in shared {
-                        colliding.push(if def == WHOLE_FILE_SUPPORT {
-                            path.clone()
-                        } else {
-                            format!("{path} ({def})")
-                        });
-                    }
-                }
-            }
+            let colliding = pair_collisions(
+                man_a,
+                lines.get(id_a).copied(),
+                man_b,
+                lines.get(id_b).copied(),
+            );
             if !colliding.is_empty() {
-                colliding.sort();
                 return Err(WorkError::BatchOverlap {
                     a: id_a.to_string(),
                     b: id_b.to_string(),
@@ -943,6 +1023,7 @@ mod tests {
                 manifest("sub-a", &[("src/lib.rs", &["fn TaskQueue::peek"])]),
                 manifest("sub-b", &[("src/lib.rs", &["fn retry_delay_ms"])]),
             ],
+            line_edits: Vec::new(),
             carried_values: 0,
             validated: None,
         };
@@ -973,6 +1054,7 @@ mod tests {
                 manifest("sub-a", &[("src/lib.rs", &["fn priority_of"])]),
                 manifest("sub-b", &[("src/lib.rs", &["fn priority_of"])]),
             ],
+            line_edits: Vec::new(),
             carried_values: 0,
             validated: None,
         };
@@ -1008,6 +1090,7 @@ mod tests {
         };
         let gates = BatchGates {
             manifests: vec![manifest("sub-a", &[("src/a.rs", &["foo"])])],
+            line_edits: Vec::new(),
             carried_values: 0,
             validated: Some(false),
         };
@@ -1334,6 +1417,247 @@ impl Q {
                     .collect();
                 let expect = distinct.len() >= p.effective_min_approvals();
                 prop_assert_eq!(p.check_approval(&sub_by(&rs)).is_ok(), expect);
+            }
+        }
+    }
+
+    // --- Line-disjoint batch landing (ADR-0016) ---------------------------
+
+    /// A function long enough to edit on two disjoint lines.
+    const SHARED_FN: &str = "\
+pub fn priority_of(u: u32) -> u32 {
+    let base = u;
+    let scaled = base * 2;
+    let shifted = scaled + 1;
+    shifted
+}
+";
+
+    /// Gates for two submissions that each edited `src/lib.rs` from
+    /// `SHARED_FN` to `a` / `b`, with support and line edits computed exactly
+    /// as the CLI observer computes them.
+    fn line_gates(a: &str, b: &str, with_lines: (bool, bool)) -> BatchGates {
+        let mut manifests = Vec::new();
+        let mut line_edits = Vec::new();
+        for ((id, new), keep) in [("sub-a", a), ("sub-b", b)]
+            .into_iter()
+            .zip([with_lines.0, with_lines.1])
+        {
+            let support = rust_support(SHARED_FN, new).expect("parses");
+            manifests.push((
+                SubmissionId::new(id),
+                std::iter::once(("src/lib.rs".to_owned(), support)).collect(),
+            ));
+            if keep {
+                line_edits.push((
+                    SubmissionId::new(id),
+                    std::iter::once(("src/lib.rs".to_owned(), line_edit(SHARED_FN, new))).collect(),
+                ));
+            }
+        }
+        BatchGates {
+            manifests,
+            line_edits,
+            carried_values: 0,
+            validated: None,
+        }
+    }
+
+    fn two_drafts() -> (Submission, Submission, ChangeGraph) {
+        let mut cg = graph_with("ca");
+        cg.add_change(Change::draft(ChangeId::new("cb")));
+        (approved_sub("sub-a", "ca"), approved_sub("sub-b", "cb"), cg)
+    }
+
+    fn land_pair(gates: &BatchGates) -> (Result<Vec<LandResult>, WorkError>, ChangeGraph) {
+        let (a, b, mut cg) = two_drafts();
+        let mut log = OpLog::new();
+        let out = land_batch_in_queue(&[&a, &b], &QueuePolicy::trunk(), gates, &mut cg, &mut log);
+        (out, cg)
+    }
+
+    #[test]
+    fn same_definition_on_disjoint_lines_batches() {
+        let a = SHARED_FN.replace("base * 2", "base * 3");
+        let b = SHARED_FN.replace("    shifted\n", "    shifted.max(1)\n");
+        let gates = line_gates(&a, &b, (true, true));
+        // Both touch `fn priority_of`: the old rule would refuse.
+        assert_eq!(gates.manifests[0].1, gates.manifests[1].1);
+        let (out, cg) = land_pair(&gates);
+        assert_eq!(out.unwrap().len(), 2);
+        for c in ["ca", "cb"] {
+            assert_eq!(cg.change(&ChangeId::new(c)).unwrap().phase, Phase::Public);
+        }
+    }
+
+    #[test]
+    fn same_definition_on_overlapping_lines_refuses_naming_the_line() {
+        let a = SHARED_FN.replace("base * 2", "base * 3");
+        let b = SHARED_FN.replace("base * 2", "base * 4");
+        let (out, cg) = land_pair(&line_gates(&a, &b, (true, true)));
+        let err = out.unwrap_err();
+        assert!(
+            matches!(err, WorkError::BatchOverlap { ref paths, .. }
+                if paths == &vec!["src/lib.rs (fn priority_of) at base line 3".to_owned()]),
+            "{err}"
+        );
+        assert_eq!(cg.change(&ChangeId::new("ca")).unwrap().phase, Phase::Draft);
+        assert_eq!(cg.change(&ChangeId::new("cb")).unwrap().phase, Phase::Draft);
+    }
+
+    #[test]
+    fn adjacent_line_edits_to_one_definition_refuse() {
+        // Lines 3 and 4 touch with no unchanged line between: the line merge
+        // (diff3) would conflict, so Tier-0 must not batch them.
+        let a = SHARED_FN.replace("base * 2", "base * 3");
+        let b = SHARED_FN.replace("scaled + 1", "scaled + 2");
+        let err = land_pair(&line_gates(&a, &b, (true, true))).0.unwrap_err();
+        assert!(
+            matches!(err, WorkError::BatchOverlap { ref paths, .. }
+                if paths == &vec!["src/lib.rs (fn priority_of) at base line 3".to_owned()]),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn two_insertions_at_the_same_point_refuse() {
+        // Same anchor, ambiguous order: not commuting even though no base
+        // line is removed by either.
+        let a = SHARED_FN.replace("    shifted\n", "    let _a = 1;\n    shifted\n");
+        let b = SHARED_FN.replace("    shifted\n", "    let _b = 2;\n    shifted\n");
+        let err = land_pair(&line_gates(&a, &b, (true, true))).0.unwrap_err();
+        assert!(matches!(err, WorkError::BatchOverlap { .. }), "{err}");
+    }
+
+    #[test]
+    fn missing_line_edit_falls_back_to_definition_rule() {
+        // L5: without line information on either side the shared definition
+        // refuses, exactly as before ADR-0016.
+        let a = SHARED_FN.replace("base * 2", "base * 3");
+        let b = SHARED_FN.replace("    shifted\n", "    shifted.max(1)\n");
+        for keep in [(true, false), (false, true), (false, false)] {
+            let err = land_pair(&line_gates(&a, &b, keep)).0.unwrap_err();
+            assert!(
+                matches!(err, WorkError::BatchOverlap { ref paths, .. }
+                    if paths == &vec!["src/lib.rs (fn priority_of)".to_owned()]),
+                "{keep:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn whole_file_non_rust_edits_on_disjoint_lines_batch() {
+        let base = "one\ntwo\nthree\nfour\n";
+        let a = "ONE\ntwo\nthree\nfour\n";
+        let b = "one\ntwo\nthree\nFOUR\n";
+        let whole: BTreeSet<String> = std::iter::once(WHOLE_FILE_SUPPORT.to_owned()).collect();
+        let mk = |id: &str, new: &str| {
+            (
+                (
+                    SubmissionId::new(id),
+                    std::iter::once(("NOTES.md".to_owned(), whole.clone())).collect(),
+                ),
+                (
+                    SubmissionId::new(id),
+                    std::iter::once(("NOTES.md".to_owned(), line_edit(base, new))).collect(),
+                ),
+            )
+        };
+        let (ma, la) = mk("sub-a", a);
+        let (mb, lb) = mk("sub-b", b);
+        let gates = BatchGates {
+            manifests: vec![ma.clone(), mb.clone()],
+            line_edits: vec![la, lb],
+            carried_values: 0,
+            validated: None,
+        };
+        assert!(land_pair(&gates).0.is_ok());
+
+        // Same line: the whole file collides and is named by path alone.
+        let (mc, lc) = mk("sub-b", "one\ntwo\nthree\nfour!\n");
+        let gates = BatchGates {
+            manifests: vec![ma, mc],
+            line_edits: vec![mk("sub-a", a).1, lc],
+            carried_values: 0,
+            validated: None,
+        };
+        // a edits line 1 and c edits line 4: still disjoint.
+        assert!(land_pair(&gates).0.is_ok());
+        let (md, ld) = mk("sub-b", "One\ntwo\nthree\nfour\n");
+        let gates = BatchGates {
+            manifests: vec![mk("sub-a", a).0, md],
+            line_edits: vec![mk("sub-a", a).1, ld],
+            carried_values: 0,
+            validated: None,
+        };
+        let err = land_pair(&gates).0.unwrap_err();
+        assert!(
+            matches!(err, WorkError::BatchOverlap { ref paths, .. }
+                if paths == &vec!["NOTES.md at base line 1".to_owned()]),
+            "{err}"
+        );
+    }
+
+    mod line_disjoint_props {
+        use omoplata_algebra::{apply, commute, merge3, Commutation};
+        use proptest::prelude::*;
+
+        use super::super::*;
+
+        /// Replace `base[at..at + len]` by `with` (clamped to the base).
+        fn edit(base: &[String], at: usize, len: usize, with: &[String]) -> String {
+            let at = at.min(base.len());
+            let end = (at + len).min(base.len());
+            let mut out: Vec<String> = base[..at].to_vec();
+            out.extend_from_slice(with);
+            out.extend_from_slice(&base[end..]);
+            out.iter().map(|l| format!("{l}\n")).collect()
+        }
+
+        fn lines() -> impl Strategy<Value = Vec<String>> {
+            prop::collection::vec("[a-d]", 0..3)
+        }
+
+        proptest! {
+            /// The sharpened rule is symmetric (B1), and whenever it admits a
+            /// pair that shares a definition, both application orders agree and
+            /// the three-way merge is clean (L3 + I10/I5).
+            #[test]
+            fn admitted_pairs_merge_cleanly_in_either_order(
+                n in 1usize..8,
+                (at_a, len_a, with_a) in (0usize..8, 0usize..3, lines()),
+                (at_b, len_b, with_b) in (0usize..8, 0usize..3, lines()),
+            ) {
+                let base_lines: Vec<String> = (0..n).map(|i| format!("line{i}")).collect();
+                let base: String = base_lines.iter().map(|l| format!("{l}\n")).collect();
+                let a = edit(&base_lines, at_a, len_a, &with_a);
+                let b = edit(&base_lines, at_b, len_b, &with_b);
+                let whole: BTreeSet<String> =
+                    std::iter::once(WHOLE_FILE_SUPPORT.to_owned()).collect();
+                let man: BTreeMap<String, BTreeSet<String>> =
+                    std::iter::once(("f".to_owned(), whole)).collect();
+                let la: BTreeMap<String, Patch> =
+                    std::iter::once(("f".to_owned(), line_edit(&base, &a))).collect();
+                let lb: BTreeMap<String, Patch> =
+                    std::iter::once(("f".to_owned(), line_edit(&base, &b))).collect();
+
+                let ab = pair_collisions(&man, Some(&la), &man, Some(&lb));
+                let ba = pair_collisions(&man, Some(&lb), &man, Some(&la));
+                prop_assert_eq!(ab.is_empty(), ba.is_empty());
+
+                if ab.is_empty() {
+                    let (pa, pb) = (&la["f"], &lb["f"]);
+                    let Commutation::Independent { p_rebased, q_rebased } = commute(pa, pb) else {
+                        return Err(TestCaseError::fail("admitted but not independent"));
+                    };
+                    let d = Doc::from_str(&base);
+                    let one = apply(&q_rebased, &apply(pa, &d).unwrap()).unwrap();
+                    let two = apply(&p_rebased, &apply(pb, &d).unwrap()).unwrap();
+                    prop_assert_eq!(&one, &two);
+                    let m = merge3(&d, &Doc::from_str(&a), &Doc::from_str(&b));
+                    prop_assert!(m.is_clean());
+                    prop_assert_eq!(&m.merged, &one);
+                }
             }
         }
     }
