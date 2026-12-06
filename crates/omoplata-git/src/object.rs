@@ -23,7 +23,7 @@ pub struct GitOid([u8; 20]);
 impl GitOid {
     /// Wrap 20 raw SHA-1 bytes as an oid.
     #[must_use]
-    pub fn from_bytes(bytes: [u8; 20]) -> Self {
+    pub const fn from_bytes(bytes: [u8; 20]) -> Self {
         GitOid(bytes)
     }
 
