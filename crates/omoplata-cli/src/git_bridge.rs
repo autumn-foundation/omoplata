@@ -66,6 +66,10 @@ pub(crate) struct MergedGit {
     pub commit: String,
     /// The git ref it was imported from.
     pub git_ref: String,
+    /// The merge base the tree merge used, so the bridge can merge file
+    /// modes (which omo trees do not record) three-way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
 }
 
 impl BridgeState {
@@ -455,6 +459,7 @@ fn merge_into_trunk(
         MergedGit {
             commit: commit.hex(),
             git_ref: branch_name(import, git_ref, commit),
+            base: Some(base.hex()),
         },
     );
     Ok(TrunkOutcome::Merged {
@@ -660,10 +665,19 @@ impl Run<'_> {
         if let Some(mp) = merge_parent {
             bases.extend(commit_tree(&mut self.src, mp)?);
         }
+        let mode_base = match merge.as_ref().and_then(|m| m.base.as_deref()) {
+            Some(hex) => {
+                let oid =
+                    GitOid::from_hex(hex).context("bridge state names a malformed merge base")?;
+                commit_tree(&mut self.src, oid)?
+            }
+            None => None,
+        };
         let git_tree = write_git_tree_from(
             self.repo,
             &omo_tree,
             &bases,
+            mode_base,
             &mut self.src,
             &mut self.map,
             &mut self.stats,
@@ -960,6 +974,7 @@ mod tests {
         let merged = MergedGit {
             commit: "03b55c6aa1".to_owned(),
             git_ref: "refs/heads/main".to_owned(),
+            base: None,
         };
         let (subject, message) = merge_message("trunk", &merged, "sha256:ab", 9);
         assert_eq!(subject, "Merge git main (03b55c6) into omo trunk");

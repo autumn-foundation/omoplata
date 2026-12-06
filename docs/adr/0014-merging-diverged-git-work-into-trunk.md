@@ -91,10 +91,15 @@ if the merged tree equals the parent's, because the second parent is the
 point. The merged git commit must be in the repository the bridge writes to;
 otherwise the bridge refuses.
 
-The merge commit's tree takes each path's mode from the first parent that has
-it, and reuses blobs and subtrees from whichever parent already has that exact
-content (`write_git_tree_from`). So an executable script added on the git side
-stays `100755`, and untouched git-side directories stay bit-identical.
+An omo tree records no file modes, so the merge itself cannot see a git-side
+`chmod +x`. The bridge merges modes three-way instead (`write_git_tree_from`,
+with the merge base recorded next to the merge in the bridge state): a path
+takes the mode of the first parent whose mode differs from the merge base's,
+else the mode of the first parent that has it. Blobs and subtrees are reused
+from whichever parent already has that exact content, and a subtree is reused
+whole only when both parents have the same git subtree. So an executable added
+on the git side stays `100755`, a mode-only change on either side survives,
+and untouched directories stay bit-identical.
 
 Since the merge commit descends from the git tip, `git push origin
 omo/trunk:main` is a fast-forward, and after it the next import finds trunk at
