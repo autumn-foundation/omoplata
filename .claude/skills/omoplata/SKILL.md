@@ -57,7 +57,10 @@ omo land sub-1 --repo myrepo                     # land through the trunk queue 
 
 `submit` auto-approves by default. Pass `--pending` to leave it for review, then
 `omo approve sub-1 --by <name>` before landing — required by any queue whose
-policy demands approval.
+policy demands approval. Approvals accumulate per distinct reviewer: a queue
+registered with `--min-approvals 2`, `--reviewer NAME` or `--exclude-author`
+needs that many different approvers, that person, or someone other than the
+author (stderr says `not approved enough for queue …` and what is missing).
 
 ## Multi-agent / swarm development — the payoff
 
@@ -222,9 +225,9 @@ omo land sub-42 --queue release-1.2       # gated on approval, carried-conflict 
   un-snapshotted edits unless `--force`.
 - **Approve before landing into a strict queue,** or the land is refused (exit 2,
   stderr `not approved`).
-- **Exit 2 is overloaded:** it means *either* "carried conflict values present"
-  (a normal, landable state) *or* a hard error. Distinguish by reading `stderr`,
-  not the code alone.
+- **Exit codes (ADR-0011):** 0 ok, 1 fresh conflict, 2 usage or runtime error
+  (including a refused landing), 3 conflict values carried. `omo land` exits 0
+  even when the queue carries values; read `--json` `.reconciled.carried`.
 - **The structural merge is Rust-only.** Non-`.rs` files fall back to Mergiraf or
   line merge, so definition-granularity wins (clean disjoint merges, batch
   disjointness) apply to Rust.

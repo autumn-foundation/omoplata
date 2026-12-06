@@ -79,10 +79,10 @@ directory); `init`/`status` take a positional path.
 | Command | Description | Example |
 |---------|-------------|---------|
 | `omo submit <id> --title "..." <change...>` | Create a review submission for change ID revsets with approval certificates; `--pending` leaves it awaiting review instead of auto-approving. | `omo submit sub-101 --title "Add auth" ws/w1` |
-| `omo approve <id> [--by NAME]` | Approve a pending submission. | `omo approve sub-101 --by mark` |
+| `omo approve <id> [--by NAME]` | Record NAME's approval. Approvals accumulate, one per distinct reviewer (ADR-0015). | `omo approve sub-101 --by mark` |
 | `omo land <id>... [--queue NAME]` | Land approved submission(s) through a named merge queue (default `trunk`), transitioning phase from `Draft` to `Public` (`--json` prints a report including the carried-value count). The queue's policy gates the landing (approval, carried conflict values, P9 validation). Landing **auto-reconciles** (ADR-0010 Phase 3): the content is structurally merged against the queue's pre-land base and the `reconciled/<queue>` merged trunk advances in the same transaction — two agents editing different definitions of one file both land and both survive; line-disjoint edits to the *same* definition merge; an incompatible pair rides through as a conflict value on a permissive queue, and a strict queue refuses to keep it. | `omo land sub-101 sub-102 --queue release-1.2` |
 | `omo backport <id> --to <queue>` | Land an already-landed submission into a second queue, carrying its approval forward with a certificate — *identity* (content byte-identical to the reviewed tip) or *commutation* (moved, but every changed definition matches the source queue's landed history, so nothing reviewed was altered); an invented, unreviewed definition demands re-review. Target queue gates still apply. | `omo backport sub-101 --to release-1.2` |
-| `omo queue add <name>` | Register a landing queue with its policy: `--validate CMD` (P9 validator, `{}` = content dir), `--allow-carried`, `--no-approval`, `--description`. Registered queues default strict (carried values refused); the implicit `trunk` is permissive. | `omo queue add release-1.2 --validate './regression.sh {}'` |
+| `omo queue add <name>` | Register a landing queue with its policy: `--validate CMD` (P9 validator, `{}` = content dir), `--allow-carried`, `--no-approval`, `--min-approvals N`, `--reviewer NAME` (repeatable), `--exclude-author`, `--description`. Registered queues default strict (carried values refused); the implicit `trunk` is permissive. | `omo queue add release-1.2 --validate './regression.sh {}'` |
 | `omo queue list` | List queues (including the implicit `trunk`) with their policies. | `omo queue list` |
 
 ### Remotes and distribution (ADR-0010, Phase 1)
@@ -262,9 +262,10 @@ shipped** — recorded here so the reductions stay honest:
   transitions synchronously; there is no standing queue membership, `queued()`
   revset, or single-writer landing daemon (ADR-0008 Option C) yet — the daemon
   is the documented destination that internalizes today's per-command lock.
-- **Approvals are single-reviewer** (`require_approval: bool`); multi-approval
-  thresholds and named-reviewer policies await the bi-temporal approval model
-  (§5.6). **Batch disjointness and backport certificates use identity/support
+- **Approvals are counted, not attested.** Queues can require N distinct
+  approvals, named reviewers, and exclude the author's own approval (ADR-0015),
+  but a reviewer is a name the client asserts; a remote authority does not
+  authenticate it (attested approval, ADR-0010). **Batch disjointness and backport certificates use identity/support
   witnesses**, not the general I5 commutation certificate (future work, ADR-0009).
 - **Diverged git and omo work merges, but conflicts go to git (ADR-0014).**
   `omo git import --merge` merges git-side work into a diverged trunk through

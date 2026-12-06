@@ -242,12 +242,55 @@ $ omo land sub-207 --queue release-1.2
 error: submission sub-207 is not approved (queue release-1.2)
 
 $ omo approve sub-207 --by kara
-approved sub-207 (by kara)
+approved sub-207 (by kara; 1 approval: kara)
 
 $ omo land sub-207 --queue release-1.2
 queue release-1.2: validation PASSED
 landed submission sub-207: Submission sub-207 landed in queue release-1.2
 ```
+
+**Approval thresholds and named reviewers (ADR-0015).** Approvals accumulate,
+one per distinct reviewer, and a queue can ask for more than one. `--min-approvals
+N` needs N distinct reviewers, `--reviewer NAME` (repeatable) names someone who
+must be among them, and `--exclude-author` stops the author's own approval from
+counting:
+
+```console
+$ omo queue add release-2.0 --min-approvals 2 --reviewer sec-lead --exclude-author
+registered queue release-2.0 (approval=2 incl:sec-lead not-author carried=refused validate=(none))
+
+$ omo submit sub-310 --title Harden-parser ws/hotfix --author kara --pending
+submitted sub-310 "Harden-parser" with 1 change(s) (pending approval)
+
+$ omo approve sub-310 --by kara
+approved sub-310 (by kara; 1 approval: kara)
+
+$ omo land sub-310 --queue release-2.0
+error: submission sub-310 is not approved enough for queue release-2.0: it has 0 of 2 required approvals (the author's own approval does not count)
+
+$ omo approve sub-310 --by dev
+approved sub-310 (by dev; 2 approvals: kara, dev)
+
+$ omo approve sub-310 --by dev
+already approved sub-310 (by dev; 2 approvals: kara, dev)
+
+$ omo land sub-310 --queue release-2.0
+error: submission sub-310 is not approved enough for queue release-2.0: it has 1 of 2 required approvals (the author's own approval does not count)
+
+$ omo approve sub-310 --by sec-lead
+approved sub-310 (by sec-lead; 3 approvals: kara, dev, sec-lead)
+
+$ omo land sub-310 --queue release-2.0
+landed submission sub-310: Submission sub-310 landed in queue release-2.0
+reconciled/release-2.0: 1 file(s) merged clean, 0 carrying 0 conflict value(s)
+backport available: omo backport sub-310 --to trunk
+```
+
+The same gate runs on `omo land` (single and batch), on the authority side of
+`omo push`, and on `omo backport`, so a change backported into a stricter queue
+must meet that queue's threshold. With only one approval missing a named
+reviewer, the error says `it still needs approval from sec-lead`. A queue
+registered without these flags keeps the single-approval rule.
 
 The backport story is the same change landing in a second queue — one change
 object, two landings, no cherry-pick identity fork. Each queue records its own
@@ -1208,7 +1251,8 @@ what is not yet the real thing:
 - **Landing is immediate, not a persistent queue.** `omo land` applies queue
   policy and transitions `Draft → Public` synchronously; there is no standing
   queue membership, `queued()` revset, or single-writer landing daemon
-  (ADR-0008 Option C) yet. Approvals are single-reviewer. Backport carries
+  (ADR-0008 Option C) yet. Approvals are counted per distinct reviewer
+  (ADR-0015) but not attested: a reviewer is a name the client asserts. Backport carries
   approval across moved content under an I5 commutation certificate (a changed
   definition must match the source queue's landed history); batch landing still
   refuses any pair touching a shared definition rather than checking whether

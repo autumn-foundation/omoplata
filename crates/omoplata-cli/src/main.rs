@@ -727,6 +727,24 @@ enum WorkspaceCommand {
     },
 }
 
+/// A queue's approval policy flags (ADR-0009, ADR-0015).
+#[derive(Debug, clap::Args)]
+struct ApprovalPolicyArgs {
+    /// Waive the approval requirement (e.g. a sandbox queue).
+    #[arg(long, conflicts_with_all = ["min_approvals", "reviewer", "exclude_author"])]
+    no_approval: bool,
+    /// How many distinct reviewers must approve before a submission lands.
+    #[arg(long, value_name = "N", default_value_t = 1,
+          value_parser = clap::value_parser!(u32).range(1..))]
+    min_approvals: u32,
+    /// A reviewer who must approve (repeatable); counts toward the threshold.
+    #[arg(long, value_name = "NAME")]
+    reviewer: Vec<String>,
+    /// Do not count the submission author's own approval.
+    #[arg(long)]
+    exclude_author: bool,
+}
+
 /// `omo queue …` — named landing-queue subcommands (ADR-0009).
 #[derive(Debug, Subcommand)]
 enum QueueCommand {
@@ -747,9 +765,9 @@ enum QueueCommand {
         /// Allow landing content that still carries conflict values (§5.4).
         #[arg(long)]
         allow_carried: bool,
-        /// Waive the approval requirement (e.g. a sandbox queue).
-        #[arg(long)]
-        no_approval: bool,
+        /// Approval policy: waiver, threshold, named reviewers (ADR-0015).
+        #[command(flatten)]
+        approval: ApprovalPolicyArgs,
         /// Optional human description.
         #[arg(long)]
         description: Option<String>,
@@ -947,18 +965,11 @@ fn run() -> anyhow::Result<i32> {
                 name,
                 validate,
                 allow_carried,
-                no_approval,
+                approval,
                 description,
                 repo,
-            } => cmd_queue_add(
-                repo,
-                name,
-                validate,
-                allow_carried,
-                no_approval,
-                description,
-            )
-            .map(|()| 0),
+            } => cmd_queue_add(repo, name, validate, allow_carried, &approval, description)
+                .map(|()| 0),
             QueueCommand::List { repo } => cmd_queue_list(repo).map(|()| 0),
             QueueCommand::Remove { name, repo } => cmd_queue_remove(repo, name).map(|()| 0),
         },
@@ -1455,16 +1466,54 @@ fn cmd_submit(
     Ok(())
 }
 
-/// `omo approve <id>` — approve a pending submission (§5.10).
+/// `omo approve <id>` — record a reviewer's approval of a submission (§5.10).
+///
+/// Approvals accumulate (ADR-0015): each distinct reviewer is recorded once,
+/// and a queue's `--min-approvals` / `--reviewer` policy counts them at land
+/// time. Approving again as the same reviewer changes nothing. Runs under the
+/// repository lock so concurrent approvals are never lost.
 fn cmd_approve(repo: Option<PathBuf>, id: String, by: Option<String>) -> anyhow::Result<()> {
     let repo = Repository::open(resolve(repo)?)?;
+    // Approvals accumulate, so load -> approve -> save is a read-modify-write:
+    // hold the repository lock across it, or two concurrent reviewers each
+    // save a record without the other's approval (ADR-0008).
+    let _lock = repo.lock()?;
     let sub_id = SubmissionId::new(&id);
     let mut sub = load_submission(&repo, &sub_id)?;
     let reviewer = by.unwrap_or_else(|| "reviewer".to_string());
-    sub.approve(&reviewer);
-    save_submission(&repo, &sub)?;
-    println!("approved {} (by {reviewer})", sub.id);
+    let new = sub.approve(&reviewer);
+    if new {
+        save_submission(&repo, &sub)?;
+    }
+    let reviewers = sub.reviewers();
+    println!(
+        "{} {} (by {reviewer}; {} approval{}: {})",
+        if new { "approved" } else { "already approved" },
+        sub.id,
+        reviewers.len(),
+        if reviewers.len() == 1 { "" } else { "s" },
+        reviewers.join(", ")
+    );
     Ok(())
+}
+
+/// The queue approval gate as a CLI error (ADR-0015). A submission nobody
+/// approved keeps the pre-ADR-0015 message; one short of the queue's threshold
+/// or named reviewers says what is missing.
+fn approval_gate(policy: &QueuePolicy, sub: &Submission) -> anyhow::Result<()> {
+    match policy.check_approval(sub) {
+        Ok(()) => Ok(()),
+        Err(omoplata_work::ApprovalShortfall::NotApproved) => anyhow::bail!(
+            "submission {} is not approved (queue {})",
+            sub.id,
+            policy.name
+        ),
+        Err(shortfall) => anyhow::bail!(
+            "submission {} is not approved enough for queue {}: {shortfall}",
+            sub.id,
+            policy.name
+        ),
+    }
 }
 
 /// `omo land <id> [--queue NAME]` — land a submission through a named merge
@@ -1570,16 +1619,8 @@ pub(crate) fn land_core(
 
     // The approval gate needs no content — check it before paying for
     // materialization and validation (the core re-checks it either way).
-    if policy.require_approval {
-        for sub in &subs {
-            if !sub.is_approved() {
-                anyhow::bail!(
-                    "submission {} is not approved (queue {})",
-                    sub.id,
-                    policy.name
-                );
-            }
-        }
+    for sub in &subs {
+        approval_gate(&policy, sub)?;
     }
 
     if let Ok(reg) = WorkspaceRegistry::load(WorkspaceRegistry::path_in(repo)) {
@@ -2602,15 +2643,24 @@ fn cmd_queue_add(
     name: String,
     validate: Option<String>,
     allow_carried: bool,
-    no_approval: bool,
+    approval: &ApprovalPolicyArgs,
     description: Option<String>,
 ) -> anyhow::Result<()> {
     let repo = Repository::open(resolve(repo)?)?;
+    let mut required_reviewers: Vec<String> = Vec::new();
+    for r in &approval.reviewer {
+        if !required_reviewers.contains(r) {
+            required_reviewers.push(r.clone());
+        }
+    }
     let policy = QueuePolicy {
         name: name.clone(),
         description,
         validate,
-        require_approval: !no_approval,
+        require_approval: !approval.no_approval,
+        min_approvals: approval.min_approvals,
+        required_reviewers,
+        exclude_author: approval.exclude_author,
         allow_carried,
     };
     QueueRegistry::mutate_locked(&repo, |reg| {
@@ -2950,13 +3000,7 @@ fn land_pushed(
 ) -> anyhow::Result<String> {
     let registry = QueueRegistry::load(QueueRegistry::path_in(repo))?;
     let policy = registry.resolve(queue)?;
-    if policy.require_approval && !submission.is_approved() {
-        anyhow::bail!(
-            "submission {} is not approved (queue {})",
-            submission.id,
-            policy.name
-        );
-    }
+    approval_gate(&policy, submission)?;
 
     // Record each change's tip so refs_now (used by the reconciliation and the
     // land) resolves the pushed content — otherwise a freshly pushed change is
@@ -3082,15 +3126,31 @@ fn cmd_serve(repo: Option<PathBuf>, addr: String, token: Option<String>) -> anyh
     sync::serve(repo_path, &addr, token)
 }
 
+/// The approval part of [`describe_policy`]: `required` for the default
+/// single-approval rule, else the threshold and named reviewers (ADR-0015).
+fn describe_approval(q: &QueuePolicy) -> String {
+    if !q.require_approval {
+        return "waived".to_owned();
+    }
+    let min = q.effective_min_approvals();
+    if min == 1 && q.required_reviewers.is_empty() && !q.exclude_author {
+        return "required".to_owned();
+    }
+    let mut out = format!("{min}");
+    if !q.required_reviewers.is_empty() {
+        out.push_str(&format!(" incl:{}", q.required_reviewers.join(",")));
+    }
+    if q.exclude_author {
+        out.push_str(" not-author");
+    }
+    out
+}
+
 /// One-line human summary of a queue policy.
 fn describe_policy(q: &QueuePolicy) -> String {
     format!(
         "approval={} carried={} validate={}",
-        if q.require_approval {
-            "required"
-        } else {
-            "waived"
-        },
+        describe_approval(q),
         if q.allow_carried {
             "allowed"
         } else {

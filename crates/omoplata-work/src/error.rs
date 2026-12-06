@@ -73,6 +73,19 @@ pub enum WorkError {
     #[error("submission {0} is not approved")]
     SubmissionNotApproved(String),
 
+    /// A submission is approved, but not enough for the queue's approval
+    /// policy: too few distinct reviewers, or a named reviewer missing
+    /// (ADR-0015).
+    #[error("submission {submission} is not approved enough for queue {queue}: {shortfall}")]
+    ApprovalPolicyUnmet {
+        /// The submission id.
+        submission: String,
+        /// The queue whose policy is unmet.
+        queue: String,
+        /// What is missing, in words.
+        shortfall: String,
+    },
+
     /// [`add`](crate::QueueRegistry::add) was asked to register a queue whose
     /// name is already taken.
     #[error("a queue named {0:?} already exists")]
