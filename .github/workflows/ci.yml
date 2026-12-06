@@ -82,6 +82,7 @@ jobs:
   # R1b — Verus machine-checked algebra invariants (design doc §6).
   # This job builds the Verus toolchain from source and machine-checks the
   # verified models in `verus/` (I1b diff round-trip; I10 disjoint commutation;
+  # I5 general length-changing commutation, ADR-0003;
   # B1 batched object publication; G1-G5 git bridge, ADR-0012; C1-C5 merge
   # certificate admission, ADR-0013; A1-A6 queue approval gate, ADR-0015; L1-L6
   # line-disjoint batch landing, ADR-0016).
@@ -125,7 +126,7 @@ jobs:
           source ../tools/activate
           export PATH="$PWD/../tools/vargo/target/release:$PATH"
           vargo build --release
-      - name: Machine-check the Verus models (I1b, I10; R1-R4; B1; G1-G5; C1-C5; A1-A6; L1-L6)
+      - name: Machine-check the Verus models (I1b, I10; I5, I8; R1-R4; B1; G1-G5; C1-C5; A1-A6; L1-L6)
         run: |
           set -euo pipefail
           VERUS_BIN="$RUNNER_TEMP/verus-src/source/target-verus/release/verus" \
