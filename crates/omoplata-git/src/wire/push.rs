@@ -35,7 +35,7 @@ use crate::error::GitError;
 use crate::native::{is_ancestor, GitObjectSource};
 use crate::object::{GitObject, GitOid};
 use crate::pack::write_pack;
-use crate::wire::fetch::{read_advertisement, resolve_local_path, spawn_service};
+use crate::wire::fetch::{read_advertisement_with_shallow, resolve_local_path, spawn_service};
 use crate::wire::pkt::{read_pkt_line, trim_trailing_newline, write_flush, write_pkt_line};
 
 /// The all-zero oid git uses for "no such ref" in an update command.
@@ -177,8 +177,11 @@ pub fn decide_update(
 /// reachable from `haves`, in the order they were discovered.
 ///
 /// `haves` are commits the remote already holds; the walk from them stops
-/// quietly at anything the local repository lacks (a shallow boundary), since
-/// those objects only shrink the set. Gitlink (submodule) entries are skipped.
+/// quietly at anything the local repository lacks (a local shallow boundary),
+/// and does not follow the parents of `remote_shallow` commits, which a
+/// shallow remote advertises because it lacks their parents. Either way the
+/// excluded set only shrinks, so nothing the remote needs is left out.
+/// Gitlink (submodule) entries are skipped.
 ///
 /// # Errors
 /// [`GitError::MissingObject`] if an object reachable from `tips` is not in
@@ -187,9 +190,17 @@ pub fn objects_to_send(
     src: &mut GitObjectSource,
     tips: &[GitOid],
     haves: &[GitOid],
+    remote_shallow: &HashSet<GitOid>,
 ) -> Result<Vec<(GitOid, GitObject)>, GitError> {
     let mut excluded: HashSet<GitOid> = HashSet::new();
-    walk(src, haves, &mut excluded, &mut |_, _| Ok(()), false)?;
+    walk(
+        src,
+        haves,
+        &mut excluded,
+        &mut |_, _| Ok(()),
+        remote_shallow,
+        false,
+    )?;
     let mut out = Vec::new();
     let mut seen = excluded;
     walk(
@@ -200,19 +211,22 @@ pub fn objects_to_send(
             out.push((oid, object.clone()));
             Ok(())
         },
+        &HashSet::new(),
         true,
     )?;
     Ok(out)
 }
 
 /// Depth-first walk of the object graph from `starts`, skipping (and adding
-/// to) `seen`, calling `visit` on each new object. With `strict`, a missing
-/// object is an error; otherwise it ends that path.
+/// to) `seen`, calling `visit` on each new object. The parents of a commit in
+/// `cut` are not followed. With `strict`, a missing object is an error;
+/// otherwise it ends that path.
 fn walk(
     src: &mut GitObjectSource,
     starts: &[GitOid],
     seen: &mut HashSet<GitOid>,
     visit: &mut dyn FnMut(GitOid, &GitObject) -> Result<(), GitError>,
+    cut: &HashSet<GitOid>,
     strict: bool,
 ) -> Result<(), GitError> {
     let mut stack: Vec<GitOid> = starts.iter().rev().copied().collect();
@@ -237,8 +251,10 @@ fn walk(
                 }
             }
             GitObject::Commit(commit) => {
-                for parent in commit.parents.iter().rev() {
-                    stack.push(*parent);
+                if !cut.contains(&oid) {
+                    for parent in commit.parents.iter().rev() {
+                        stack.push(*parent);
+                    }
                 }
                 stack.push(commit.tree);
             }
@@ -277,7 +293,7 @@ pub fn push_local(
     ))?;
     let mut reader = BufReader::new(stdout);
 
-    let (advertised, server_caps) = read_advertisement(&mut reader)?;
+    let (advertised, server_caps, remote_shallow) = read_advertisement_with_shallow(&mut reader)?;
     let mut remote: HashMap<String, GitOid> = HashMap::new();
     let mut have_oids: Vec<GitOid> = Vec::new();
     for (name, oid) in advertised {
@@ -339,7 +355,7 @@ pub fn push_local(
     let (pack, objects) = if tips.is_empty() {
         (None, 0)
     } else {
-        let send = objects_to_send(src, &tips, &have_oids)?;
+        let send = objects_to_send(src, &tips, &have_oids, &remote_shallow)?;
         let objects: Vec<GitObject> = send.into_iter().map(|(_, o)| o).collect();
         (Some(write_pack(&objects)?), objects.len())
     };

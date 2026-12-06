@@ -400,3 +400,43 @@ fn missing_source_object_is_an_error_not_a_broken_remote() {
     );
     assert!(read_refs(&remote).unwrap().is_empty(), "no ref moved");
 }
+
+#[test]
+fn push_to_a_shallow_remote_sends_what_is_behind_its_boundary() {
+    if !git_available() {
+        eprintln!("note: `git` not on PATH; skipping");
+        return;
+    }
+    let (work, root) = source_repo();
+    let first = GitOid::from_hex(&git(&root, &["rev-parse", "HEAD~1"])).unwrap();
+    let url = format!("file://{}", root.display());
+    let remote = work.path().join("shallow.git");
+    git(
+        work.path(),
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            "--depth",
+            "1",
+            &url,
+            remote.to_str().unwrap(),
+        ],
+    );
+    assert!(remote.join("shallow").is_file());
+
+    // `first` is behind the remote's shallow boundary: the remote lacks it
+    // even though the local walk from its tip reaches it.
+    let result = push(
+        &remote,
+        &root.join(".git"),
+        &[update("refs/heads/old", Some(first), false)],
+    );
+    assert_eq!(result.refs[0].status, RefStatus::Updated, "{result:?}");
+    assert!(
+        result.objects >= 1,
+        "the commit behind the boundary is sent"
+    );
+    assert_eq!(git(&remote, &["rev-parse", "old"]), first.hex());
+    assert_eq!(git(&remote, &["log", "--format=%s", "old"]), "first");
+}

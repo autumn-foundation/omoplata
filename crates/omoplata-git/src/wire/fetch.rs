@@ -209,16 +209,36 @@ pub(crate) fn spawn_service(
 /// The parsed ref advertisement: `(name-sorted refs, server capabilities)`.
 pub(crate) type Advertisement = (Vec<(String, GitOid)>, HashSet<String>);
 
+/// An [`Advertisement`] plus the advertised shallow boundary commits.
+pub(crate) type ShallowAdvertisement = (Vec<(String, GitOid)>, HashSet<String>, HashSet<GitOid>);
+
 /// Read the ref advertisement: a run of `"<oid> <ref>"` pkt-lines terminated by a
 /// flush-pkt. The first line additionally carries `"\0<capabilities>"`. Peeled
 /// (`^{}`) tag lines and the empty-repo `capabilities^{}` placeholder are
 /// dropped. Returns `(name-sorted refs, server capabilities)`.
 pub(crate) fn read_advertisement<R: Read>(reader: &mut R) -> Result<Advertisement, GitError> {
+    read_advertisement_with_shallow(reader).map(|(refs, caps, _)| (refs, caps))
+}
+
+/// [`read_advertisement`], also returning the `shallow <oid>` lines a shallow
+/// repository's `receive-pack` advertises after its refs: the commits whose
+/// parents that repository does not have.
+pub(crate) fn read_advertisement_with_shallow<R: Read>(
+    reader: &mut R,
+) -> Result<ShallowAdvertisement, GitError> {
     let mut refs: Vec<(String, GitOid)> = Vec::new();
     let mut caps: HashSet<String> = HashSet::new();
+    let mut shallow: HashSet<GitOid> = HashSet::new();
     let mut first = true;
     while let Some(line) = read_pkt_line(reader)? {
         let line = trim_trailing_newline(&line);
+        if let Some(hex) = line.strip_prefix(b"shallow ") {
+            let hex = std::str::from_utf8(hex)
+                .map_err(|_| GitError::WireProto("non-utf8 shallow line"))?;
+            shallow.insert(GitOid::from_hex(hex)?);
+            first = false;
+            continue;
+        }
         // A stray protocol banner (e.g. "version 1") is not a ref line — skip it.
         if !looks_like_ref_line(line) {
             first = false;
@@ -240,7 +260,7 @@ pub(crate) fn read_advertisement<R: Read>(reader: &mut R) -> Result<Advertisemen
         refs.push((name, oid));
     }
     refs.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok((refs, caps))
+    Ok((refs, caps, shallow))
 }
 
 /// Whether `line` begins with 40 hex characters followed by a space — the shape

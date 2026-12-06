@@ -129,7 +129,7 @@ and `parse_pack_bytes(write_pack(x)) == x` is a unit test. Its contents
 (`objects_to_send`) are everything reachable from the new tips minus
 everything reachable from the remote's advertised values, walked in the
 pushing repository; the walk from the remote's side stops quietly at objects
-the pusher lacks (a shallow boundary), the walk from the tips errors on them,
+the pusher lacks (a shallow boundary), the walk from the tips errors on them; the walk from the remote's side also does not follow the parents of the `shallow <oid>` commits a shallow remote advertises, since it lacks them,
 and gitlink (submodule) entries are skipped.
 
 **Verified and tested.** `verus/omoplata_push_model.rs` proves the update rule
