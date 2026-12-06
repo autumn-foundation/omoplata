@@ -1046,12 +1046,32 @@ fn beta() -> i32 {
 }
 ```
 
+Mergiraf reports only a merged file, so `omo` derives its certificate from the
+outside: it lines the output up against the three inputs, line by line, and
+cuts them into units the kernel checks the same way. Two agents appending
+methods to one Python or JavaScript class are admitted like the Rust case:
+
+```console
+$ omo merge-file base.py left.py right.py
+mergiraf merge: 0 conflict(s)
+kernel: admitted (merge certificate: 3 units)
+class A:
+    def a(self):
+        return 1
+
+    def b(self):
+        return 2
+
+    def c(self):
+        return 3
+```
+
 When the kernel cannot admit a proposal but has a clean line merge of its own,
 it uses that instead (`kernel: … proposal not admitted (…); using the kernel's
 own line merge`). Otherwise a "clean" driver result is **downgraded**. When
-Mergiraf happily combines two JSON fields, it offers no certificate and the
-kernel's own line-level re-derivation cannot witness that structural
-rearrangement, so it honestly downgrades rather than trust the proposer:
+Mergiraf combines two JSON fields it adds a comma after the previous last key,
+a line neither side wrote. The line-aligned certificate cannot explain that
+line, so the kernel honestly downgrades rather than trust the proposer:
 
 ```console
 $ git merge-file -p l.json b.json r.json     # git: textual conflict, exit 1
@@ -1060,9 +1080,13 @@ $ omo merge-file b.json l.json r.json
 mergiraf merge: 0 conflict(s)
 {
   "name": "widget",
+<<<<<<< left
   "version": "1.0.0",
-  "author": "alice",
+  "author": "alice"
+=======
+  "version": "1.0.0",
   "license": "MIT"
+>>>>>>> right
 }
 kernel: downgraded to conflict (mergiraf proposal not independently witnessed: no certificate; not the kernel's witnessed line merge)
 ```
@@ -1279,6 +1303,8 @@ what is not yet the real thing:
   as their differential oracle.
 - **Structural merge coverage.** Tier-2 structural merge is Rust-native; other
   languages go through Mergiraf when it is on `PATH`, else a line/diff3 fallback.
+  Mergiraf's output is admitted only when a line-aligned certificate explains it
+  (ADR-0013 §4); output with a line neither side wrote is downgraded.
 - **AletheiaDB is external-by-design.** The bi-temporal storage engine is an
   external system this build integrates against rather than reimplements.
 

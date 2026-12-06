@@ -581,10 +581,10 @@ fn merge_file_json_structural_via_mergiraf() {
     // (both edit the same anchor line). Mergiraf merges it structurally, so the
     // merged output on stdout carries BOTH new keys.
     //
-    // We assert on the merged CONTENT, not the process exit code: the M9 kernel
-    // certify step uses the line kernel, which cannot witness a structural merge
-    // and may downgrade it to "provisional/downgraded" (exit non-zero). That is
-    // expected and documented — the driver's clean merged text is still printed.
+    // We assert on the merged CONTENT, not the process exit code: Mergiraf adds
+    // a comma after `"alpha": 1` that neither side wrote on that line, so the
+    // aligned merge certificate cannot explain it and the kernel may downgrade
+    // the merge (exit non-zero). That is expected and documented in ADR-0013.
     if !mergiraf_available() {
         eprintln!("skipping merge_file_json_structural_via_mergiraf: mergiraf not on PATH");
         return;
@@ -606,6 +606,47 @@ fn merge_file_json_structural_via_mergiraf() {
         .stdout(predicate::str::contains("beta"))
         .stdout(predicate::str::contains("gamma"))
         .stderr(predicate::str::contains("mergiraf merge:"));
+}
+
+#[test]
+fn merge_file_python_two_appends_admitted_via_mergiraf_certificate() {
+    // Guarded: skip when mergiraf is not installed. Both sides append a method
+    // to one Python class. The whole-file line kernel calls that an overlap;
+    // Mergiraf merges it, and the aligned merge certificate (ADR-0013) lets
+    // the kernel admit Mergiraf's proposal, so the command exits 0.
+    if !mergiraf_available() {
+        eprintln!("skipping merge_file_python_two_appends_admitted_via_mergiraf_certificate: mergiraf not on PATH");
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let base = dir.path().join("base.py");
+    let left = dir.path().join("left.py");
+    let right = dir.path().join("right.py");
+    let class = "class A:\n    def a(self):\n        return 1\n";
+    std::fs::write(&base, class).unwrap();
+    std::fs::write(
+        &left,
+        format!("{class}\n    def b(self):\n        return 2\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        &right,
+        format!("{class}\n    def c(self):\n        return 3\n"),
+    )
+    .unwrap();
+    omo()
+        .arg("merge-file")
+        .arg(&base)
+        .arg(&left)
+        .arg(&right)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("def b(self)"))
+        .stdout(predicate::str::contains("def c(self)"))
+        .stderr(predicate::str::contains("mergiraf merge:"))
+        .stderr(predicate::str::contains(
+            "kernel: admitted (merge certificate",
+        ));
 }
 
 #[test]

@@ -52,10 +52,37 @@ jobs:
 
           echo "dynamic-validation: both P9 paths verified"
 
+  # ADR-0013 — Mergiraf merge certificates. The guarded tests in
+  # omoplata-drivers and omoplata-cli skip when `mergiraf` is not on PATH, so
+  # the `build` job never exercises the real binary. This job installs the
+  # pinned Mergiraf and runs them, so a Mergiraf two-append merge is shown to be
+  # kernel-admitted by its aligned certificate on every PR.
+  mergiraf:
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache the mergiraf binary
+        id: mergiraf-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/mergiraf
+          key: mergiraf-0.18.0-${{ runner.os }}
+      - name: Install mergiraf 0.18.0
+        if: steps.mergiraf-cache.outputs.cache-hit != 'true'
+        run: cargo install mergiraf --locked --version 0.18.0
+      - run: mergiraf --version
+      - name: Drivers and CLI tests with mergiraf on PATH
+        run: |
+          set -euo pipefail
+          cargo test -p omoplata-drivers
+          cargo test -p omoplata-cli --test cli mergiraf
+
   # R1b — Verus machine-checked algebra invariants (design doc §6).
   # This job builds the Verus toolchain from source and machine-checks the
   # verified models in `verus/` (I1b diff round-trip; I10 disjoint commutation;
-  # B1 batched object publication; G1-G5 git bridge, ADR-0012; C1-C4 merge
+  # B1 batched object publication; G1-G5 git bridge, ADR-0012; C1-C5 merge
   # certificate admission, ADR-0013; A1-A6 queue approval gate, ADR-0015; L1-L6
   # line-disjoint batch landing, ADR-0016).
   #
@@ -98,7 +125,7 @@ jobs:
           source ../tools/activate
           export PATH="$PWD/../tools/vargo/target/release:$PATH"
           vargo build --release
-      - name: Machine-check the Verus models (I1b, I10; R1-R4; B1; G1-G5; C1-C4; A1-A6; L1-L6)
+      - name: Machine-check the Verus models (I1b, I10; R1-R4; B1; G1-G5; C1-C5; A1-A6; L1-L6)
         run: |
           set -euo pipefail
           VERUS_BIN="$RUNNER_TEMP/verus-src/source/target-verus/release/verus" \
