@@ -399,6 +399,16 @@ fn missing_source_object_is_an_error_not_a_broken_remote() {
         "{err}"
     );
     assert!(read_refs(&remote).unwrap().is_empty(), "no ref moved");
+    // The failed push reaped its receive-pack: this thread has no child left
+    // behind (a zombie would still be listed until waited on).
+    #[cfg(target_os = "linux")]
+    {
+        let children = std::fs::read_to_string("/proc/thread-self/children").unwrap_or_default();
+        assert!(
+            children.trim().is_empty(),
+            "leftover child processes: {children}"
+        );
+    }
 }
 
 #[test]

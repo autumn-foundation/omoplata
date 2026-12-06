@@ -285,6 +285,27 @@ pub fn push_local(
 ) -> Result<WirePush, GitError> {
     let dir = resolve_local_path(url_or_path);
     let mut child = spawn_service("receive-pack", &dir)?;
+    match push_session(&mut child, src, updates) {
+        Ok(pushed) => {
+            reap(child)?;
+            Ok(pushed)
+        }
+        Err(e) => {
+            // Never leave a zombie: stop the server and reap it, whatever failed.
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(e)
+        }
+    }
+}
+
+/// The conversation with a spawned `receive-pack`, up to (not including)
+/// reaping it. Its stdin is dropped on return, so the server sees EOF.
+fn push_session(
+    child: &mut std::process::Child,
+    src: &mut GitObjectSource,
+    updates: &[RefUpdate],
+) -> Result<WirePush, GitError> {
     let mut stdin = child.stdin.take().ok_or(GitError::Wire(
         "receive-pack stdin was not piped".to_owned(),
     ))?;
@@ -340,7 +361,6 @@ pub fn push_local(
         // No commands: a lone flush-pkt ends the session cleanly.
         write_flush(&mut stdin)?;
         drop(stdin);
-        reap(child)?;
         return Ok(WirePush {
             refs,
             objects: 0,
@@ -406,7 +426,6 @@ pub fn push_local(
             .read_to_end(&mut rest)
             .map_err(|e| GitError::Wire(e.to_string()))?;
     }
-    reap(child)?;
     Ok(WirePush {
         refs,
         objects,
