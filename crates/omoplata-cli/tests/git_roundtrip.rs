@@ -645,3 +645,107 @@ fn conflicting_merge_exits_1_and_leaves_trunk_alone() {
         fork
     );
 }
+
+#[test]
+fn bridged_landing_pushes_to_a_bare_remote_over_the_wire() {
+    if !git_available() {
+        eprintln!("note: `git` not on PATH; skipping git round-trip test");
+        return;
+    }
+    let (work, clone, store) = fixture();
+    // The origin the shallow clone came from, as a bare repository.
+    let remote = work.path().join("remote.git");
+    git(
+        work.path(),
+        &["clone", "-q", "--bare", "src", remote.to_str().unwrap()],
+    );
+    let head = git(&clone, &["rev-parse", "HEAD"]);
+    land_on_imported_trunk(
+        work.path(),
+        &clone,
+        &store,
+        &[("pilot.rs", "pub fn pilot() {}\n")],
+    );
+    omo()
+        .args(["git", "bridge"])
+        .arg(&clone)
+        .arg("--repo")
+        .arg(&store)
+        .assert()
+        .success();
+    let bridged = git(&clone, &["rev-parse", "omo/trunk"]);
+
+    // Publish the landing without `git push`.
+    omo()
+        .args(["git", "push"])
+        .arg(&remote)
+        .arg("omo/trunk:main")
+        .arg("--from")
+        .arg(&clone)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "{}..{} refs/heads/main",
+            &head[..7],
+            &bridged[..7]
+        )))
+        .stdout(predicate::str::contains("packfile: 3 object(s)"));
+    git(&remote, &["fsck", "--full", "--strict", "--no-dangling"]);
+    assert_eq!(git(&remote, &["rev-parse", "main"]), bridged);
+    assert_eq!(
+        git(&remote, &["log", "--format=%s", "-2", "main"]),
+        "Omo side\nthree"
+    );
+
+    // Pushing it again is a no-op.
+    omo()
+        .args(["git", "push"])
+        .arg(&remote)
+        .arg("omo/trunk:main")
+        .arg("--from")
+        .arg(&clone)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("= refs/heads/main (up to date)"))
+        .stdout(predicate::str::contains("packfile: 0 object(s)"));
+
+    // Moving main back is not a fast-forward: refused with exit 1, remote kept.
+    omo()
+        .args(["git", "push"])
+        .arg(&remote)
+        .arg(format!("{head}:main"))
+        .arg("--from")
+        .arg(&clone)
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains(
+            "! refs/heads/main (non-fast-forward",
+        ));
+    assert_eq!(git(&remote, &["rev-parse", "main"]), bridged);
+
+    // `+` forces it; a new branch is created alongside.
+    omo()
+        .args(["git", "push"])
+        .arg(&remote)
+        .arg(format!("+{head}:main"))
+        .arg("omo/trunk:refs/heads/omo")
+        .arg("--from")
+        .arg(&clone)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("[new] refs/heads/omo"));
+    assert_eq!(git(&remote, &["rev-parse", "main"]), head);
+    assert_eq!(git(&remote, &["rev-parse", "omo"]), bridged);
+    git(&remote, &["fsck", "--full", "--strict", "--no-dangling"]);
+
+    // A source that is neither a ref nor an oid is a usage error (exit 2).
+    omo()
+        .args(["git", "push"])
+        .arg(&remote)
+        .arg("no-such-branch")
+        .arg("--from")
+        .arg(&clone)
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("is not a ref or a 40-hex oid"));
+}

@@ -4,6 +4,7 @@
 - Date: 2026-07-22
 - Updated: 2026-07-22 (M10 — commit-graph import and exact-mode export)
 - Updated: 2026-07-22 (R3 — git wire protocol fetch over the local transport)
+- Updated: 2026-12-06 (git wire protocol push over the local transport)
 
 ## Context
 The design doc makes git interoperability non-negotiable (§3 P8): omoplata
@@ -93,6 +94,61 @@ gate** as on-disk import: `import_objects` — the shared core behind both
 the M6/M10 blob/tree import mapping. This reuses the existing packfile
 delta/`apply_delta` machinery; the parser is not duplicated.
 
+### Wire protocol — `receive-pack` push over the local transport (2026-12)
+`omo git push <repo> <refspec>… [--from <git-dir>] [--force]` is the write half
+of the wire protocol, so omo landings reach a git remote without `git push`.
+`push_local` spawns `git receive-pack <dir>` (protocol v0, `GIT_PROTOCOL`
+scrubbed, sharing `spawn_service` and the advertisement reader with fetch) and:
+
+1. reads the remote's refs and capabilities (an empty repository advertises
+   only `capabilities^{}`; `.have` lines count as objects the remote has, not
+   refs);
+2. **decides every ref locally** with `decide_update`: deleting needs the ref
+   to exist, an unchanged ref is "up to date" and not sent, creating is always
+   allowed, an existing `refs/tags/…` ref moves only with force, and any other
+   existing ref moves only when its old value is an ancestor of the new one in
+   the pushing repository, or with force. A remote value the pusher does not
+   have is not an ancestor, so the push is refused as non-fast-forward (fetch
+   first), which is what git does;
+3. builds the pack **before** sending any command, so a source that lacks a
+   reachable object fails with `MissingObject` and no remote ref can move;
+4. sends `<old> <new> <ref>` commands with `report-status delete-refs
+   agent=omoplata` after a NUL on the first (never `side-band`, so the report
+   is plain pkt-lines), then the pack unless every command is a delete;
+5. reads `unpack ok` and one `ok`/`ng` per ref. A remote-side refusal (for
+   example `receive.denyNonFastForwards`, or the branch checked out in a
+   non-bare remote) is reported per ref; the other refs still land, as with
+   `git push` without `--atomic`.
+
+**The pack** (`pack::write_pack`) is a version-2 pack of whole, undeltified
+objects: each entry is the inverse of the decoder's `(type, size)` varint
+header plus a zlib stream, and the pack ends with git's SHA-1 trailer. Deltas
+are an optimization no receiver requires; `git index-pack` (strict mode, used
+when `receive.unpackLimit` is exceeded) and `unpack-objects` both accept it,
+and `parse_pack_bytes(write_pack(x)) == x` is a unit test. Its contents
+(`objects_to_send`) are everything reachable from the new tips minus
+everything reachable from the remote's advertised values, walked in the
+pushing repository; the walk from the remote's side stops quietly at objects
+the pusher lacks (a shallow boundary), the walk from the tips errors on them,
+and gitlink (submodule) entries are skipped.
+
+**Verified and tested.** `verus/omoplata_push_model.rs` proves the update rule
+never loses work (P1-P3: unforced updates are fast-forwards, tags need force,
+a run of unforced pushes only moves a branch forward) and that the walk leaves
+the remote connected (P4-P5: the remote's store plus the pack is closed under
+"points to" and holds every new tip, and nothing the remote already has is
+resent). `crates/omoplata-git/tests/push.rs` pushes into `git init --bare`
+remotes and runs `git fsck --full --strict` and `git log` there, covers the
+index-pack path, incremental pushes (3 objects for a one-file change),
+non-fast-forward refusal and force, remote-side refusal, tags and deletes, and
+**fetch → push → fetch**: fetching the source and the pushed remote over the
+wire gives equal refs and byte-identical object sets.
+
+**Exit codes.** `omo git push` exits 0 when every ref was updated or already up
+to date, 1 when any ref was rejected (the remote has work the pusher does not,
+the same "did not produce a clean result" meaning code 1 has for merges,
+ADR-0011), and 2 on a usage or transport error.
+
 `export_repo` writes every imported object back out as a loose object,
 reconstructed from the decoded model (so byte-identical to the source), plus
 its refs, under an `objects/<xx>/<38>` + `refs/…` layout.
@@ -123,15 +179,13 @@ zlib-ng/system feature is deliberately **not** enabled) and RustCrypto
   (decoded objects keyed by original oid). The round-trip gate itself operates
   entirely on the git side and is therefore unaffected by this lossiness.
 - **Packfile scope.** Packfile and delta decoding (`parse_idx`, `read_pack`, `parse_pack_bytes`) are fully implemented, resolving `OFS_DELTA` and `REF_DELTA` delta chains. `import_repo`, `verify_repo`, and `export_repo` decode loose objects and packed objects alike into an integrated `GitImport`, ensuring `git gc`'d repositories pass the I9 round-trip gate identically to loose repositories. `packfiles` counts in `GitReport` are retained as informational.
-- **Wire-protocol scope and future work.** R3 implements the **fetch**
+- **Wire-protocol scope and future work.** R3 implemented the **fetch**
   (`upload-pack`) half of the wire protocol over the **local transport**
-  (`file://` / local paths). Still future work:
-  - **Push (`receive-pack`) over the local transport.** Not implemented in R3.
-    The pkt-line codec is transport- and direction-agnostic and would be reused;
-    a push additionally needs ref-update commands (`<old> <new> <ref>`) and our
-    own packfile *writer* (serialize + delta-compress the objects to send),
-    which the current crate does not have (it decodes packs, it does not encode
-    them). Deferred to keep R3 scoped to the read path.
+  (`file://` / local paths); push followed in 2026-12. Still future work:
+  - **Push (`receive-pack`) over the local transport** — implemented in
+    2026-12 (see above). Pushed packs are not delta-compressed, so a push of
+    large, slightly changed files sends them whole; pushing from a shallow
+    clone works only when the remote already has its boundary commits.
   - **Networked transports (`http`/`ssh`).** The protocol code here is exactly
     what those transports drive; only the process/socket plumbing differs. They
     are not offline-testable in this environment, so they remain out of scope.

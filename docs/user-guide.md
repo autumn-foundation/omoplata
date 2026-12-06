@@ -623,7 +623,8 @@ the remaining two are deliberate omissions, not pending work:
 | `git fsck` (round-trip sense) | `omo git verify <git-dir>` | Runs the I9 round-trip gate over every object. |
 | `git fast-import` (ish) | `omo git import <git-dir>` | Walks the commit DAG behind the I9 gate; records `git/*` refs and seeds `trunk`. Shallow clones work. |
 | `git rev-parse` (git → omo id) | `omo git id <git-oid>` | The omo id of an imported git object (a commit's is its root tree). |
-| `git commit` + `git push` of omo work | `omo git bridge <git-dir>` | Writes omo landings as git commits on `omo/trunk`; then `git push`. |
+| `git commit` of omo work | `omo git bridge <git-dir>` | Writes omo landings as git commits on `omo/trunk`. |
+| `git push <remote> <refspec>` | `omo git push <remote> <refspec> [--from <git-dir>]` | Real pkt-line / receive-pack over local transport; fast-forward only unless `+`/`--force`. |
 | `git pull` (merge) into omo work | `omo git import <git-dir> --merge` | Merges git work into a diverged trunk through the kernel gate; the bridge writes the merge commit. |
 | `git cat-file --batch` → objects | `omo git export <git-dir> <out>` | Writes a byte-identical git object dir. |
 | `git clone file://…` | `omo git fetch <repo>` | Real pkt-line / upload-pack over local transport. |
@@ -812,7 +813,23 @@ a5a6353 Greet omo
 6bc217d Initial commit
 ```
 
-Publish it with plain git (`git push origin omo/trunk:main`). Bridging is
+Publish it over the git wire protocol with `omo git push`, no `git push`
+needed. It speaks `receive-pack` to the destination, sends only the objects it
+lacks, and prints git's report for each ref:
+
+```console
+$ omo git push origin.git omo/trunk:main --from src
+3cc9b85..a5a6353 refs/heads/main
+packfile: 3 object(s), … byte(s)
+```
+
+A branch only fast-forwards: if the remote moved on, the ref is refused
+(`! refs/heads/main (non-fast-forward (fetch first, or force))`) and the
+command exits 1, leaving the remote alone. A leading `+` on the refspec, or
+`--force`, overrides that; an existing tag is never moved without it.
+`:<branch>` deletes a remote branch. `--from` names the git repository to push
+from (default: the current directory). Plain `git push origin omo/trunk:main`
+works too. Bridging is
 incremental (a second run with nothing new reports `up to date`), never moves a
 branch that changed in git, and refuses the branch checked out in a worktree.
 The author defaults to `GIT_AUTHOR_NAME`/`GIT_AUTHOR_EMAIL`; pass
@@ -1213,7 +1230,7 @@ what is not yet the real thing:
   definition must match the source queue's landed history); batch landing still
   refuses any pair touching a shared definition rather than checking whether
   their edits are line-disjoint (ADR-0009 future work).
-- **Git transport is local, and the bridge writes into a local repo.** There is no `git push` / `receive-pack` (which requires packfile encoding), and no networked (http/ssh) git socket transports: `omo git bridge` writes commits into a local git repository and you push with git. Concurrent git-side and omo-side work merges with `omo git import --merge` (ADR-0014), but a merge that conflicts must still be done in git: conflict values are not carried into git. `omo git fetch` works over the local `file://` / path transport — a real pkt-line / upload-pack clone — and full packfile/delta decoding (`OFS_DELTA`/`REF_DELTA`) is supported across `omo git fetch`, `import`, `verify`, and `export`.
+- **Git transport is local, and the bridge writes into a local repo.** There are no networked (http/ssh) git socket transports: `omo git bridge` writes commits into a local git repository, and `omo git push` publishes them over the local `file://` / path transport (a real pkt-line / receive-pack push with an undeltified packfile). Pushing from a shallow clone works only when the remote already has the shallow boundary commits. Concurrent git-side and omo-side work merges with `omo git import --merge` (ADR-0014), but a merge that conflicts must still be done in git: conflict values are not carried into git. `omo git fetch` works over the local `file://` / path transport — a real pkt-line / upload-pack clone — and full packfile/delta decoding (`OFS_DELTA`/`REF_DELTA`) is supported across `omo git fetch`, `import`, `verify`, and `export`.
 - **Real embeddings need the network on first use.** The offline default is a
   deterministic hashing stand-in (fully reproducible, no download). The real
   `all-MiniLM-L6-v2` model requires `--features fastembed` and a one-time ~87 MB
@@ -1221,7 +1238,9 @@ what is not yet the real thing:
 - **Formal proofs are partial.** The kernel's core is **machine-checked in Verus** —
   I1b (diff faithfulness / round-trip) and the I10 disjoint-commutation lemma for
   the length-preserving core verify as `7 verified, 0 errors`, with no
-  `assume`/`admit`/`external_body`. The remaining invariants — general I5, plus
+  `assume`/`admit`/`external_body`. `omo git push`'s ref-update rule and the
+  "remote stays connected" property of its packs are checked too (P1-P5,
+  `verus/omoplata_push_model.rs`). The remaining invariants — general I5, plus
   I6, I7, I8, I11, I12 — are guarded by **property and round-trip tests** against
   the shipping code, not yet proven. The Verus module checks a faithful model of
   the algorithm; the shipping functions stay trusted-by-testing with the proptests
