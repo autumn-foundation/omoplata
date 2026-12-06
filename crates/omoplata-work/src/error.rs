@@ -127,9 +127,10 @@ pub enum WorkError {
         reason: String,
     },
 
-    /// Two submissions in a batch overlap (§5.10 Tier-0): the same path
-    /// carries different content in each, so they cannot batch — land them
-    /// separately (they will serialize).
+    /// Two submissions in a batch overlap (§5.10 Tier-0, ADR-0016): both
+    /// changed a common definition (or a whole non-Rust file) on lines whose
+    /// edits do not commute, so they cannot batch — land them separately
+    /// (they will serialize).
     #[error(
         "submissions {a} and {b} overlap on {} path(s) ({}); overlapping \
          changes serialize — land them separately",
@@ -141,7 +142,8 @@ pub enum WorkError {
         a: String,
         /// The other submission.
         b: String,
-        /// The colliding paths.
+        /// The colliding paths, each `path` or `path (definition)`, with the
+        /// first overlapping base line when line edits were compared.
         paths: Vec<String>,
     },
 
