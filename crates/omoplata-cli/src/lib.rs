@@ -641,7 +641,7 @@ enum GitCommand {
     /// branch is fast-forwarded to it. File modes and unchanged subtrees are
     /// inherited from the parent commit. Runs are incremental; a branch that
     /// moved in git is never overwritten, and a branch checked out in a
-    /// worktree is refused. Publish with e.g. `git push origin omo/trunk:main`.
+    /// worktree is refused. Publish with `omo git push <remote> omo/trunk:main`.
     Bridge {
         /// The git repository to write into: a worktree root or a git directory.
         git_dir: PathBuf,
@@ -690,6 +690,38 @@ enum GitCommand {
         /// --merge` does (ADR-0014).
         #[arg(long)]
         merge: bool,
+    },
+    /// Push git refs over the git **wire protocol** (local transport, ADR-0005).
+    ///
+    /// Speaks pkt-line + `receive-pack` to the destination repository: reads
+    /// its refs, sends `<old> <new> <ref>` commands and a packfile holding only
+    /// the objects it lacks, and prints git's per-ref report. Objects come from
+    /// the git repository `--from` (default: the current directory), typically
+    /// the one `omo git bridge` writes into, so
+    /// `omo git bridge . && omo git push ../remote.git omo/trunk:main` publishes
+    /// omo landings without running `git push`.
+    ///
+    /// A branch only fast-forwards and an existing tag never moves, unless the
+    /// refspec starts with `+` or `--force` is given. Exits 1 when any ref is
+    /// rejected (the remote has work you do not), 0 when all were updated or
+    /// already up to date.
+    Push {
+        /// The destination repository: a `file://` URL or a local path (bare,
+        /// a git directory, or a worktree whose checked-out branch git refuses
+        /// to move).
+        repo_url: String,
+        /// What to push: `[+]<src>[:<dst>]`, or `:<dst>` to delete. `<src>` is
+        /// a ref of the `--from` repository (`main`, `refs/tags/v1`,
+        /// `omo/trunk`) or a 40-hex oid; `<dst>` defaults to `<src>`'s name.
+        #[arg(required = true)]
+        refspecs: Vec<String>,
+        /// The git repository to push objects from (worktree root or git
+        /// directory; defaults to the current directory).
+        #[arg(long)]
+        from: Option<PathBuf>,
+        /// Force every update, as if each refspec started with `+`.
+        #[arg(long, short)]
+        force: bool,
     },
 }
 
@@ -1029,6 +1061,12 @@ fn run() -> anyhow::Result<i32> {
                 repo,
                 merge,
             } => cmd_git_fetch(repo_url, repo, merge),
+            GitCommand::Push {
+                repo_url,
+                refspecs,
+                from,
+                force,
+            } => cmd_git_push(&repo_url, &refspecs, from, force),
         },
         Command::Dup {
             files,
@@ -3644,6 +3682,67 @@ fn cmd_git_fetch(repo_url: String, repo: Option<PathBuf>, merge: bool) -> anyhow
     print_shallow(&fetch.import);
     let record = git_bridge::record_import(&dest, &fetch.import, "HEAD", merge)?;
     Ok(print_import_record(&record))
+}
+
+/// `omo git push <repo-url-or-path> <refspec>… [--from <git-dir>] [--force]`
+/// — push git refs over the wire (`receive-pack`, ADR-0005).
+///
+/// Prints one line per refspec — `<old>..<new> <ref>` for an update,
+/// `[new] <ref>`, `[deleted] <ref>`, `= <ref> (up to date)`, or
+/// `! <ref> (<reason>)` — then the packfile size. Exits 1 if any ref was
+/// rejected.
+fn cmd_git_push(
+    repo_url: &str,
+    refspecs: &[String],
+    from: Option<PathBuf>,
+    force: bool,
+) -> anyhow::Result<i32> {
+    let from = from.unwrap_or_else(|| PathBuf::from("."));
+    let git_dir = omoplata_git::resolve_git_dir(&from)?;
+    let local = omoplata_git::read_refs(&git_dir)?;
+    let mut updates = Vec::with_capacity(refspecs.len());
+    for spec in refspecs {
+        let parsed: omoplata_git::Refspec = spec.parse()?;
+        let (src_ref, new) = match parsed.src.as_deref() {
+            Some(src) => {
+                let (name, oid) = omoplata_git::resolve_src(&local, src).with_context(|| {
+                    format!(
+                        "{src:?} is not a ref or a 40-hex oid in {}",
+                        git_dir.display()
+                    )
+                })?;
+                (name, Some(oid))
+            }
+            None => (None, None),
+        };
+        let dst = omoplata_git::full_dst(parsed.dst.as_deref(), src_ref.as_deref())
+            .with_context(|| format!("{spec:?}: name the destination ref, e.g. {spec}:main"))?;
+        updates.push(omoplata_git::RefUpdate {
+            dst,
+            new,
+            force: force || parsed.force,
+        });
+    }
+    let mut src = omoplata_git::GitObjectSource::new(&git_dir);
+    let pushed = omoplata_git::push_local(repo_url, &mut src, &updates)
+        .with_context(|| format!("wire push to {repo_url}"))?;
+    for r in &pushed.refs {
+        let line = match (&r.status, r.old, r.new) {
+            (omoplata_git::RefStatus::Rejected(why), ..) => format!("! {} ({why})", r.dst),
+            (omoplata_git::RefStatus::UpToDate, ..) => format!("= {} (up to date)", r.dst),
+            (omoplata_git::RefStatus::Updated, None, _) => format!("[new] {}", r.dst),
+            (omoplata_git::RefStatus::Updated, Some(_), None) => format!("[deleted] {}", r.dst),
+            (omoplata_git::RefStatus::Updated, Some(old), Some(new)) => {
+                format!("{}..{} {}", short(&old.hex()), short(&new.hex()), r.dst)
+            }
+        };
+        println!("{line}");
+    }
+    println!(
+        "packfile: {} object(s), {} byte(s)",
+        pushed.objects, pushed.pack_bytes
+    );
+    Ok(i32::from(pushed.any_rejected()))
 }
 
 /// The conventional 7-character short form of a 40-hex oid.

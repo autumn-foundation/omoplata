@@ -137,6 +137,11 @@ pub fn gate(input: &MergeInput, out: DriverOutput) -> GatedMerge {
     );
     let refusal = match kernel::certify(&b, &l, &r, &Doc::from_str(&out.merged)) {
         Admission::Merged { witness, .. } => {
+            // The witness, not the driver's certificate, admits this output. A
+            // certificate that reached here was refused by step 1, so it must
+            // not travel with an admitted merge as if it vouched for it.
+            let mut out = out;
+            out.certificate = None;
             return GatedMerge {
                 output: out,
                 proposer,
