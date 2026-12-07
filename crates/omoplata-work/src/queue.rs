@@ -30,13 +30,14 @@ use std::path::{Path, PathBuf};
 
 use omoplata_algebra::{diff, Doc, Hunk, Patch};
 use omoplata_identity::{
-    extract_definitions, parses_cleanly, ChangeGraph, ChangeId, Definition, DefinitionKind, Phase,
-    Submission, SubmissionId,
+    extract_definitions, parses_cleanly, ChangeGraph, ChangeId, CommitId, Definition,
+    DefinitionKind, Phase, Submission, SubmissionId,
 };
 use omoplata_store::{atomic_write, Repository};
 use serde::{Deserialize, Serialize};
 
 use crate::error::WorkError;
+use crate::keyring::{AttestedReviewers, ReviewerKeyring};
 use crate::oplog::{OpKind, OpLog};
 
 /// The support token for a whole non-Rust (or unparseable) file that changed
@@ -145,6 +146,12 @@ pub struct QueuePolicy {
     /// naming them as a required reviewer can never be satisfied.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exclude_author: bool,
+    /// Whether only **attested** approvals count (ADR-0018): an approval
+    /// counts toward the threshold, and satisfies a named reviewer, only when
+    /// the reviewer signed the submission's current content with a key this
+    /// repository's [`ReviewerKeyring`] trusts for them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_attested: bool,
     /// Whether a submission whose content still **carries conflict values**
     /// (§5.4 marker blocks) may land in this queue. `trunk` defaults to
     /// permissive — the fleet keeps landing while a conflict awaits its
@@ -181,10 +188,16 @@ pub enum ApprovalShortfall {
         /// Whether some recorded approval did not count because it was the
         /// author's own.
         author_excluded: bool,
+        /// How many otherwise-eligible approvals did not count because the
+        /// queue requires attestation and they are not attested (ADR-0018).
+        unattested: usize,
     },
     /// Named reviewers whose approval the queue requires and that is missing
     /// (or, with author exclusion, that is the author's own).
     MissingReviewers(Vec<String>),
+    /// Named reviewers who approved but whose approval the queue can't count
+    /// because it is not attested (ADR-0018), plus any who did not approve.
+    MissingAttestedReviewers(Vec<String>),
 }
 
 impl std::fmt::Display for ApprovalShortfall {
@@ -195,16 +208,29 @@ impl std::fmt::Display for ApprovalShortfall {
                 counted,
                 required,
                 author_excluded,
+                unattested,
             } => {
                 write!(f, "it has {counted} of {required} required approvals")?;
                 if *author_excluded {
                     f.write_str(" (the author's own approval does not count)")?;
+                }
+                if *unattested > 0 {
+                    write!(
+                        f,
+                        " ({unattested} approval{} not attested by a trusted key)",
+                        if *unattested == 1 { " is" } else { "s are" }
+                    )?;
                 }
                 Ok(())
             }
             Self::MissingReviewers(names) => {
                 write!(f, "it still needs approval from {}", names.join(", "))
             }
+            Self::MissingAttestedReviewers(names) => write!(
+                f,
+                "it still needs attested approval from {}",
+                names.join(", ")
+            ),
         }
     }
 }
@@ -223,6 +249,7 @@ impl QueuePolicy {
             min_approvals: 1,
             required_reviewers: Vec::new(),
             exclude_author: false,
+            require_attested: false,
             allow_carried: true,
         }
     }
@@ -233,21 +260,40 @@ impl QueuePolicy {
         usize::try_from(self.min_approvals.max(1)).unwrap_or(usize::MAX)
     }
 
-    /// The approval gate every landing path runs (ADR-0015).
+    /// The approval gate with no attestation evidence: exactly
+    /// [`check_approval_with`](Self::check_approval_with) given
+    /// [`AttestedReviewers::none`]. Fail-closed: a queue that requires
+    /// attestation refuses every submission here.
+    ///
+    /// # Errors
+    ///
+    /// As [`check_approval_with`](Self::check_approval_with).
+    pub fn check_approval(&self, submission: &Submission) -> Result<(), ApprovalShortfall> {
+        self.check_approval_with(submission, &AttestedReviewers::none())
+    }
+
+    /// The approval gate every landing path runs (ADR-0015, ADR-0018).
     ///
     /// Passes when the policy waives approval, or when the submission is
     /// approved by at least [`effective_min_approvals`](Self::effective_min_approvals)
-    /// distinct eligible reviewers and every
-    /// [`required_reviewers`](Self::required_reviewers) entry is among them.
-    /// With [`exclude_author`](Self::exclude_author), the author's own approval
-    /// is not eligible. Machine-checked twin: `verus/omoplata_approval_model.rs`
-    /// (A1-A6).
+    /// distinct **counted** reviewers and every
+    /// [`required_reviewers`](Self::required_reviewers) entry is counted. A
+    /// reviewer is counted when they approved, are eligible (not the author
+    /// under [`exclude_author`](Self::exclude_author)) and, when the queue
+    /// sets [`require_attested`](Self::require_attested), are in `attested`.
+    /// Without `require_attested`, `attested` is ignored. Machine-checked
+    /// twin: `verus/omoplata_approval_model.rs` (A1-A6) and
+    /// `verus/omoplata_attestation_model.rs` (A7-A13).
     ///
     /// # Errors
     ///
     /// The first unmet requirement, checked in the order: any approval,
     /// threshold, named reviewers.
-    pub fn check_approval(&self, submission: &Submission) -> Result<(), ApprovalShortfall> {
+    pub fn check_approval_with(
+        &self,
+        submission: &Submission,
+        attested: &AttestedReviewers,
+    ) -> Result<(), ApprovalShortfall> {
         if !self.require_approval {
             return Ok(());
         }
@@ -256,23 +302,31 @@ impl QueuePolicy {
         }
         let reviewers = submission.reviewers();
         let eligible = |r: &str| !self.exclude_author || r != submission.author;
-        let counted = reviewers.iter().filter(|r| eligible(r)).count();
+        let vouched = |r: &str| !self.require_attested || attested.contains(r);
+        let eligible_count = reviewers.iter().filter(|r| eligible(r)).count();
+        let counted = reviewers
+            .iter()
+            .filter(|r| eligible(r) && vouched(r))
+            .count();
         let required = self.effective_min_approvals();
         if counted < required {
             return Err(ApprovalShortfall::TooFewApprovals {
                 counted,
                 required,
-                author_excluded: counted < reviewers.len(),
+                author_excluded: eligible_count < reviewers.len(),
+                unattested: eligible_count - counted,
             });
         }
         let missing: Vec<String> = self
             .required_reviewers
             .iter()
-            .filter(|name| !(reviewers.contains(&name.as_str()) && eligible(name)))
+            .filter(|name| !(reviewers.contains(&name.as_str()) && eligible(name) && vouched(name)))
             .cloned()
             .collect();
         if missing.is_empty() {
             Ok(())
+        } else if self.require_attested {
+            Err(ApprovalShortfall::MissingAttestedReviewers(missing))
         } else {
             Err(ApprovalShortfall::MissingReviewers(missing))
         }
@@ -286,7 +340,20 @@ impl QueuePolicy {
     ///
     /// As above, when the gate does not pass.
     pub fn require_approved(&self, submission: &Submission) -> Result<(), WorkError> {
-        match self.check_approval(submission) {
+        self.require_approved_with(submission, &AttestedReviewers::none())
+    }
+
+    /// [`check_approval_with`](Self::check_approval_with) as a [`WorkError`].
+    ///
+    /// # Errors
+    ///
+    /// As [`require_approved`](Self::require_approved).
+    pub fn require_approved_with(
+        &self,
+        submission: &Submission,
+        attested: &AttestedReviewers,
+    ) -> Result<(), WorkError> {
+        match self.check_approval_with(submission, attested) {
             Ok(()) => Ok(()),
             Err(ApprovalShortfall::NotApproved) => {
                 Err(WorkError::SubmissionNotApproved(submission.id.to_string()))
@@ -297,6 +364,28 @@ impl QueuePolicy {
                 shortfall: shortfall.to_string(),
             }),
         }
+    }
+
+    /// The attestation evidence this policy's gate needs for `submission`
+    /// whose changes have the tips recorded in `change_graph`: verified
+    /// against `keyring` when the policy requires attestation, and
+    /// [`AttestedReviewers::none`] (never consulted) otherwise.
+    #[must_use]
+    pub fn attested_reviewers(
+        &self,
+        submission: &Submission,
+        change_graph: &ChangeGraph,
+        keyring: &ReviewerKeyring,
+    ) -> AttestedReviewers {
+        if !self.require_attested || !self.require_approval {
+            return AttestedReviewers::none();
+        }
+        let tips: Vec<(ChangeId, CommitId)> = submission
+            .changes
+            .iter()
+            .filter_map(|c| change_graph.tip(c).map(|t| (c.clone(), t.clone())))
+            .collect();
+        AttestedReviewers::verify(submission, &tips, keyring)
     }
 }
 
@@ -438,7 +527,7 @@ impl QueueRegistry {
 /// CLI, later the landing daemon) materializes the submission's content and
 /// runs the validator; the queue applies policy to what was observed — the
 /// same split as driver-proposes / kernel-admits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct QueueGates {
     /// How many conflict values (§5.4 marker blocks) the submission's
     /// materialized content carries.
@@ -447,6 +536,10 @@ pub struct QueueGates {
     /// `None` not run. When the policy configures a validator, only
     /// `Some(true)` lands.
     pub validated: Option<bool>,
+    /// The landing authority's trusted reviewer keys (ADR-0018), consulted
+    /// only by a queue that requires attested approval. The default (empty)
+    /// keyring attests nobody, so forgetting it refuses rather than admits.
+    pub keyring: ReviewerKeyring,
 }
 
 /// The result of landing a submission through the merge queue (§5.10).
@@ -541,7 +634,8 @@ pub fn land_submission_in_queue(
     change_graph: &mut ChangeGraph,
     op_log: &mut OpLog,
 ) -> Result<LandResult, WorkError> {
-    policy.require_approved(submission)?;
+    let attested = policy.attested_reviewers(submission, change_graph, &gates.keyring);
+    policy.require_approved_with(submission, &attested)?;
     if gates.carried_values > 0 && !policy.allow_carried {
         return Err(WorkError::QueueCarriedRefused {
             queue: policy.name.clone(),
@@ -640,6 +734,9 @@ pub struct BatchGates {
     pub carried_values: usize,
     /// The P9 validator verdict for the batch validated **as one**.
     pub validated: Option<bool>,
+    /// The landing authority's trusted reviewer keys (ADR-0018); see
+    /// [`QueueGates::keyring`].
+    pub keyring: ReviewerKeyring,
 }
 
 /// The line edit `base -> new` as a [`Patch`]: the input to the line-disjoint
@@ -749,7 +846,8 @@ pub fn land_batch_in_queue(
 ) -> Result<Vec<LandResult>, WorkError> {
     // Approval gate for every submission first (cheapest, clearest error).
     for sub in submissions {
-        policy.require_approved(sub)?;
+        let attested = policy.attested_reviewers(sub, change_graph, &gates.keyring);
+        policy.require_approved_with(sub, &attested)?;
     }
 
     // Tier-0 pairwise disjointness, sharpened to lines (ADR-0016).
@@ -776,6 +874,7 @@ pub fn land_batch_in_queue(
     let single_gates = QueueGates {
         carried_values: gates.carried_values,
         validated: gates.validated,
+        keyring: gates.keyring.clone(),
     };
     // Check the remaining gates against the first submission WITHOUT landing,
     // so a carried/validation refusal cannot leave a half-landed batch.
@@ -886,11 +985,13 @@ mod tests {
             min_approvals: 1,
             required_reviewers: Vec::new(),
             exclude_author: false,
+            require_attested: false,
             allow_carried: false,
         };
         let gates = QueueGates {
             carried_values: 2,
             validated: None,
+            keyring: ReviewerKeyring::new(),
         };
         let sub = approved_sub("sub-1", "c1");
 
@@ -923,6 +1024,7 @@ mod tests {
             min_approvals: 1,
             required_reviewers: Vec::new(),
             exclude_author: false,
+            require_attested: false,
             allow_carried: false,
         };
         let sub = approved_sub("sub-1", "c1");
@@ -933,6 +1035,7 @@ mod tests {
             let gates = QueueGates {
                 carried_values: 0,
                 validated: verdict,
+                keyring: ReviewerKeyring::new(),
             };
             let res = land_submission_in_queue(&sub, &queue, &gates, &mut cg, &mut log);
             assert_eq!(res.is_ok(), ok, "verdict {verdict:?}");
@@ -953,6 +1056,7 @@ mod tests {
             min_approvals: 1,
             required_reviewers: Vec::new(),
             exclude_author: false,
+            require_attested: false,
             allow_carried: false,
         };
         let sub = approved_sub("sub-1", "c1");
@@ -972,6 +1076,7 @@ mod tests {
             min_approvals: 1,
             required_reviewers: Vec::new(),
             exclude_author: false,
+            require_attested: false,
             allow_carried: true,
         };
         let sub = Submission::new(
@@ -1026,6 +1131,7 @@ mod tests {
             line_edits: Vec::new(),
             carried_values: 0,
             validated: None,
+            keyring: ReviewerKeyring::new(),
         };
         let results = land_batch_in_queue(
             &[&sub_a, &sub_b],
@@ -1057,6 +1163,7 @@ mod tests {
             line_edits: Vec::new(),
             carried_values: 0,
             validated: None,
+            keyring: ReviewerKeyring::new(),
         };
         let err = land_batch_in_queue(
             &[&sub_a, &sub_b],
@@ -1086,6 +1193,7 @@ mod tests {
             min_approvals: 1,
             required_reviewers: Vec::new(),
             exclude_author: false,
+            require_attested: false,
             allow_carried: false,
         };
         let gates = BatchGates {
@@ -1093,6 +1201,7 @@ mod tests {
             line_edits: Vec::new(),
             carried_values: 0,
             validated: Some(false),
+            keyring: ReviewerKeyring::new(),
         };
         let err = land_batch_in_queue(&[&sub_a], &queue, &gates, &mut cg, &mut log).unwrap_err();
         assert!(matches!(err, WorkError::QueueValidationFailed { .. }));
@@ -1191,6 +1300,7 @@ impl Q {
             min_approvals: min,
             required_reviewers: required.iter().map(|r| (*r).to_owned()).collect(),
             exclude_author,
+            require_attested: false,
             allow_carried: false,
         }
     }
@@ -1216,7 +1326,8 @@ impl Q {
             Err(ApprovalShortfall::TooFewApprovals {
                 counted: 1,
                 required: 2,
-                author_excluded: false
+                author_excluded: false,
+                unattested: 0,
             })
         );
         assert_eq!(p.check_approval(&sub_by(&["alice", "bob"])), Ok(()));
@@ -1229,6 +1340,7 @@ impl Q {
             reviewer: "alice".to_owned(),
             co_reviewers: vec!["alice".to_owned()],
             certificates: Vec::new(),
+            attestations: Vec::new(),
         };
         assert!(matches!(
             policy(2, &[], false).check_approval(&sub),
@@ -1278,7 +1390,8 @@ impl Q {
             Err(ApprovalShortfall::TooFewApprovals {
                 counted: 0,
                 required: 1,
-                author_excluded: true
+                author_excluded: true,
+                unattested: 0,
             })
         );
         assert_eq!(p.check_approval(&sub_by(&["agent-1", "bob"])), Ok(()));
@@ -1364,6 +1477,213 @@ impl Q {
         assert!(log.refs_now().is_empty());
     }
 
+    // --- Attested approvals (ADR-0018) -------------------------------------
+
+    fn signer(n: u8) -> omoplata_identity::SigningKey {
+        omoplata_identity::SigningKey::from_seed([n; 32])
+    }
+
+    fn attested_policy(min: u32, required: &[&str], exclude_author: bool) -> QueuePolicy {
+        let mut p = policy(min, required, exclude_author);
+        p.require_attested = true;
+        p
+    }
+
+    /// Approve as `reviewer` and sign the statement over `graph_with("c1")`'s
+    /// tip with seed `n`.
+    fn sign(sub: &mut Submission, reviewer: &str, n: u8) {
+        sub.approve(reviewer);
+        let tips = vec![(ChangeId::new("c1"), CommitId::new("commit-1"))];
+        let st = omoplata_identity::ApprovalStatement::new(sub, &tips, reviewer);
+        sub.attest(signer(n).attest(&st));
+    }
+
+    fn keyring_of(entries: &[(&str, u8)]) -> ReviewerKeyring {
+        let mut k = ReviewerKeyring::new();
+        for (name, n) in entries {
+            k.add(name, signer(*n).public_key()).unwrap();
+        }
+        k
+    }
+
+    #[test]
+    fn attested_queue_refuses_unsigned_approvals() {
+        let p = attested_policy(1, &[], false);
+        let sub = sub_by(&["alice"]);
+        let cg = graph_with("c1");
+        let att = p.attested_reviewers(&sub, &cg, &keyring_of(&[("alice", 1)]));
+        assert_eq!(
+            p.check_approval_with(&sub, &att),
+            Err(ApprovalShortfall::TooFewApprovals {
+                counted: 0,
+                required: 1,
+                author_excluded: false,
+                unattested: 1,
+            })
+        );
+        let msg = p.require_approved_with(&sub, &att).unwrap_err().to_string();
+        assert!(
+            msg.contains("1 approval is not attested by a trusted key"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn attested_queue_admits_trusted_signature_over_current_tip() {
+        let p = attested_policy(1, &[], false);
+        let mut sub = sub_by(&[]);
+        sign(&mut sub, "alice", 1);
+        let cg = graph_with("c1");
+        let att = p.attested_reviewers(&sub, &cg, &keyring_of(&[("alice", 1)]));
+        assert_eq!(p.check_approval_with(&sub, &att), Ok(()));
+        // The same submission without the keyring (or with the plain gate)
+        // refuses: evidence is never assumed.
+        assert!(p.check_approval(&sub).is_err());
+        let none = p.attested_reviewers(&sub, &cg, &ReviewerKeyring::new());
+        assert!(p.check_approval_with(&sub, &none).is_err());
+    }
+
+    #[test]
+    fn attested_queue_refuses_after_the_change_moves() {
+        let p = attested_policy(1, &[], false);
+        let mut sub = sub_by(&[]);
+        sign(&mut sub, "alice", 1);
+        let mut cg = ChangeGraph::new();
+        cg.add_change(Change::new(
+            ChangeId::new("c1"),
+            vec![CommitId::new("commit-2")],
+            Phase::Draft,
+        ));
+        let att = p.attested_reviewers(&sub, &cg, &keyring_of(&[("alice", 1)]));
+        assert!(att.is_empty());
+        assert!(p.check_approval_with(&sub, &att).is_err());
+    }
+
+    #[test]
+    fn attested_threshold_counts_only_attested_people() {
+        let p = attested_policy(2, &[], false);
+        let mut sub = sub_by(&[]);
+        sign(&mut sub, "alice", 1);
+        sub.approve("bob"); // unsigned
+        let ring = keyring_of(&[("alice", 1), ("bob", 2)]);
+        let att = p.attested_reviewers(&sub, &graph_with("c1"), &ring);
+        assert!(matches!(
+            p.check_approval_with(&sub, &att),
+            Err(ApprovalShortfall::TooFewApprovals {
+                counted: 1,
+                unattested: 1,
+                ..
+            })
+        ));
+        sign(&mut sub, "bob", 2);
+        let att = p.attested_reviewers(&sub, &graph_with("c1"), &ring);
+        assert_eq!(p.check_approval_with(&sub, &att), Ok(()));
+    }
+
+    #[test]
+    fn attested_named_reviewer_needs_a_signature() {
+        let p = attested_policy(1, &["lead"], false);
+        let mut sub = sub_by(&["lead"]);
+        sign(&mut sub, "alice", 1);
+        let ring = keyring_of(&[("alice", 1), ("lead", 2)]);
+        let att = p.attested_reviewers(&sub, &graph_with("c1"), &ring);
+        assert_eq!(
+            p.check_approval_with(&sub, &att),
+            Err(ApprovalShortfall::MissingAttestedReviewers(vec![
+                "lead".to_owned()
+            ]))
+        );
+        let msg = p.require_approved_with(&sub, &att).unwrap_err().to_string();
+        assert!(msg.contains("needs attested approval from lead"), "{msg}");
+        sign(&mut sub, "lead", 2);
+        let att = p.attested_reviewers(&sub, &graph_with("c1"), &ring);
+        assert_eq!(p.check_approval_with(&sub, &att), Ok(()));
+    }
+
+    #[test]
+    fn attested_author_still_excluded() {
+        let p = attested_policy(1, &[], true);
+        let mut sub = sub_by(&[]);
+        sign(&mut sub, "agent-1", 1);
+        let att = p.attested_reviewers(&sub, &graph_with("c1"), &keyring_of(&[("agent-1", 1)]));
+        assert!(att.contains("agent-1"));
+        assert!(matches!(
+            p.check_approval_with(&sub, &att),
+            Err(ApprovalShortfall::TooFewApprovals {
+                author_excluded: true,
+                unattested: 0,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn unattested_queue_ignores_attestations() {
+        let p = policy(1, &[], false);
+        let sub = sub_by(&["alice"]);
+        assert_eq!(p.check_approval(&sub), Ok(()));
+        let att = p.attested_reviewers(&sub, &graph_with("c1"), &keyring_of(&[("alice", 1)]));
+        assert!(att.is_empty(), "never computed for an unattested queue");
+        assert_eq!(p.check_approval_with(&sub, &att), Ok(()));
+    }
+
+    #[test]
+    fn legacy_policy_json_is_not_attested() {
+        let legacy = r#"{"name":"release-1.2","require_approval":true,"allow_carried":false}"#;
+        let p: QueuePolicy = serde_json::from_str(legacy).unwrap();
+        assert!(!p.require_attested);
+        let mut p2 = p.clone();
+        p2.require_attested = true;
+        let json = serde_json::to_string(&p2).unwrap();
+        assert!(json.contains(r#""require_attested":true"#), "{json}");
+        assert!(!serde_json::to_string(&p).unwrap().contains("attested"));
+    }
+
+    #[test]
+    fn land_in_attested_queue_uses_the_gate_keyring() {
+        let p = attested_policy(1, &[], false);
+        let mut sub = sub_by(&[]);
+        sign(&mut sub, "alice", 1);
+
+        let mut cg = graph_with("c1");
+        let mut log = OpLog::new();
+        let err = land_submission_in_queue(&sub, &p, &QueueGates::default(), &mut cg, &mut log)
+            .unwrap_err();
+        assert!(
+            matches!(err, WorkError::ApprovalPolicyUnmet { .. }),
+            "{err}"
+        );
+        assert!(log.refs_now().is_empty());
+
+        let gates = QueueGates {
+            keyring: keyring_of(&[("alice", 1)]),
+            ..QueueGates::default()
+        };
+        land_submission_in_queue(&sub, &p, &gates, &mut cg, &mut log).unwrap();
+        assert!(!log.refs_now().is_empty());
+    }
+
+    #[test]
+    fn batch_in_attested_queue_refuses_one_unsigned_submission() {
+        let p = attested_policy(1, &[], false);
+        let mut signed = sub_by(&[]);
+        sign(&mut signed, "alice", 1);
+        let unsigned = sub_by(&["alice"]);
+        let mut cg = graph_with("c1");
+        let mut log = OpLog::new();
+        let gates = BatchGates {
+            keyring: keyring_of(&[("alice", 1)]),
+            ..BatchGates::default()
+        };
+        let err =
+            land_batch_in_queue(&[&signed, &unsigned], &p, &gates, &mut cg, &mut log).unwrap_err();
+        assert!(
+            matches!(err, WorkError::ApprovalPolicyUnmet { .. }),
+            "{err}"
+        );
+        assert!(log.refs_now().is_empty());
+    }
+
     mod gate_props {
         use proptest::prelude::*;
 
@@ -1418,6 +1738,53 @@ impl Q {
                 let expect = distinct.len() >= p.effective_min_approvals();
                 prop_assert_eq!(p.check_approval(&sub_by(&rs)).is_ok(), expect);
             }
+
+            /// A8: with any evidence, the attested gate is at least as strict
+            /// as the plain gate, and equal to it when every approver is
+            /// attested.
+            #[test]
+            fn attested_gate_is_stricter_than_plain(
+                rs in names(), signed in names(), min in 0u32..5,
+                req in prop::collection::vec(prop::sample::select(vec!["alice", "lead", "agent-1"]), 0..3),
+                excl in any::<bool>(),
+            ) {
+                let plain = policy(min, &req, excl);
+                let mut att_p = plain.clone();
+                att_p.require_attested = true;
+                let mut sub = sub_by(&rs);
+                for r in &signed {
+                    sign(&mut sub, r, 1 + u8::try_from(r.len()).unwrap());
+                }
+                let ring = keyring_of(&[("agent-1", 8), ("alice", 6), ("bob", 4), ("carol", 6 + 100), ("lead", 5)]);
+                let att = att_p.attested_reviewers(&sub, &graph_with("c1"), &ring);
+                if att_p.check_approval_with(&sub, &att).is_ok() {
+                    prop_assert_eq!(plain.check_approval(&sub), Ok(()));
+                }
+            }
+
+            /// A9: attestations by keys the keyring does not trust for that
+            /// name never change the verdict.
+            #[test]
+            fn forged_attestations_change_nothing(
+                rs in names(), forged in names(), min in 0u32..5, excl in any::<bool>(),
+            ) {
+                let p = attested_policy(min, &[], excl);
+                let ring = keyring_of(&[("alice", 1), ("bob", 2)]);
+                let mut sub = sub_by(&rs);
+                let before = p.check_approval_with(
+                    &sub, &p.attested_reviewers(&sub, &graph_with("c1"), &ring));
+                for r in &forged {
+                    if sub.reviewers().contains(r) {
+                        // Signed with seed 99, which nobody trusts.
+                        let tips = vec![(ChangeId::new("c1"), CommitId::new("commit-1"))];
+                        let st = omoplata_identity::ApprovalStatement::new(&sub, &tips, r);
+                        sub.attest(signer(99).attest(&st));
+                    }
+                }
+                let after = p.check_approval_with(
+                    &sub, &p.attested_reviewers(&sub, &graph_with("c1"), &ring));
+                prop_assert_eq!(before, after);
+            }
         }
     }
 
@@ -1460,6 +1827,7 @@ pub fn priority_of(u: u32) -> u32 {
             line_edits,
             carried_values: 0,
             validated: None,
+            keyring: ReviewerKeyring::new(),
         }
     }
 
@@ -1570,6 +1938,7 @@ pub fn priority_of(u: u32) -> u32 {
             line_edits: vec![la, lb],
             carried_values: 0,
             validated: None,
+            keyring: ReviewerKeyring::new(),
         };
         assert!(land_pair(&gates).0.is_ok());
 
@@ -1580,6 +1949,7 @@ pub fn priority_of(u: u32) -> u32 {
             line_edits: vec![mk("sub-a", a).1, lc],
             carried_values: 0,
             validated: None,
+            keyring: ReviewerKeyring::new(),
         };
         // a edits line 1 and c edits line 4: still disjoint.
         assert!(land_pair(&gates).0.is_ok());
@@ -1589,6 +1959,7 @@ pub fn priority_of(u: u32) -> u32 {
             line_edits: vec![mk("sub-a", a).1, ld],
             carried_values: 0,
             validated: None,
+            keyring: ReviewerKeyring::new(),
         };
         let err = land_pair(&gates).0.unwrap_err();
         assert!(

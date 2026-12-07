@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 
+mod attest;
 mod exit;
 mod git_bridge;
 mod report;
@@ -340,6 +341,12 @@ enum Command {
         /// Reviewer identifier recorded on the approval.
         #[arg(long)]
         by: Option<String>,
+        /// Sign the approval with this secret key file (ADR-0018), binding it
+        /// to the submission's current content. Defaults to
+        /// `$OMO_SIGNING_KEY`. Queues created with `--attested` count only
+        /// signed approvals by keys the repository trusts for the reviewer.
+        #[arg(long, value_name = "PATH")]
+        sign_key: Option<PathBuf>,
         /// Repository directory (defaults to current directory).
         #[arg(long)]
         repo: Option<PathBuf>,
@@ -426,6 +433,17 @@ enum Command {
     Resolve {
         #[command(subcommand)]
         action: resolve::ResolveCommand,
+    },
+    /// Generate and inspect reviewer signing keys (ADR-0018).
+    Key {
+        #[command(subcommand)]
+        action: attest::KeyCommand,
+    },
+    /// Manage the reviewer keys this repository trusts for attested
+    /// approval (ADR-0018).
+    Reviewer {
+        #[command(subcommand)]
+        action: attest::ReviewerCommand,
     },
     /// Manage named landing queues and their policies (ADR-0009).
     Queue {
@@ -764,7 +782,7 @@ enum WorkspaceCommand {
 #[derive(Debug, clap::Args)]
 struct ApprovalPolicyArgs {
     /// Waive the approval requirement (e.g. a sandbox queue).
-    #[arg(long, conflicts_with_all = ["min_approvals", "reviewer", "exclude_author"])]
+    #[arg(long, conflicts_with_all = ["min_approvals", "reviewer", "exclude_author", "attested"])]
     no_approval: bool,
     /// How many distinct reviewers must approve before a submission lands.
     #[arg(long, value_name = "N", default_value_t = 1,
@@ -776,6 +794,11 @@ struct ApprovalPolicyArgs {
     /// Do not count the submission author's own approval.
     #[arg(long)]
     exclude_author: bool,
+    /// Count only attested approvals (ADR-0018): signed with
+    /// `omo approve --sign-key` by a key `omo reviewer add` trusts for the
+    /// reviewer, over the submission's current content.
+    #[arg(long)]
+    attested: bool,
 }
 
 /// `omo queue …` — named landing-queue subcommands (ADR-0009).
@@ -982,7 +1005,14 @@ fn run() -> anyhow::Result<i32> {
             pending,
             repo,
         } => cmd_submit(repo, id, title, changes, author, pending).map(|()| 0),
-        Command::Approve { id, by, repo } => cmd_approve(repo, id, by).map(|()| 0),
+        Command::Approve {
+            id,
+            by,
+            sign_key,
+            repo,
+        } => cmd_approve(repo, id, by, sign_key).map(|()| 0),
+        Command::Key { action } => attest::run_key(action),
+        Command::Reviewer { action } => attest::run_reviewer(action),
         Command::Land {
             ids,
             queue,
@@ -1515,8 +1545,14 @@ fn cmd_submit(
 /// and a queue's `--min-approvals` / `--reviewer` policy counts them at land
 /// time. Approving again as the same reviewer changes nothing. Runs under the
 /// repository lock so concurrent approvals are never lost.
-fn cmd_approve(repo: Option<PathBuf>, id: String, by: Option<String>) -> anyhow::Result<()> {
+fn cmd_approve(
+    repo: Option<PathBuf>,
+    id: String,
+    by: Option<String>,
+    sign_key: Option<PathBuf>,
+) -> anyhow::Result<()> {
     let repo = Repository::open(resolve(repo)?)?;
+    let key = attest::signing_key_for(sign_key)?;
     // Approvals accumulate, so load -> approve -> save is a read-modify-write:
     // hold the repository lock across it, or two concurrent reviewers each
     // save a record without the other's approval (ADR-0008).
@@ -1525,7 +1561,19 @@ fn cmd_approve(repo: Option<PathBuf>, id: String, by: Option<String>) -> anyhow:
     let mut sub = load_submission(&repo, &sub_id)?;
     let reviewer = by.unwrap_or_else(|| "reviewer".to_string());
     let new = sub.approve(&reviewer);
-    if new {
+    // Sign over the tips the submission's changes have right now: the
+    // attestation covers exactly this content (ADR-0018).
+    let signed = match &key {
+        Some(key) => {
+            let refs = OpLog::load(oplog_path(&repo))?.refs_now();
+            Some((
+                attest::sign(&mut sub, &reviewer, key, &refs),
+                key.public_key(),
+            ))
+        }
+        None => None,
+    };
+    if new || signed.as_ref().is_some_and(|(fresh, _)| *fresh) {
         save_submission(&repo, &sub)?;
     }
     let reviewers = sub.reviewers();
@@ -1537,14 +1585,21 @@ fn cmd_approve(repo: Option<PathBuf>, id: String, by: Option<String>) -> anyhow:
         if reviewers.len() == 1 { "" } else { "s" },
         reviewers.join(", ")
     );
+    if let Some((_, public)) = signed {
+        println!("attested by {reviewer} with {public}");
+    }
     Ok(())
 }
 
 /// The queue approval gate as a CLI error (ADR-0015). A submission nobody
 /// approved keeps the pre-ADR-0015 message; one short of the queue's threshold
 /// or named reviewers says what is missing.
-fn approval_gate(policy: &QueuePolicy, sub: &Submission) -> anyhow::Result<()> {
-    match policy.check_approval(sub) {
+fn approval_gate(
+    policy: &QueuePolicy,
+    sub: &Submission,
+    attested: &omoplata_work::AttestedReviewers,
+) -> anyhow::Result<()> {
+    match policy.check_approval_with(sub, attested) {
         Ok(()) => Ok(()),
         Err(omoplata_work::ApprovalShortfall::NotApproved) => anyhow::bail!(
             "submission {} is not approved (queue {})",
@@ -1661,9 +1716,14 @@ pub(crate) fn land_core(
         .collect::<anyhow::Result<_>>()?;
 
     // The approval gate needs no content — check it before paying for
-    // materialization and validation (the core re-checks it either way).
-    for sub in &subs {
-        approval_gate(&policy, sub)?;
+    // materialization and validation (the core re-checks it either way,
+    // against the tips as they stand after any workspace auto-snapshot).
+    {
+        let refs = OpLog::load(oplog_path(repo))?.refs_now();
+        for sub in &subs {
+            let attested = attest::evidence(repo, &policy, sub, &attest::tips_in(sub, &refs))?;
+            approval_gate(&policy, sub, &attested)?;
+        }
     }
 
     if let Ok(reg) = WorkspaceRegistry::load(WorkspaceRegistry::path_in(repo)) {
@@ -1751,6 +1811,7 @@ pub(crate) fn land_core(
     let single = QueueGates {
         carried_values: gates.carried_values,
         validated: gates.validated,
+        keyring: gates.keyring.clone(),
     };
     let results = OpLog::mutate_locked(repo, |op_log| {
         let mut out = Vec::with_capacity(subs.len());
@@ -2237,6 +2298,7 @@ fn cmd_backport(repo: Option<PathBuf>, id: String, to: String) -> anyhow::Result
     let gates = QueueGates {
         carried_values: batch.carried_values,
         validated: batch.validated,
+        keyring: batch.keyring,
     };
     if policy.validate.is_some() {
         match gates.validated {
@@ -2572,6 +2634,7 @@ fn observe_batch_gates(
             Some(cmd) => Some(run_dir_validator(cmd, &content_dir)?),
         };
         Ok(BatchGates {
+            keyring: omoplata_work::ReviewerKeyring::load_in(repo)?,
             manifests,
             // No line edits: the CLI lands through reconciliation, which is
             // the authority on content (ADR-0016 §4), so the quadratic
@@ -2708,6 +2771,7 @@ fn cmd_queue_add(
         min_approvals: approval.min_approvals,
         required_reviewers,
         exclude_author: approval.exclude_author,
+        require_attested: approval.attested,
         allow_carried,
     };
     QueueRegistry::mutate_locked(&repo, |reg| {
@@ -3046,9 +3110,19 @@ fn land_pushed(
     submission: &Submission,
     tips: &[(ChangeId, CommitId)],
 ) -> anyhow::Result<String> {
+    // A push may only move the refs of the submission's own changes, each at
+    // most once, and never a ref the authority owns.
+    attest::require_own_refs(submission, tips)?;
     let registry = QueueRegistry::load(QueueRegistry::path_in(repo))?;
     let policy = registry.resolve(queue)?;
-    approval_gate(&policy, submission)?;
+    // Attestations are checked against THIS repository's trusted keys and the
+    // pushed tips: the client's say-so about who approved counts for nothing
+    // on a queue that requires attestation (ADR-0018).
+    approval_gate(
+        &policy,
+        submission,
+        &attest::evidence(repo, &policy, submission, tips)?,
+    )?;
 
     // Record each change's tip so refs_now (used by the reconciliation and the
     // land) resolves the pushed content — otherwise a freshly pushed change is
@@ -3078,11 +3152,15 @@ fn land_pushed(
 
     let log = OpLog::load(oplog_path(repo))?;
     let refs = log.refs_now();
+    // Reconciliation reads change content from this snapshot, while the
+    // approval gate (attestations included) was checked against `tips`.
+    attest::require_unmoved(&refs, tips)?;
     let sub_tips = vec![(submission.id.clone(), oid_tips)];
     let batch = observe_batch_gates(repo, &registry, &refs, &policy.name, &sub_tips, &policy)?;
     let gates = QueueGates {
         carried_values: batch.carried_values,
         validated: batch.validated,
+        keyring: batch.keyring,
     };
     if policy.validate.is_some() {
         match gates.validated {
@@ -3181,7 +3259,7 @@ fn describe_approval(q: &QueuePolicy) -> String {
         return "waived".to_owned();
     }
     let min = q.effective_min_approvals();
-    if min == 1 && q.required_reviewers.is_empty() && !q.exclude_author {
+    if min == 1 && q.required_reviewers.is_empty() && !q.exclude_author && !q.require_attested {
         return "required".to_owned();
     }
     let mut out = format!("{min}");
@@ -3190,6 +3268,9 @@ fn describe_approval(q: &QueuePolicy) -> String {
     }
     if q.exclude_author {
         out.push_str(" not-author");
+    }
+    if q.require_attested {
+        out.push_str(" attested");
     }
     out
 }

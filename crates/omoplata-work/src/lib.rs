@@ -45,6 +45,7 @@
 
 mod autorebase;
 mod error;
+mod keyring;
 mod oplog;
 mod provenance;
 mod queue;
@@ -55,6 +56,7 @@ mod workspace;
 
 pub use autorebase::{ChangeHistory, RebaseEngine, RebaseOutcome, RebaseRecord, StackItem};
 pub use error::WorkError;
+pub use keyring::{AttestedReviewers, ReviewerKeyring};
 pub use oplog::{OpKind, OpLog, Operation};
 pub use provenance::{
     load_provenance, provenance_dir, save_provenance, value_key, ConflictProvenance,

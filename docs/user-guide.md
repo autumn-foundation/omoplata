@@ -292,6 +292,46 @@ must meet that queue's threshold. With only one approval missing a named
 reviewer, the error says `it still needs approval from sec-lead`. A queue
 registered without these flags keeps the single-approval rule.
 
+**Attested approvals (ADR-0018).** A name after `--by` is only a claim. A
+queue registered with `--attested` counts an approval only when the reviewer
+signed it with a key the repository trusts for them, over the submission's
+content as it is when it lands. Each reviewer makes a key once and gives the
+queue owner the public half:
+
+```console
+$ omo key generate --out ~/.omo/kara.key
+ed25519:3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29
+wrote secret key to /home/kara/.omo/kara.key; register the public key with `omo reviewer add <name> ed25519:3b6a…` on the landing authority
+
+$ omo reviewer add kara ed25519:3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29
+trusted ed25519:3b6a… for reviewer kara
+
+$ omo queue add release-3.0 --attested --min-approvals 2
+registered queue release-3.0 (approval=2 attested carried=refused validate=(none))
+```
+
+An approval without a signature is recorded but doesn't count there:
+
+```console
+$ omo approve sub-400 --by kara
+approved sub-400 (by kara; 1 approval: kara)
+$ omo land sub-400 --queue release-3.0
+error: submission sub-400 is not approved enough for queue release-3.0: it has 0 of 2 required approvals (1 approval is not attested by a trusted key)
+
+$ omo approve sub-400 --by kara --sign-key ~/.omo/kara.key
+already approved sub-400 (by kara; 1 approval: kara)
+attested by kara with ed25519:3b6a…
+```
+
+`$OMO_SIGNING_KEY` can stand in for `--sign-key`. The signature covers the
+submission id, its author, every change's tip commit and the reviewer's name,
+so an edit after review (including the auto-snapshot `omo land` takes of a
+drifted workspace) makes it stale: the approval stops counting until the
+reviewer signs again. A key trusted for one reviewer never counts for another,
+and the keyring (`.omoplata/reviewers.json`, `omo reviewer list/remove`) stays
+on the repository that holds it: `omo push` doesn't send it, so the remote
+checks signatures against its own keys.
+
 The backport story is the same change landing in a second queue — one change
 object, two landings, no cherry-pick identity fork. Each queue records its own
 public ref (`trunk` keeps the legacy `public/<change>` shape):
@@ -515,9 +555,10 @@ error: submission sub-pending is not approved (remote queue release-1)
 The remote **re-validates content against its own trunk**; it does not trust the
 client to have done so, so a push that would not build, collides on a definition
 already landed there, or carries conflict values into a strict queue is refused
-and mutates nothing. The one thing still taken on trust is approval
-*authenticity* — the remote honours the submission's recorded approval rather
-than re-deriving who approved it; attested approval is the next hardening.
+and mutates nothing. Approval *authenticity* is checked only by queues the
+remote registered with `--attested` (ADR-0018): there an approval counts only
+if it is signed over the pushed content by a key in the *remote's* reviewer
+keyring. Other queues honour the recorded approval as given.
 
 When two developers change the **same file**, git makes the second one rebase or
 rejects the push as a non-fast-forward. omoplata **merges** — and it does so
@@ -1299,7 +1340,8 @@ what is not yet the real thing:
   policy and transitions `Draft → Public` synchronously; there is no standing
   queue membership, `queued()` revset, or single-writer landing daemon
   (ADR-0008 Option C) yet. Approvals are counted per distinct reviewer
-  (ADR-0015) but not attested: a reviewer is a name the client asserts. Backport carries
+  (ADR-0015) and are attested only on `--attested` queues (ADR-0018); elsewhere
+  a reviewer is a name the client asserts. Signing keys are plain files. Backport carries
   approval across moved content under an I5 commutation certificate (a changed
   definition must match the source queue's landed history). Batch landing
   admits two edits to one definition only when they are line-disjoint (an
