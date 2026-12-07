@@ -9,7 +9,8 @@ authored on, recovered from the op log) and a **networked HTTP transport**
 `http://`). The transport now supports **optional bearer-token authentication**
 (`omo serve --token`; clients send it via `omo remote add --token` or the
 `OMO_TOKEN` env var); **TLS is terminated by a fronting proxy/tunnel** rather
-than built in. Remaining future work is attested approval; see Non-goals.
+than built in. Attested approval, the last item listed as future work, shipped
+in [ADR-0018](0018-attested-approvals.md).
 
 ## Context
 
@@ -141,7 +142,9 @@ git, mirroring how git interop itself began at `file://`, ADR-0005).
   remote honours the submission's recorded approval rather than re-deriving who
   approved it. A signed/attested approval (so the authority verifies the
   reviewer, not just the assertion) is the natural next hardening; the ADR-0009
-  certificate machinery is the primitive it builds on.
+  certificate machinery is the primitive it builds on. *(Shipped in
+  [ADR-0018](0018-attested-approvals.md): `--attested` queues count only
+  approvals signed over the pushed content by keys the authority trusts.)*
 - **Phase 3 — optimistic concurrent landing with kernel reconciliation
   (primitive shipped).** Many swarms push concurrently; the authority merges
   disjoint-definition work in a single transaction and carries genuine conflicts
@@ -211,6 +214,6 @@ git, mirroring how git interop itself began at `file://`, ADR-0005).
   plaintext HTTP is only meaningful behind such a terminator or on a trusted
   segment.
 - An ssh transport, and a git-compatible `push`/`receive-pack` path for interop.
-- Attested approval: the authority verifying *who* approved a submission, rather
-  than honouring the recorded approval (the standing Phase 2 limitation — the
-  landing gate is enforced, but approval authenticity is taken on trust).
+- ~~Attested approval~~: shipped in [ADR-0018](0018-attested-approvals.md) for
+  queues registered with `--attested`; other queues still honour the recorded
+  approval.

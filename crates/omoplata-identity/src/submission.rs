@@ -13,7 +13,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ChangeId, CommitId};
+use crate::{ApprovalAttestation, ChangeId, CommitId};
 
 /// A unique identifier for a review submission (§5.10).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -87,6 +87,12 @@ pub enum Approval {
         co_reviewers: Vec<String>,
         /// Carry-forward certificates for rebased changes in the submission.
         certificates: Vec<ApprovalCertificate>,
+        /// Signatures binding reviewers' approvals to the reviewed content
+        /// (ADR-0018). Omitted when empty, so unsigned submissions serialize
+        /// exactly as before. An attestation proves nothing until a landing
+        /// authority checks it against the keys it trusts.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attestations: Vec<ApprovalAttestation>,
     },
     /// Rejected during review.
     Rejected {
@@ -155,6 +161,7 @@ impl Submission {
                     reviewer,
                     co_reviewers: Vec::new(),
                     certificates: Vec::new(),
+                    attestations: Vec::new(),
                 };
                 true
             }
@@ -185,6 +192,35 @@ impl Submission {
                 out
             }
             Approval::Pending | Approval::Rejected { .. } => Vec::new(),
+        }
+    }
+
+    /// Attach a reviewer's signed attestation (ADR-0018).
+    ///
+    /// Only an approved submission holds attestations, and only for a reviewer
+    /// who is on record as approving: the attestation strengthens an approval,
+    /// it never creates one. An identical attestation is not stored twice.
+    /// Returns `true` if it was stored. The signature is *not* checked here;
+    /// the landing authority checks it against its own trusted keys.
+    pub fn attest(&mut self, attestation: ApprovalAttestation) -> bool {
+        if !self.reviewers().contains(&attestation.reviewer.as_str()) {
+            return false;
+        }
+        match &mut self.approval {
+            Approval::Approved { attestations, .. } if !attestations.contains(&attestation) => {
+                attestations.push(attestation);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Every attestation recorded on the approval (empty unless approved).
+    #[must_use]
+    pub fn attestations(&self) -> &[ApprovalAttestation] {
+        match &self.approval {
+            Approval::Approved { attestations, .. } => attestations,
+            Approval::Pending | Approval::Rejected { .. } => &[],
         }
     }
 
@@ -322,6 +358,54 @@ mod tests {
             "certificates":[]}}}"#;
         let s: Submission = serde_json::from_str(forged).unwrap();
         assert_eq!(s.reviewers(), vec!["alice", "bob"]);
+    }
+
+    fn attestation(reviewer: &str, seed: u8) -> ApprovalAttestation {
+        let s = sub();
+        let st = crate::ApprovalStatement::new(&s, &[], reviewer);
+        crate::SigningKey::from_seed([seed; 32]).attest(&st)
+    }
+
+    #[test]
+    fn attestations_need_a_recorded_approval() {
+        let mut s = sub();
+        assert!(
+            !s.attest(attestation("alice", 1)),
+            "pending: nothing to attest"
+        );
+        s.approve("alice");
+        assert!(!s.attest(attestation("bob", 2)), "bob never approved");
+        assert!(s.attest(attestation("alice", 1)));
+        assert!(!s.attest(attestation("alice", 1)), "stored once");
+        assert!(
+            s.attest(attestation("alice", 3)),
+            "a second key is a new attestation"
+        );
+        assert_eq!(s.attestations().len(), 2);
+    }
+
+    #[test]
+    fn unsigned_approval_serializes_without_attestations_and_round_trips_signed() {
+        let mut s = sub();
+        s.approve("alice");
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(!json.contains("attestations"), "{json}");
+        s.attest(attestation("alice", 1));
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains("attestations"), "{json}");
+        let back: Submission = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn rejection_drops_attestations() {
+        let mut s = sub();
+        s.approve("alice");
+        s.attest(attestation("alice", 1));
+        s.approval = Approval::Rejected {
+            reason: "no".to_owned(),
+        };
+        assert!(s.attestations().is_empty());
     }
 
     #[test]

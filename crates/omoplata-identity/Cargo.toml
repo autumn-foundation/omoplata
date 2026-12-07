@@ -10,9 +10,13 @@ repository.workspace = true
 thiserror = { workspace = true }
 serde = { workspace = true }
 sha2 = "0.10"
+# Attested approvals (ADR-0018): ed25519 signatures over the reviewed content,
+# and OS randomness for key generation.
+ed25519-dalek = "2"
+getrandom = "0.2"
+serde_json = { workspace = true }
 tree-sitter = "0.25"
 tree-sitter-rust = "0.24"
 
 [dev-dependencies]
-serde_json = { workspace = true }
 tempfile = "3"

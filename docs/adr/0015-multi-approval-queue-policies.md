@@ -103,5 +103,7 @@ The shipping gate is guarded by unit tests and proptests
   authority (`omo push`), the threshold counts names it is told about; it does
   not authenticate them. Attested approval (ADR-0010 non-goal) is what would
   make the threshold mean "N distinct *people*" across a trust boundary.
+  *(Shipped in [ADR-0018](0018-attested-approvals.md) as the opt-in
+  `--attested` queue policy.)*
 - There is no way to withdraw a single approval yet; a rejection (when a verb
   for it exists) resets the list, and the next `approve` starts fresh.

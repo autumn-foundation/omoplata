@@ -138,6 +138,31 @@ The shipping gate is guarded by unit tests and proptests in
 `crates/omoplata-work/src/queue.rs` and CLI tests in
 `crates/omoplata-cli/tests/approvals.rs`.
 
+`omoplata_attestation_model.rs` — verified as **`22 verified, 0 errors`**, with
+no `assume` / `admit` / `external_body`. It models the attested approval gate
+of ADR-0018: `AttestedReviewers::verify` (the reviewers witnessed by an
+attestation that is trusted for them and verifies), `ReviewerKeyring::add`, and
+`QueuePolicy::check_approval_with`. ed25519 itself is not modelled; each
+attestation carries the verdict of verifying it over the current statement.
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **A7** an attested pass with threshold N means N distinct, recorded, eligible reviewers, each witnessed by a trusted, verifying attestation | `a7_attested_sound` (+ `a7_nonvacuous`) | fully proven |
+| **A8** the attested gate implies the ADR-0015 gate, for any evidence | `a8_attested_implies_plain` | fully proven |
+| **A9** without `require_attested` the evidence is ignored | `a9_unattested_is_plain` | fully proven |
+| **A10** an untrusted or non-verifying attestation never changes the attested set or a verdict | `a10_forgery_inert`, `a10_forgery_cannot_change_verdict` | fully proven |
+| **A11** no evidence means refusal on an attested queue | `a11_no_evidence_refuses` | fully proven |
+| **A12** the keyring keeps one key per reviewer, so distinct attested reviewers used distinct keys | `a12_keyring_add_unique`, `a12_distinct_signers` | fully proven |
+| **A13** the executable attested gate computes exactly the spec gate | `check_approval_attested` (exec) | fully proven |
+
+Dropping the trust check from the witness, or the attestation clause from the
+executable named-reviewer check, each makes the module fail to verify. The
+shipping code is guarded by tests in `crates/omoplata-identity/src/attest.rs`,
+`crates/omoplata-work/src/keyring.rs`, `crates/omoplata-work/src/queue.rs`
+(including the `attested_gate_is_stricter_than_plain` and
+`forged_attestations_change_nothing` proptests) and
+`crates/omoplata-cli/tests/attested.rs`.
+
 `omoplata_batch_model.rs` — verified as **`17 verified, 0 errors`**, with no
 `assume` / `admit` / `external_body`. It models the Tier-0 batch collision
 check of `land_batch_in_queue` after ADR-0016 sharpened it from "changed the

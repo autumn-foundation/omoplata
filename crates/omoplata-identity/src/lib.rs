@@ -34,11 +34,16 @@
 //! I6 obligation is encoded as a `PROOF OBLIGATION (I6)` comment plus an
 //! executable unit test. No `unwrap`/`expect`/`panic` appears in non-test code.
 
+mod attest;
 mod change;
 mod definition;
 mod error;
 mod submission;
 
+pub use attest::{
+    ApprovalAttestation, ApprovalStatement, KeyError, PublicKey, SignatureHex, SigningKey,
+    APPROVAL_DOMAIN, PUBLIC_KEY_PREFIX, SECRET_KEY_PREFIX,
+};
 pub use change::{Change, ChangeGraph, ChangeId, CommitId, Phase};
 pub use definition::{
     extract_definitions, match_definitions, parses_cleanly, DefMatch, Definition, DefinitionGraph,

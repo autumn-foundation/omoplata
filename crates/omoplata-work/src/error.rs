@@ -86,6 +86,18 @@ pub enum WorkError {
         shortfall: String,
     },
 
+    /// [`ReviewerKeyring::add`](crate::ReviewerKeyring::add) was asked to
+    /// trust a key that already speaks for another reviewer (ADR-0018).
+    #[error(
+        "key {key} is already trusted for reviewer {reviewer:?}; one key speaks for one reviewer"
+    )]
+    KeyTrustedForOther {
+        /// The key.
+        key: String,
+        /// The reviewer it is already trusted for.
+        reviewer: String,
+    },
+
     /// [`add`](crate::QueueRegistry::add) was asked to register a queue whose
     /// name is already taken.
     #[error("a queue named {0:?} already exists")]
