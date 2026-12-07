@@ -248,9 +248,100 @@ pub(crate) fn require_unmoved(
     Ok(())
 }
 
+/// Ref namespaces the repository itself owns: queue heads, landings, remote
+/// tracking, the git bridge and resolutions. A pushed change id must not name
+/// one, because its tip is written to the ref of the same name.
+pub(crate) const RESERVED_REF_PREFIXES: &[&str] = &[
+    "public/",
+    "reconciled/",
+    "remotes/",
+    "git/",
+    "omo/",
+    "resolve/",
+    "refs/",
+];
+
+/// Refuse a push whose tips move anything but the submission's own change
+/// refs: every tip must name one of the submission's changes, at most once,
+/// and no change id may alias an authority-owned ref
+/// ([`RESERVED_REF_PREFIXES`]). Otherwise unreviewed content could reach a
+/// queue head around the approval gate, which checks only the submission.
+pub(crate) fn require_own_refs(
+    submission: &Submission,
+    tips: &[(ChangeId, CommitId)],
+) -> anyhow::Result<()> {
+    if let Some(cid) = submission.changes.iter().find(|c| {
+        RESERVED_REF_PREFIXES
+            .iter()
+            .any(|p| c.as_str().starts_with(p))
+    }) {
+        anyhow::bail!(
+            "push refused: change id {cid} is in a namespace the repository reserves \
+             ({})",
+            RESERVED_REF_PREFIXES.join(", ")
+        );
+    }
+    let mut seen: std::collections::BTreeSet<&ChangeId> = std::collections::BTreeSet::new();
+    for (cid, _) in tips {
+        if !submission.changes.contains(cid) {
+            anyhow::bail!(
+                "push refused: tip for {cid} is not a change of submission {}",
+                submission.id
+            );
+        }
+        if !seen.insert(cid) {
+            anyhow::bail!("push refused: change {cid} has more than one tip");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use omoplata_identity::SubmissionId;
+
+    fn sub(changes: &[&str]) -> Submission {
+        Submission::new(
+            SubmissionId::new("s"),
+            "t",
+            changes.iter().map(|c| ChangeId::new(*c)).collect(),
+            "a",
+        )
+    }
+
+    fn tip(c: &str) -> (ChangeId, CommitId) {
+        (ChangeId::new(c), CommitId::new("sha256:a"))
+    }
+
+    #[test]
+    fn own_refs_only() {
+        assert!(require_own_refs(&sub(&["ws/dev", "c1"]), &[tip("ws/dev"), tip("c1")]).is_ok());
+        let err = require_own_refs(&sub(&["c1"]), &[tip("c1"), tip("reconciled/trunk")])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a change of submission"), "{err}");
+        let err = require_own_refs(&sub(&["c1"]), &[tip("c1"), tip("c1")])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("more than one tip"), "{err}");
+    }
+
+    #[test]
+    fn change_ids_cannot_alias_reserved_refs() {
+        for name in [
+            "reconciled/release",
+            "public/c1",
+            "remotes/o/x",
+            "git/main",
+            "omo/trunk",
+        ] {
+            let err = require_own_refs(&sub(&[name]), &[tip(name)])
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("reserves"), "{name}: {err}");
+        }
+    }
 
     #[test]
     fn moved_or_missing_tip_is_refused() {
