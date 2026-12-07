@@ -35,76 +35,85 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
-/// If `remote` is an `http://host:port` URL, return `host:port`; else `None`
-/// (the caller falls back to the local-path transport). Any trailing path is
-/// rejected — the MVP serves a single repo at the root.
+/// If `remote` is a networked remote URL, return its base URL; else `None`
+/// (the caller falls back to the local-path transport).
+///
+/// `http://host:port` (an `omo serve` daemon) and `https://host[:port]/path`
+/// (a forge hosting the repository under a path, ADR-0017) are both accepted.
+/// The base keeps any path and drops a trailing `/`, so protocol paths are
+/// appended to it: `https://forge/omo/acme/app` + `/refs`.
 #[must_use]
-pub fn http_authority(remote: &str) -> Option<String> {
-    let rest = remote.strip_prefix("http://")?;
+pub fn remote_base(remote: &str) -> Option<String> {
+    let rest = remote
+        .strip_prefix("http://")
+        .or_else(|| remote.strip_prefix("https://"))?;
     let authority = rest.split('/').next().unwrap_or(rest);
-    if authority.is_empty() {
-        None
-    } else {
-        Some(authority.to_owned())
+    if authority.is_empty() || rest.contains(['?', '#', ' ']) {
+        return None;
     }
+    Some(remote.trim_end_matches('/').to_owned())
 }
 
-/// `GET path` against `authority` (`host:port`), optionally bearer-authenticated.
-pub fn get(authority: &str, path: &str, token: Option<&str>) -> anyhow::Result<HttpResponse> {
-    request(authority, "GET", path, &[], token)
+/// `GET path` against the remote at `base`, optionally bearer-authenticated.
+pub fn get(base: &str, path: &str, token: Option<&str>) -> anyhow::Result<HttpResponse> {
+    request(base, "GET", path, &[], token)
 }
 
-/// `POST path` with `body` against `authority`, optionally bearer-authenticated.
+/// `POST path` with `body` against the remote at `base`, optionally
+/// bearer-authenticated.
 pub fn post(
-    authority: &str,
+    base: &str,
     path: &str,
     body: &[u8],
     token: Option<&str>,
 ) -> anyhow::Result<HttpResponse> {
-    request(authority, "POST", path, body, token)
+    request(base, "POST", path, body, token)
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        // Statuses are protocol answers (404 = no such object), not errors.
+        .http_status_as_error(false)
+        .build()
+        .new_agent()
 }
 
 fn request(
-    authority: &str,
+    base: &str,
     method: &str,
     path: &str,
     body: &[u8],
     token: Option<&str>,
 ) -> anyhow::Result<HttpResponse> {
-    let mut stream =
-        TcpStream::connect(authority).with_context(|| format!("connecting to {authority}"))?;
-    let auth = match token {
-        Some(t) => format!("Authorization: Bearer {t}\r\n"),
-        None => String::new(),
-    };
-    let head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {authority}\r\n{auth}Content-Length: {}\r\n\
-         Connection: close\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(body)?;
-    stream.flush()?;
-
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw)?;
-    parse_response(&raw)
-}
-
-fn parse_response(raw: &[u8]) -> anyhow::Result<HttpResponse> {
-    let split =
-        find_header_end(raw).ok_or_else(|| anyhow!("malformed HTTP response (no header end)"))?;
-    let head = std::str::from_utf8(&raw[..split]).context("non-utf8 response head")?;
-    let status_line = head.lines().next().unwrap_or("");
-    // "HTTP/1.1 200 OK"
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| anyhow!("malformed status line: {status_line:?}"))?;
-    let body = raw[split + 4..].to_vec();
+    let url = format!("{base}{path}");
+    let agent = agent();
+    let auth = token.map(|t| format!("Bearer {t}"));
+    let response = if method == "POST" {
+        let mut req = agent.post(&url).header("Content-Type", "application/json");
+        if let Some(auth) = &auth {
+            req = req.header("Authorization", auth);
+        }
+        req.send(body)
+    } else {
+        let mut req = agent.get(&url);
+        if let Some(auth) = &auth {
+            req = req.header("Authorization", auth);
+        }
+        req.call()
+    }
+    .with_context(|| format!("{method} {url}"))?;
+    let status = response.status().as_u16();
+    let body = response
+        .into_body()
+        .with_config()
+        .limit(MAX_RESPONSE_BYTES)
+        .read_to_vec()
+        .with_context(|| format!("reading {method} {url} response"))?;
     Ok(HttpResponse { status, body })
 }
+
+/// Largest response body the client accepts (objects and ref lists).
+const MAX_RESPONSE_BYTES: u64 = 512 * 1024 * 1024;
 
 fn find_header_end(bytes: &[u8]) -> Option<usize> {
     bytes.windows(4).position(|w| w == b"\r\n\r\n")
@@ -137,41 +146,34 @@ pub struct PushResult {
 
 /// Fetch the server's queue-visible refs (`name -> commit`).
 pub fn fetch_refs(
-    authority: &str,
+    base: &str,
     token: Option<&str>,
 ) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
-    let resp = get(authority, "/refs", token)?;
+    let resp = get(base, "/refs", token)?;
     if resp.status != 200 {
-        anyhow::bail!("remote {authority}: GET /refs returned {}", resp.status);
+        anyhow::bail!("remote {base}: GET /refs returned {}", resp.status);
     }
     serde_json::from_slice(&resp.body).context("decoding /refs response")
 }
 
 /// Fetch one object's canonical bytes by id.
-pub fn fetch_object(authority: &str, id: &str, token: Option<&str>) -> anyhow::Result<Vec<u8>> {
-    let resp = get(authority, &format!("/object/{id}"), token)?;
+pub fn fetch_object(base: &str, id: &str, token: Option<&str>) -> anyhow::Result<Vec<u8>> {
+    let resp = get(base, &format!("/object/{id}"), token)?;
     if resp.status != 200 {
-        anyhow::bail!(
-            "remote {authority}: GET /object/{id} returned {}",
-            resp.status
-        );
+        anyhow::bail!("remote {base}: GET /object/{id} returned {}", resp.status);
     }
     Ok(resp.body)
 }
 
 /// Push a payload; returns the server's result (its land message, or an error).
-pub fn push(
-    authority: &str,
-    payload: &PushPayload,
-    token: Option<&str>,
-) -> anyhow::Result<PushResult> {
+pub fn push(base: &str, payload: &PushPayload, token: Option<&str>) -> anyhow::Result<PushResult> {
     let body = serde_json::to_vec(payload)?;
-    let resp = post(authority, "/push", &body, token)?;
+    let resp = post(base, "/push", &body, token)?;
     // The server encodes application-level refusals as `{ok:false}` with 200;
     // a non-200 is a transport/parse failure.
     if resp.status != 200 {
         anyhow::bail!(
-            "remote {authority}: POST /push returned {} ({})",
+            "remote {base}: POST /push returned {} ({})",
             resp.status,
             String::from_utf8_lossy(&resp.body).trim()
         );
@@ -230,22 +232,76 @@ fn handle(
             return write_response(stream, 401, b"", "Unauthorized");
         }
     }
-    match (method.as_str(), path.as_str()) {
-        ("GET", "/refs") => {
-            let refs = serve_refs(repo_path)?;
-            let body = serde_json::to_vec(&refs)?;
-            write_response(stream, 200, &body, "OK")
+    let reply = respond(repo_path, &method, &path, &body);
+    write_response(stream, reply.status, &reply.body, reply.reason())
+}
+
+/// A protocol reply: an HTTP status and body, independent of any socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reply {
+    /// HTTP status code.
+    pub status: u16,
+    /// Response body (JSON for `/refs` and `/push`, object bytes for
+    /// `/object/<id>`, empty or an error message otherwise).
+    pub body: Vec<u8>,
+}
+
+impl Reply {
+    fn new(status: u16, body: Vec<u8>) -> Self {
+        Self { status, body }
+    }
+
+    /// The reason phrase for [`Reply::status`].
+    #[must_use]
+    pub fn reason(&self) -> &'static str {
+        match self.status {
+            200 => "OK",
+            401 => "Unauthorized",
+            404 => "Not Found",
+            _ => "Error",
         }
+    }
+
+    /// The `Content-Type` a server should send with this reply.
+    #[must_use]
+    pub fn content_type(&self, path: &str) -> &'static str {
+        if self.status == 200 && path.starts_with("/object/") {
+            "application/octet-stream"
+        } else if self.status == 200 {
+            "application/json"
+        } else {
+            "text/plain; charset=utf-8"
+        }
+    }
+}
+
+/// Answer one sync-protocol request against the repository at `repo_path`.
+///
+/// This is the whole landing authority minus the socket and authentication:
+/// `omo serve` calls it after its bearer-token check, and a forge that hosts
+/// omoplata repositories calls it after its own access checks, with `path`
+/// relative to wherever it mounts the repository (`/refs`, `/object/<id>`,
+/// `/push`). A push lands through the repository's own queue policy under its
+/// lock, exactly as `omo push` to `omo serve` does.
+#[must_use]
+pub fn respond(repo_path: &std::path::Path, method: &str, path: &str, body: &[u8]) -> Reply {
+    match (method, path) {
+        ("GET", "/refs") => match serve_refs(repo_path)
+            .and_then(|refs| serde_json::to_vec(&refs).context("encoding refs"))
+        {
+            Ok(body) => Reply::new(200, body),
+            Err(e) => Reply::new(500, e.to_string().into_bytes()),
+        },
         ("GET", p) if p.starts_with("/object/") => {
             let id = &p["/object/".len()..];
             match serve_object(repo_path, id) {
-                Ok(Some(bytes)) => write_response(stream, 200, &bytes, "OK"),
-                Ok(None) => write_response(stream, 404, b"", "Not Found"),
-                Err(e) => write_response(stream, 500, e.to_string().as_bytes(), "Error"),
+                Ok(Some(bytes)) => Reply::new(200, bytes),
+                Ok(None) => Reply::new(404, Vec::new()),
+                Err(e) => Reply::new(500, e.to_string().into_bytes()),
             }
         }
         ("POST", "/push") => {
-            let result = match serde_json::from_slice::<PushPayload>(&body)
+            let result = match serde_json::from_slice::<PushPayload>(body)
                 .context("decoding push payload")
                 .and_then(|payload| crate::accept_push(repo_path, payload))
             {
@@ -255,10 +311,12 @@ fn handle(
                     message: e.to_string(),
                 },
             };
-            let body = serde_json::to_vec(&result)?;
-            write_response(stream, 200, &body, "OK")
+            match serde_json::to_vec(&result) {
+                Ok(body) => Reply::new(200, body),
+                Err(e) => Reply::new(500, e.to_string().into_bytes()),
+            }
         }
-        _ => write_response(stream, 404, b"", "Not Found"),
+        _ => Reply::new(404, Vec::new()),
     }
 }
 
@@ -398,4 +456,35 @@ pub fn from_hex(s: &str) -> anyhow::Result<Vec<u8>> {
 pub fn object_from_hex(hex: &str) -> anyhow::Result<Object> {
     let bytes = from_hex(hex)?;
     Object::deserialize(&bytes).map_err(|e| anyhow!("decoding object: {e}"))
+}
+
+#[cfg(test)]
+mod remote_base_tests {
+    use super::remote_base;
+
+    #[test]
+    fn accepts_http_daemons_and_https_forge_paths() {
+        assert_eq!(
+            remote_base("http://127.0.0.1:9000").as_deref(),
+            Some("http://127.0.0.1:9000")
+        );
+        assert_eq!(
+            remote_base("https://forge.example/omo/acme/app/").as_deref(),
+            Some("https://forge.example/omo/acme/app")
+        );
+        assert_eq!(
+            remote_base("https://forge.example:8443/omo/a/b").as_deref(),
+            Some("https://forge.example:8443/omo/a/b")
+        );
+    }
+
+    #[test]
+    fn rejects_paths_and_malformed_urls() {
+        assert_eq!(remote_base("../peer"), None);
+        assert_eq!(remote_base("/srv/repo"), None);
+        assert_eq!(remote_base("ftp://host/x"), None);
+        assert_eq!(remote_base("https://"), None);
+        assert_eq!(remote_base("https:///path"), None);
+        assert_eq!(remote_base("https://host/x?token=1"), None);
+    }
 }
