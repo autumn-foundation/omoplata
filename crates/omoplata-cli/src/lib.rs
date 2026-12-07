@@ -3165,6 +3165,9 @@ fn land_pushed(
 
     let log = OpLog::load(oplog_path(repo))?;
     let refs = log.refs_now();
+    // Reconciliation reads change content from this snapshot, while the
+    // approval gate (attestations included) was checked against `tips`.
+    attest::require_unmoved(&refs, tips)?;
     let sub_tips = vec![(submission.id.clone(), oid_tips)];
     let batch = observe_batch_gates(repo, &registry, &refs, &policy.name, &sub_tips, &policy)?;
     let gates = QueueGates {

@@ -229,3 +229,38 @@ pub(crate) fn evidence(
     }
     Ok(policy.attested_reviewers(sub, &cg, &keyring))
 }
+
+/// Refuse when `refs` no longer holds exactly the pushed `tips`: a concurrent
+/// push moved a change after this push's approval gate checked it, so
+/// reconciling from `refs` would land content the gate never saw.
+pub(crate) fn require_unmoved(
+    refs: &BTreeMap<String, CommitId>,
+    tips: &[(ChangeId, CommitId)],
+) -> anyhow::Result<()> {
+    for (cid, tip) in tips {
+        if refs.get(cid.as_str()) != Some(tip) {
+            anyhow::bail!(
+                "push refused: change {cid} was moved by a concurrent push after this one \
+                 was checked; push again"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moved_or_missing_tip_is_refused() {
+        let tips = vec![(ChangeId::new("c1"), CommitId::new("sha256:a"))];
+        let mut refs = BTreeMap::new();
+        assert!(require_unmoved(&refs, &tips).is_err(), "missing");
+        refs.insert("c1".to_owned(), CommitId::new("sha256:b"));
+        let err = require_unmoved(&refs, &tips).unwrap_err().to_string();
+        assert!(err.contains("moved by a concurrent push"), "{err}");
+        refs.insert("c1".to_owned(), CommitId::new("sha256:a"));
+        assert!(require_unmoved(&refs, &tips).is_ok());
+    }
+}
