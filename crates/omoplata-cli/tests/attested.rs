@@ -153,6 +153,23 @@ fn key_generate_writes_a_private_file_and_show_matches() {
     assert_ne!(String::from_utf8(other).unwrap().trim(), public);
 }
 
+#[cfg(unix)]
+#[test]
+fn forced_overwrite_of_a_readable_file_makes_it_private() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("shared.key");
+    std::fs::write(&path, "old").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    omo()
+        .args(["key", "generate", "--force", "--out"])
+        .arg(&path)
+        .assert()
+        .success();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+}
+
 #[test]
 fn reviewer_keyring_add_list_remove() {
     let dir = tempdir().unwrap();
@@ -458,4 +475,41 @@ fn backport_into_attested_queue_needs_a_signature() {
     trust(r, "alice", &public);
     approve_signed(r, "sub-1", "alice", &key).success();
     backport().success();
+}
+
+/// A push may only move its own changes' refs: a crafted payload that also
+/// carries a `reconciled/<queue>` tip (or a duplicate tip) is refused before
+/// any ref moves, so unreviewed content can't ride along with a valid
+/// approval.
+#[test]
+fn push_payload_with_foreign_tips_is_refused() {
+    let dir = tempdir().unwrap();
+    let r = dir.path();
+    init(r);
+    let refs_before = omoplata_cli::sync::respond(r, "GET", "/refs", b"").body;
+    let tip = "sha256:".to_owned() + &"ab".repeat(32);
+    for tips in [
+        serde_json::json!([["c1", tip], ["reconciled/trunk", tip]]),
+        serde_json::json!([["c1", tip], ["c1", tip]]),
+    ] {
+        let payload = serde_json::json!({
+            "queue": "trunk",
+            "submission": {
+                "id": "sub-1", "title": "t", "changes": ["c1"], "author": "a",
+                "approval": {"Approved": {"reviewer": "alice", "certificates": []}}
+            },
+            "tips": tips,
+            "objects": [],
+        });
+        let reply =
+            omoplata_cli::sync::respond(r, "POST", "/push", &serde_json::to_vec(&payload).unwrap());
+        let result: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(result["ok"], false, "{result}");
+        assert!(
+            result["message"].as_str().unwrap().contains("push refused"),
+            "{result}"
+        );
+    }
+    let refs_after = omoplata_cli::sync::respond(r, "GET", "/refs", b"").body;
+    assert_eq!(refs_before, refs_after);
 }

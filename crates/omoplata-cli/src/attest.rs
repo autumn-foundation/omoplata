@@ -154,6 +154,14 @@ fn write_secret(path: &Path, text: &str, force: bool) -> anyhow::Result<()> {
     let mut file = opts
         .open(path)
         .with_context(|| format!("could not create key file {}", path.display()))?;
+    // `mode` applies only to a newly created file: tighten an existing one
+    // (`--force`) before the secret is written into it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("could not restrict key file {}", path.display()))?;
+    }
     file.write_all(text.as_bytes())
         .with_context(|| format!("could not write key file {}", path.display()))?;
     Ok(())

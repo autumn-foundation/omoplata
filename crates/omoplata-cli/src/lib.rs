@@ -3110,6 +3110,22 @@ fn land_pushed(
     submission: &Submission,
     tips: &[(ChangeId, CommitId)],
 ) -> anyhow::Result<String> {
+    // A push may only move the refs of the submission's own changes, each at
+    // most once. Anything else (a `reconciled/<queue>` head, another change's
+    // ref) would let unreviewed content reach the landing around the approval
+    // gate, which checks only the submission's changes.
+    let mut seen: BTreeSet<&ChangeId> = BTreeSet::new();
+    for (cid, _) in tips {
+        if !submission.changes.contains(cid) {
+            anyhow::bail!(
+                "push refused: tip for {cid} is not a change of submission {}",
+                submission.id
+            );
+        }
+        if !seen.insert(cid) {
+            anyhow::bail!("push refused: change {cid} has more than one tip");
+        }
+    }
     let registry = QueueRegistry::load(QueueRegistry::path_in(repo))?;
     let policy = registry.resolve(queue)?;
     // Attestations are checked against THIS repository's trusted keys and the
