@@ -47,6 +47,12 @@ Or install the `omo` binary onto your `PATH`:
 cargo install --path crates/omoplata-cli
 ```
 
+Release builds use fat LTO and a single codegen unit, so a full build takes a
+minute or so longer than a dev build. To measure performance, run
+`bench/workload.sh` (whole commands against `target/release/omo`) or
+`cargo bench -p omoplata-sem -p omoplata-drivers` (criterion micro-benchmarks);
+see [ADR-0019](docs/adr/0019-release-build-profile.md).
+
 ## Command reference
 
 `omo --help` lists every subcommand; `omo --version` prints the version.

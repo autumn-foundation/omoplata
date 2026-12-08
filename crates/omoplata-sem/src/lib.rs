@@ -65,7 +65,7 @@ pub use embed::{Embedder, HashingEmbedder, DEFAULT_DIM};
 pub use error::SemError;
 #[cfg(feature = "fastembed")]
 pub use real::FastEmbedder;
-pub use vector::cosine;
+pub use vector::{cosine, cosine_with_norms, norm_sq};
 
 use std::path::{Path, PathBuf};
 
@@ -229,9 +229,13 @@ pub fn search<E: Embedder + ?Sized, T>(
 /// this function.
 pub fn find_duplicates<T>(corpus: &[Embedded<T>], threshold: f32) -> Vec<(usize, usize, f32)> {
     let mut pairs: Vec<(usize, usize, f32)> = Vec::new();
+    // Each vector's norm is computed once here rather than once per pair: the
+    // O(n²) loop below then does a single dot product per pair.
+    let norms: Vec<f32> = corpus.iter().map(|e| vector::norm_sq(&e.vector)).collect();
     for i in 0..corpus.len() {
         for j in (i + 1)..corpus.len() {
-            let score = cosine(&corpus[i].vector, &corpus[j].vector);
+            let score =
+                vector::cosine_with_norms(&corpus[i].vector, norms[i], &corpus[j].vector, norms[j]);
             if score >= threshold {
                 pairs.push((i, j, score));
             }
