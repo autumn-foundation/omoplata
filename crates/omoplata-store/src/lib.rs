@@ -3,21 +3,30 @@
 //! Per the design doc's §7 crate table, this crate owns the content-addressed
 //! **object store** and the **tree model** over it. [`Repository`] manages the
 //! `.omoplata/` control directory and reads and writes objects addressed by a
-//! hash-agile [`ObjectId`] (SHA-256 in v1). Objects are stored as loose files
-//! (see `docs/adr/0002-loose-object-store.md`).
+//! hash-agile [`ObjectId`] (SHA-256 in v1). Single writes go to loose files
+//! (`docs/adr/0002-loose-object-store.md`); batches go to packs, and
+//! [`Repository::repack`] folds both into one pack
+//! (`docs/adr/0024-packed-object-store.md`). Reads look in both.
 
 mod batch;
 mod lock;
 mod object;
+mod pack;
+mod repack;
 
 pub use batch::{barrier, BatchStats, ObjectBatch};
 pub use lock::{atomic_write, RepoLock};
 pub use object::{
     Blob, EntryKind, HashAlg, Object, ObjectError, ObjectId, ObjectKind, Tree, TreeEntry,
 };
+pub use pack::PackError;
+pub use repack::{roll_up_len, ObjectCounts, RepackStats, ROLL_UP_THRESHOLD};
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use pack::PackCache;
 
 /// Name of the control directory placed at the root of an omoplata repository.
 pub const CONTROL_DIR: &str = ".omoplata";
@@ -45,6 +54,17 @@ pub enum StoreError {
     /// A stored object's bytes do not hash to the id used to look it up.
     #[error("integrity check failed for object {0}")]
     Integrity(ObjectId),
+    /// A pack or pack index failed validation (ADR-0024).
+    #[error("corrupt pack {path}: {reason}")]
+    CorruptPack {
+        /// The index or pack file that was refused.
+        path: PathBuf,
+        /// What check failed.
+        reason: PackError,
+    },
+    /// Another process is repacking the store.
+    #[error("another process is repacking this repository")]
+    RepackBusy,
     /// An object could not be parsed.
     #[error(transparent)]
     Object(#[from] ObjectError),
@@ -64,10 +84,17 @@ fn io(path: impl AsRef<Path>) -> impl FnOnce(std::io::Error) -> StoreError {
     move |source| StoreError::Io { path, source }
 }
 
+/// Upper bound on lookup rounds while the pack directory keeps changing under
+/// a reader. Each extra round needs a concurrent publish or retire.
+const MAX_LOOKUP_ROUNDS: usize = 16;
+
 /// A handle to an omoplata repository rooted at `root`.
+///
+/// Clones share one in-memory view of the store's packs.
 #[derive(Debug, Clone)]
 pub struct Repository {
     root: PathBuf,
+    packs: Arc<PackCache>,
 }
 
 impl Repository {
@@ -97,11 +124,19 @@ impl Repository {
         if control.exists() {
             return Err(StoreError::AlreadyInitialized(root));
         }
-        fs::create_dir_all(control.join("objects")).map_err(io(control.join("objects")))?;
+        let pack_dir = control.join("objects").join(pack::PACK_DIR);
+        fs::create_dir_all(&pack_dir).map_err(io(&pack_dir))?;
         fs::create_dir_all(control.join("refs")).map_err(io(control.join("refs")))?;
         fs::write(control.join("config"), "[core]\nformat_version = 0\n")
             .map_err(io(control.join("config")))?;
-        Ok(Self { root })
+        Ok(Self::at(root))
+    }
+
+    fn at(root: PathBuf) -> Self {
+        Self {
+            root,
+            packs: Arc::new(PackCache::default()),
+        }
     }
 
     /// Open an existing omoplata repository rooted at `root`.
@@ -111,7 +146,7 @@ impl Repository {
     pub fn open(root: impl AsRef<Path>) -> Result<Self, StoreError> {
         let root = root.as_ref().to_path_buf();
         if root.join(CONTROL_DIR).is_dir() {
-            Ok(Self { root })
+            Ok(Self::at(root))
         } else {
             Err(StoreError::NotInitialized(root))
         }
@@ -182,49 +217,120 @@ impl Repository {
     fn object_path(&self, id: &ObjectId) -> PathBuf {
         let hex = id.hex();
         let (shard, rest) = hex.split_at(2);
-        self.control_dir()
-            .join("objects")
+        self.objects_dir()
             .join(id.alg().as_str())
             .join(shard)
             .join(rest)
     }
 
-    /// Write an object into the store, returning its content address.
+    fn objects_dir(&self) -> PathBuf {
+        self.control_dir().join("objects")
+    }
+
+    /// The pack directory, `.omoplata/objects/pack` (ADR-0024).
+    pub(crate) fn pack_dir(&self) -> PathBuf {
+        self.objects_dir().join(pack::PACK_DIR)
+    }
+
+    /// Write an object into the store as a loose file, returning its content
+    /// address.
     ///
-    /// Idempotent: an already-present object is left untouched. The write is
-    /// crash-atomic (staged to a temp file, `fsync`ed, and `rename`d into place,
-    /// then the directory `fsync`ed — see [`atomic_write`]) so readers never
-    /// observe a partial object and a crash cannot leave a torn one.
+    /// Idempotent: an already-present object (loose or packed) is left
+    /// untouched. The write is crash-atomic (staged to a temp file, `fsync`ed,
+    /// and `rename`d into place, then the directory `fsync`ed — see
+    /// [`atomic_write`]) so readers never observe a partial object and a crash
+    /// cannot leave a torn one. To write more than one object, use
+    /// [`batch`](Self::batch): it costs two files and two barriers in total.
     ///
     /// # Errors
     /// Returns [`StoreError::Io`] on any filesystem failure.
     pub fn write_object(&self, object: &Object) -> Result<ObjectId, StoreError> {
-        let id = object.id();
-        let hex = id.hex();
-        let (shard, rest) = hex.split_at(2);
-        let dir = self
-            .control_dir()
-            .join("objects")
-            .join(id.alg().as_str())
-            .join(shard);
-        let path = dir.join(rest);
-        if path.exists() {
+        let bytes = object.serialize();
+        let id = ObjectId::of_serialized(HashAlg::Sha256, &bytes);
+        if self.contains_known(&id)? {
             return Ok(id);
         }
+        let path = self.object_path(&id);
+        let dir = path
+            .parent()
+            .map_or_else(|| self.objects_dir(), Path::to_path_buf);
         fs::create_dir_all(&dir).map_err(io(&dir))?;
-        atomic_write(&path, &object.serialize())?;
+        atomic_write(&path, &bytes)?;
         Ok(id)
     }
 
-    /// Start an [`ObjectBatch`]: many object writes behind one durability
-    /// barrier (ADR-0012).
+    /// Start an [`ObjectBatch`]: many object writes published as one pack
+    /// behind one durability barrier (ADR-0012, ADR-0024).
     ///
     /// Use this instead of [`write_object`](Self::write_object) when writing
-    /// more than a handful of objects at once, such as a git import. Objects
-    /// become visible only when [`ObjectBatch::commit`] returns.
+    /// more than one object at once, such as a snapshot or a git import.
+    /// Objects become visible only when [`ObjectBatch::commit`] returns.
     #[must_use]
     pub fn batch(&self) -> ObjectBatch<'_> {
         ObjectBatch::new(self)
+    }
+
+    /// Whether `id` is in a pack this handle already knows or is a loose file.
+    /// Never rescans the pack directory, so a `false` may be stale; callers use
+    /// it only to skip redundant writes, where a stale `false` costs a
+    /// duplicate write and nothing else.
+    pub(crate) fn contains_known(&self, id: &ObjectId) -> Result<bool, StoreError> {
+        let packs = self.packs.packs(&self.pack_dir())?;
+        Ok(packs.iter().any(|p| p.index.find(id).is_some()) || self.object_path(id).exists())
+    }
+
+    /// Look `id` up the way every read does (K5): packs this handle knows,
+    /// then the loose file, then, if the pack directory changed since the last
+    /// scan, the same again. A miss is final only when a whole round saw an
+    /// unchanged set of packs, so an object a concurrent repack or unpack moved
+    /// between a pack and a loose file is still found. `from_pack` and
+    /// `from_loose` turn a hit into the caller's result.
+    fn lookup<T>(
+        &self,
+        id: &ObjectId,
+        mut from_pack: impl FnMut(&pack::Pack) -> Option<Result<T, StoreError>>,
+        mut from_loose: impl FnMut(&Path) -> Result<Option<T>, StoreError>,
+    ) -> Result<Option<T>, StoreError> {
+        let dir = self.pack_dir();
+        let path = self.object_path(id);
+        for _ in 0..MAX_LOOKUP_ROUNDS {
+            for p in self.packs.packs(&dir)? {
+                if let Some(hit) = from_pack(&p) {
+                    return hit.map(Some);
+                }
+            }
+            if let Some(hit) = from_loose(&path)? {
+                return Ok(Some(hit));
+            }
+            if !self.packs.rescan(&dir, false)? {
+                return Ok(None);
+            }
+        }
+        Ok(None)
+    }
+
+    /// The raw envelope bytes of `id`, if stored.
+    fn read_raw(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, StoreError> {
+        let dir = self.pack_dir();
+        self.lookup(
+            id,
+            |p| {
+                p.read(id).map(|r| {
+                    r.map_err(|source| StoreError::Io {
+                        path: dir.join(format!("{}.pack", p.stem)),
+                        source,
+                    })
+                })
+            },
+            |path| match fs::read(path) {
+                Ok(b) => Ok(Some(b)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(source) => Err(StoreError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                }),
+            },
+        )
     }
 
     /// Read and verify an object by its content address.
@@ -232,27 +338,39 @@ impl Repository {
     /// # Errors
     /// Returns [`StoreError::ObjectNotFound`] if absent, [`StoreError::Integrity`]
     /// if the stored bytes do not hash to `id`, [`StoreError::Object`] if the
-    /// bytes are malformed, or [`StoreError::Io`] on filesystem failure.
+    /// bytes are malformed, [`StoreError::CorruptPack`] if a pack index is
+    /// invalid, or [`StoreError::Io`] on filesystem failure.
     pub fn read_object(&self, id: &ObjectId) -> Result<Object, StoreError> {
-        let path = self.object_path(id);
-        let bytes = match fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(StoreError::ObjectNotFound(id.clone()));
-            }
-            Err(source) => return Err(StoreError::Io { path, source }),
-        };
-        let object = Object::deserialize(&bytes)?;
-        if &object.id_with(id.alg()) != id {
+        let bytes = self
+            .read_raw(id)?
+            .ok_or_else(|| StoreError::ObjectNotFound(id.clone()))?;
+        if ObjectId::of_serialized(id.alg(), &bytes) != *id {
             return Err(StoreError::Integrity(id.clone()));
         }
-        Ok(object)
+        Ok(Object::deserialize(&bytes)?)
     }
 
-    /// Whether an object with `id` is present.
+    /// Whether an object with `id` is present (packed or loose).
+    ///
+    /// A pack index that fails validation reads as absent here; use
+    /// [`read_object`](Self::read_object) or [`object_counts`](Self::object_counts)
+    /// to surface the error.
     #[must_use]
     pub fn has_object(&self, id: &ObjectId) -> bool {
-        self.object_path(id).exists()
+        self.lookup(
+            id,
+            |p| p.index.find(id).map(|_| Ok(())),
+            |path| Ok(path.exists().then_some(())),
+        )
+        .is_ok_and(|hit| hit.is_some())
+    }
+
+    /// Register a pack this process just published.
+    pub(crate) fn adopt_pack(&self, idx: &Path) -> Result<(), StoreError> {
+        if let Some(p) = pack::Pack::open(idx)? {
+            self.packs.add(p);
+        }
+        Ok(())
     }
 
     /// Convenience: store raw bytes as a blob and return its id.
@@ -342,6 +460,8 @@ mod tests {
             .join(shard)
             .join(rest);
         fs::write(&path, b"blob 5\0HELLO").unwrap();
+        // A fresh handle, so nothing is cached.
+        let repo = Repository::open(dir.path()).unwrap();
         assert!(matches!(
             repo.read_object(&id),
             Err(StoreError::Integrity(_))

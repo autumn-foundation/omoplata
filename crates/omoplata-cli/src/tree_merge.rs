@@ -23,7 +23,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use omoplata_drivers::{MergeInput, Verdict};
-use omoplata_store::{EntryKind, Object, ObjectId, Repository, Tree};
+use omoplata_store::{EntryKind, Object, ObjectBatch, ObjectId, Repository, Tree};
 
 /// Why a path could not be merged.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +98,16 @@ pub(crate) fn build(
     repo: &Repository,
     files: &BTreeMap<String, ObjectId>,
 ) -> anyhow::Result<ObjectId> {
+    let mut batch = repo.batch();
+    let id = build_into(&mut batch, files)?;
+    batch.commit()?;
+    Ok(id)
+}
+
+fn build_into(
+    batch: &mut ObjectBatch<'_>,
+    files: &BTreeMap<String, ObjectId>,
+) -> anyhow::Result<ObjectId> {
     let mut tree = Tree::new();
     let mut dirs: BTreeMap<&str, BTreeMap<String, ObjectId>> = BTreeMap::new();
     for (path, id) in files {
@@ -121,11 +131,11 @@ pub(crate) fn build(
         }
     }
     for (dir, inner) in &dirs {
-        let id = build(repo, inner)?;
+        let id = build_into(batch, inner)?;
         tree.insert(*dir, EntryKind::Tree, id)
             .map_err(|e| anyhow::anyhow!("invalid directory {dir:?}: {e}"))?;
     }
-    Ok(repo.write_object(&Object::Tree(tree))?)
+    Ok(batch.write(&Object::Tree(tree))?)
 }
 
 /// `(file, path under it)` for every file in `files` that another path uses

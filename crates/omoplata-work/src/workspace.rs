@@ -57,7 +57,9 @@
 use std::path::{Path, PathBuf};
 
 use omoplata_identity::{ChangeId, CommitId};
-use omoplata_store::{atomic_write, EntryKind, Object, ObjectId, Repository, Tree};
+use omoplata_store::{
+    atomic_write, Blob, EntryKind, Object, ObjectBatch, ObjectId, Repository, Tree,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::WorkError;
@@ -276,13 +278,18 @@ impl WorkspaceRegistry {
 /// [`WorkError::Io`] if the directory cannot be read or a file cannot be read,
 /// or [`WorkError::Store`] if an object cannot be written.
 pub fn snapshot(repo: &Repository, dir: &Path) -> Result<ObjectId, WorkError> {
-    let tree = snapshot_tree(repo, dir)?;
-    repo.write_object(&Object::Tree(tree)).map_err(Into::into)
+    // Every blob and tree of the snapshot goes into one pack, published (and
+    // made durable) at once when the batch commits (ADR-0024).
+    let mut batch = repo.batch();
+    let tree = snapshot_tree(&mut batch, dir)?;
+    let id = batch.write(&Object::Tree(tree))?;
+    batch.commit()?;
+    Ok(id)
 }
 
 /// Build (but do not persist as the root) the [`Tree`] for one directory level,
-/// writing all contained blobs and subtrees into the store.
-fn snapshot_tree(repo: &Repository, dir: &Path) -> Result<Tree, WorkError> {
+/// staging all contained blobs and subtrees in `batch`.
+fn snapshot_tree(batch: &mut ObjectBatch<'_>, dir: &Path) -> Result<Tree, WorkError> {
     let mut tree = Tree::new();
     let entries = std::fs::read_dir(dir).map_err(|source| WorkError::Io {
         path: dir.to_path_buf(),
@@ -307,8 +314,8 @@ fn snapshot_tree(repo: &Repository, dir: &Path) -> Result<Tree, WorkError> {
             source,
         })?;
         if file_type.is_dir() {
-            let subtree = snapshot_tree(repo, &path)?;
-            let id = repo.write_object(&Object::Tree(subtree))?;
+            let subtree = snapshot_tree(batch, &path)?;
+            let id = batch.write(&Object::Tree(subtree))?;
             tree.insert(name, EntryKind::Tree, id)
                 .map_err(|e| WorkError::Content(format!("invalid entry name {name:?}: {e}")))?;
         } else if file_type.is_file() {
@@ -316,7 +323,7 @@ fn snapshot_tree(repo: &Repository, dir: &Path) -> Result<Tree, WorkError> {
                 path: path.clone(),
                 source,
             })?;
-            let id = repo.write_blob(bytes)?;
+            let id = batch.write(&Object::Blob(Blob::new(bytes)))?;
             tree.insert(name, EntryKind::Blob, id)
                 .map_err(|e| WorkError::Content(format!("invalid entry name {name:?}: {e}")))?;
         }

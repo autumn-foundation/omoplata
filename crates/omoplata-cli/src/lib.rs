@@ -75,6 +75,19 @@ enum Command {
         #[arg(long)]
         repo: Option<PathBuf>,
     },
+    /// Fold loose objects and packs into one pack (ADR-0024).
+    ///
+    /// Also the migration for repositories written before packs existed.
+    /// Safe while other commands run. `--loose` does the reverse: it writes
+    /// every packed object back as a loose file, for an older `omo`.
+    Repack {
+        /// Write packed objects back out as loose files and remove the packs.
+        #[arg(long)]
+        loose: bool,
+        /// Repository directory (defaults to the current directory).
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
     /// Print a stored object by id (blob bytes, or a tree listing).
     #[command(alias = "cat-object")]
     Cat {
@@ -1012,6 +1025,7 @@ fn run() -> anyhow::Result<i32> {
         Command::Status { path } => cmd_status(path).map(|()| 0),
         Command::Hash { path, repo } => cmd_hash(repo, path).map(|()| 0),
         Command::Cat { id, repo } => cmd_cat(repo, id).map(|()| 0),
+        Command::Repack { loose, repo } => cmd_repack(repo, loose).map(|()| 0),
         Command::Diff { base, target } => cmd_diff(base, target).map(|()| 0),
         Command::Merge { base, left, right } => cmd_merge(base, left, right),
         Command::MergeFile {
@@ -3119,9 +3133,11 @@ fn pull_closure_http(
     local: &Repository,
     root: &ObjectId,
 ) -> anyhow::Result<usize> {
-    let mut written = 0usize;
     let mut stack = vec![root.clone()];
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Staged objects publish together as one pack once the closure is complete
+    // (ADR-0024), so a failed fetch never leaves a tree without its children.
+    let mut batch = local.batch();
     while let Some(id) = stack.pop() {
         if !seen.insert(id.to_string()) {
             continue;
@@ -3143,10 +3159,9 @@ fn pull_closure_http(
                 stack.push(entry.id.clone());
             }
         }
-        local.write_object(&obj)?;
-        written += 1;
+        batch.write(&obj)?;
     }
-    Ok(written)
+    Ok(batch.commit()?.published)
 }
 
 /// `omo push <remote> <id>` — land a local submission on a remote through the
@@ -3357,10 +3372,14 @@ fn land_pushed(
 /// policy. Called by the `omo serve` daemon; returns the land message.
 pub(crate) fn accept_push(repo_path: &Path, payload: sync::PushPayload) -> anyhow::Result<String> {
     let repo = Repository::open(repo_path)?;
+    // One pack for the whole pushed closure (ADR-0024): all of it becomes
+    // visible together, or none of it.
+    let mut batch = repo.batch();
     for (_id, hex) in &payload.objects {
         let obj = sync::object_from_hex(hex)?;
-        repo.write_object(&obj)?;
+        batch.write(&obj)?;
     }
+    batch.commit()?;
     let tips: Vec<(ChangeId, CommitId)> = payload
         .tips
         .iter()
@@ -3614,6 +3633,31 @@ fn cmd_hash(repo: Option<PathBuf>, path: PathBuf) -> anyhow::Result<()> {
 }
 
 /// `omo cat <id>` — print a stored blob's bytes or a tree's listing.
+fn cmd_repack(repo: Option<PathBuf>, loose: bool) -> anyhow::Result<()> {
+    let repo = Repository::open(resolve(repo)?)?;
+    if loose {
+        let stats = repo.unpack()?;
+        println!(
+            "unpacked {} object(s) from {} pack(s) into loose files",
+            stats.written, stats.packs_removed
+        );
+        return Ok(());
+    }
+    let before = repo.object_counts()?;
+    let stats = repo.repack()?;
+    match &stats.pack {
+        Some(pack) => println!(
+            "packed {} object(s) into {pack} (removed {} loose file(s), {} pack(s))",
+            stats.written, stats.loose_removed, stats.packs_removed
+        ),
+        None => println!(
+            "already packed: {} object(s) in {} pack(s), 0 loose",
+            before.packed, before.packs
+        ),
+    }
+    Ok(())
+}
+
 fn cmd_cat(repo: Option<PathBuf>, id: String) -> anyhow::Result<()> {
     let repo = Repository::open(resolve(repo)?)?;
     let oid: ObjectId = match id.parse() {

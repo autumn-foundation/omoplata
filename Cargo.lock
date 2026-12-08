@@ -1997,6 +1997,7 @@ name = "omoplata-store"
 version = "0.1.0"
 dependencies = [
  "fs4",
+ "proptest",
  "rustix",
  "sha2",
  "tempfile",

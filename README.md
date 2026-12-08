@@ -79,6 +79,7 @@ directory); `init`/`status` take a positional path.
 | `omo status [path]` | Show whether a directory is an initialized repository. | `omo status myrepo` |
 | `omo hash [--repo DIR] <path>` | Store a file as a blob and print its `sha256:` id (`-` reads stdin). | `omo hash README.md` |
 | `omo cat [--repo DIR] <id>` | Print a stored object: blob bytes, or a tree listing. | `omo cat sha256:…` |
+| `omo repack [--loose] [--repo DIR]` | Fold loose objects and packs into one pack (ADR-0024; also migrates a repository from before packs). `--loose` writes every packed object back as a loose file, for an older `omo`. | `omo repack` |
 
 ### Workspaces and Change Stacks (§5.9)
 
@@ -250,7 +251,11 @@ the definitive statement of what is *not* yet the real thing:
   to AletheiaDB are realized at the *schema* level here — by `omoplata-work`'s
   bi-temporal op log (§5.6) and `omoplata-sem`'s typed embeddings (§5.7) over
   the object store. The schema exists even though the named engine does not;
-  building that engine is out-of-scope-by-design (ADR-0002, R5).
+  building that engine is out-of-scope-by-design (ADR-0002, R5). Since
+  ADR-0024 the store is packed: batches write one pack plus a sorted index,
+  single writes stay loose files, and `omo repack` folds both into one pack.
+  Packs are neither compressed nor deltified, and unreachable objects are
+  never collected.
 
 **Since this section was first written, several items moved from "not yet" to
 shipped** — recorded here so the reductions stay honest:

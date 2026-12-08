@@ -772,6 +772,7 @@ the remaining two are deliberate omissions, not pending work:
 | `git init` | `omo init [path]` | Creates a `.omoplata/` control dir. |
 | `git hash-object -w` | `omo hash <path>` | Prints a `sha256:` object id (`-` reads stdin). |
 | `git cat-file -p` | `omo cat <id>` | Blob bytes, or a tree listing. |
+| `git repack -a -d` / `git gc` (packing only) | `omo repack` | Folds loose objects and packs into one pack (ADR-0024); `--loose` reverses it for an older `omo`. Unreachable objects are kept. |
 | `git diff` | `omo diff <base> <target>` | Unified-ish line diff. |
 | `git merge` | `omo merge <base> <left> <right>` | Three-way line merge; conflicts become values, exit non-zero. |
 | `git merge-file` | `omo merge-file <base> <left> <right>` | Tier-2 structural merge by extension, then kernel-checked (§6). |
@@ -1444,6 +1445,11 @@ what is not yet the real thing:
   (ADR-0013 §4); output with a line neither side wrote is downgraded.
 - **AletheiaDB is external-by-design.** The bi-temporal storage engine is an
   external system this build integrates against rather than reimplements.
+- **Packs are plain.** Batches (snapshots, imports, fetches, pushes) are stored
+  as packs (ADR-0024), but objects in a pack are neither compressed nor
+  deltified, and nothing collects unreachable objects. A repository written by
+  this `omo` needs `omo repack --loose` before an `omo` from before packs can
+  read it; the reverse needs nothing, since loose objects stay readable.
 
 ---
 
