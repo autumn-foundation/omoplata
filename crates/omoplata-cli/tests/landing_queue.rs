@@ -350,3 +350,27 @@ fn recovered_entry_reports_carried_values() {
         .stdout(predicate::str::contains("already landed"))
         .stdout(predicate::str::contains(r#""carried":1"#));
 }
+
+/// Review regression: a landed entry whose workspace directory was deleted
+/// is still recovered; the unreadable workspace does not stop the runner.
+#[test]
+fn deleted_workspace_does_not_block_recovery() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init(root);
+    submit(root, "a", "a.txt", "alpha\n", "sub-a");
+    submit(root, "b", "b.txt", "beta\n", "sub-b");
+    queue(root, &["enqueue", "sub-a", "sub-b"]).success();
+    omo()
+        .args(["land", "sub-a", "--repo"])
+        .arg(root)
+        .assert()
+        .success();
+    std::fs::remove_dir_all(root.join("wc-a")).unwrap();
+    queue(root, &["run"])
+        .code(0)
+        .stdout(predicate::str::contains(
+            "sub-a  landed: Submission sub-a was already landed",
+        ))
+        .stdout(predicate::str::contains("sub-b  landed"));
+}

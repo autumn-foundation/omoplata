@@ -219,7 +219,7 @@ fn run_entry(repo: &Repository, entry: &PendingEntry) -> anyhow::Result<EntryOut
     // not yet snapshotted has new work, so it goes through `land_core`,
     // which snapshots it, exactly as `omo land` would.
     let refs = OpLog::load(oplog_path(repo))?.refs_now();
-    if is_landed_at_tip(&refs, &sub, &entry.queue) && !has_unsnapshotted_work(repo, &sub, &refs)? {
+    if is_landed_at_tip(&refs, &sub, &entry.queue) && !has_unsnapshotted_work(repo, &sub, &refs) {
         return Ok(EntryOutcome::Landed {
             message: format!(
                 "Submission {} was already landed in queue {} at its current tip",
@@ -252,21 +252,29 @@ fn has_unsnapshotted_work(
     repo: &Repository,
     sub: &Submission,
     refs: &BTreeMap<String, omoplata_identity::CommitId>,
-) -> anyhow::Result<bool> {
+) -> bool {
     let Ok(reg) = WorkspaceRegistry::load(WorkspaceRegistry::path_in(repo)) else {
-        return Ok(false);
+        return false;
     };
     for change in &sub.changes {
         for ws in reg.workspaces() {
             if &ws.change == change || ws.name == change.as_str() {
-                let (dirty, _) = is_dirty(repo, &ws.working_dir, refs.get(change.as_str()))?;
-                if dirty {
-                    return Ok(true);
+                // A workspace that can't be read (deleted, unreadable) has no
+                // edits to snapshot; `land_core`'s auto-snapshot skips it the
+                // same way. It must not stop the runner and block the queue.
+                match is_dirty(repo, &ws.working_dir, refs.get(change.as_str())) {
+                    Ok((true, _)) => return true,
+                    Ok((false, _)) => {}
+                    Err(e) => eprintln!(
+                        "landing runner: skipping workspace {} ({}): {e}",
+                        ws.name,
+                        ws.working_dir.display()
+                    ),
                 }
             }
         }
     }
-    Ok(false)
+    false
 }
 
 /// The `queued(<queue>)` sets for every queue with waiting entries, for the
