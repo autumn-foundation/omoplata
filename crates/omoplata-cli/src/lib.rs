@@ -2055,21 +2055,46 @@ fn reconcile_core(
                 omoplata_work::materialize(repo, &oid, &content_dir)?;
                 let content = read_tree_files(&content_dir);
 
-                // The change's true base: the queue's landed state as of its
-                // first snapshot (its authoring time). Falls back to the current
-                // head for a change with no recorded commit. A backport names
-                // the *source* queue it was authored against instead, so the
-                // three-way is a cherry-pick onto the target head (#36).
+                // The change's true base (ADR-0023). A change already landed
+                // on this queue diffs from its own landed tip: that content is
+                // in the head now, so only the edit since is new. Otherwise it
+                // is the queue's landed state as of its first snapshot (its
+                // authoring time), or the current head for a change with no
+                // recorded commit. A backport names the *source* queue it was
+                // authored against instead, so the three-way is a cherry-pick
+                // onto the target head (#36).
                 let base_queue = base_queues.get(change_id).unwrap_or(&policy.name);
-                let base = match change_first_commit_seq(log, change_id) {
-                    Some(seq) => materialize_trunk(
-                        repo,
-                        registry,
-                        &log.refs_at(seq),
-                        base_queue,
-                        &scratch.join(format!("base-{change_seq}")),
-                    )?,
-                    None => acc.clone(),
+                let change_base_dir = scratch.join(format!("base-{change_seq}"));
+                let is_registered = |q: &str| registry.get(q).is_some();
+                let base = match omoplata_work::change_base(
+                    &refs_now,
+                    &policy.name,
+                    change_id,
+                    is_registered,
+                ) {
+                    omoplata_work::ChangeBase::PriorLanding(landed) => {
+                        let landed: ObjectId = landed.as_str().parse().map_err(|_| {
+                            anyhow::anyhow!(
+                                "change {change_id} landed tip {landed} is not a valid object id"
+                            )
+                        })?;
+                        std::fs::create_dir_all(&change_base_dir)
+                            .with_context(|| format!("creating {}", change_base_dir.display()))?;
+                        omoplata_work::materialize(repo, &landed, &change_base_dir)?;
+                        read_tree_files(&change_base_dir)
+                    }
+                    omoplata_work::ChangeBase::Authored => {
+                        match change_first_commit_seq(log, change_id) {
+                            Some(seq) => materialize_trunk(
+                                repo,
+                                registry,
+                                &log.refs_at(seq),
+                                base_queue,
+                                &change_base_dir,
+                            )?,
+                            None => acc.clone(),
+                        }
+                    }
                 };
                 change_seq += 1;
 
@@ -2080,12 +2105,13 @@ fn reconcile_core(
                     // side changed, the result is exactly that side (byte for
                     // byte — a resolution landing onto the head it resolved
                     // must not be re-rendered).
-                    if left == base_text || left == version.as_str() {
-                        acc.insert(path.clone(), version.clone());
-                        continue;
-                    }
-                    if version == base_text {
-                        continue;
+                    match omoplata_work::trivial_merge(base_text, left, version) {
+                        Some(omoplata_work::TrivialMerge::TakeChange) => {
+                            acc.insert(path.clone(), version.clone());
+                            continue;
+                        }
+                        Some(omoplata_work::TrivialMerge::KeepHead) => continue,
+                        None => {}
                     }
                     // Every merge that reaches the reconciled trunk passes the
                     // kernel's admission gate (I8): a driver proposal the

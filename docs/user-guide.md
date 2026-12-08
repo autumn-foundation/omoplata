@@ -666,6 +666,9 @@ the definitions they added are preserved rather than looking reverted. omoplata
 recovers your change's true base from the op log (`refs_at` at the change's first
 commit), so it works even though the store keeps no commit parents (ADR-0002).
 For simultaneous work the base is just the current head, and nothing changes.
+Once a change has landed on a queue, its next landing there diffs from its own
+landed tree instead (ADR-0023): a workspace can keep editing and re-landing its
+change, and only the edit since the last landing is merged.
 
 A remote is reached one of two ways. **Local-path** — a filesystem path (a shared
 mount or sibling clone), as above. **Networked** — an `http://` URL of an
