@@ -485,7 +485,13 @@ pub(crate) fn publish(done: &FinishedPack) -> Result<usize, StoreError> {
         return Err(e);
     }
     install(&done.idx_tmp, &done.idx)?;
-    crate::barrier(&[dir.as_path()])?;
+    // The pack directory may itself be new (a legacy repository's first pack),
+    // so its entry in `objects/` is synced too before anything can be retired.
+    let mut dirs = vec![dir.as_path()];
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        dirs.push(parent);
+    }
+    crate::barrier(&dirs)?;
     Ok(2)
 }
 
