@@ -8,6 +8,8 @@
 //! * literal ref names (`main`), bare;
 //! * `id:<hex>` literals for a specific commit;
 //! * the nullary functions `all()`, `heads()`, `draft()`, `public()`;
+//! * `landed(<queue>)` and `queued(<queue>)` (ADR-0009, ADR-0020), bare forms
+//!   meaning the implicit `trunk` queue;
 //! * the set operators `&` (intersection), `|` (union) and `~` (complement),
 //!   with parentheses.
 //!
@@ -49,6 +51,11 @@ pub enum RevExpr {
     /// means the implicit `trunk` queue). See ADR-0009: `landed(release-1.2) &
     /// ~landed(trunk)` is the "needs backporting to trunk" query.
     Landed(String),
+    /// Current tips of the changes of submissions waiting in a landing queue
+    /// (`queued(release-1.2)`; bare `queued()` means `trunk`). See ADR-0020:
+    /// `queued() & landed(release-1.2)` is "already on the release line and
+    /// waiting for trunk".
+    Queued(String),
 }
 
 /// The context a revset is evaluated against.
@@ -82,6 +89,10 @@ pub trait RevsetContext {
     /// otherwise — which is why implementations need the registered-queue
     /// name set.
     fn landed(&self, queue: &str) -> BTreeSet<CommitId>;
+
+    /// The current tips of every change of every submission waiting in the
+    /// persistent landing queue `queue` (ADR-0020).
+    fn queued(&self, queue: &str) -> BTreeSet<CommitId>;
 }
 
 /// A simple in-memory [`RevsetContext`] built from a ref map plus optional phase
@@ -95,6 +106,7 @@ pub struct MapContext {
     phases: std::collections::BTreeMap<CommitId, Phase>,
     extra: BTreeSet<CommitId>,
     queues: BTreeSet<String>,
+    queued: std::collections::BTreeMap<String, BTreeSet<CommitId>>,
 }
 
 impl MapContext {
@@ -106,7 +118,20 @@ impl MapContext {
             phases: std::collections::BTreeMap::new(),
             extra: BTreeSet::new(),
             queues: BTreeSet::new(),
+            queued: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// Record the commits waiting in landing queue `queue` (ADR-0020), the
+    /// answer to `queued(<queue>)`. They join the universe.
+    #[must_use]
+    pub fn with_queued(
+        mut self,
+        queue: impl Into<String>,
+        commits: impl IntoIterator<Item = CommitId>,
+    ) -> Self {
+        self.queued.entry(queue.into()).or_default().extend(commits);
+        self
     }
 
     /// Record the registered queue names (ADR-0009), used by
@@ -138,6 +163,9 @@ impl RevsetContext for MapContext {
         let mut set: BTreeSet<CommitId> = self.refs.values().cloned().collect();
         set.extend(self.phases.keys().cloned());
         set.extend(self.extra.iter().cloned());
+        for commits in self.queued.values() {
+            set.extend(commits.iter().cloned());
+        }
         set
     }
 
@@ -171,6 +199,10 @@ impl RevsetContext for MapContext {
             }
         }
         out
+    }
+
+    fn queued(&self, queue: &str) -> BTreeSet<CommitId> {
+        self.queued.get(queue).cloned().unwrap_or_default()
     }
 }
 
@@ -218,6 +250,7 @@ pub fn eval(expr: &RevExpr, ctx: &dyn RevsetContext) -> Result<BTreeSet<CommitId
         RevExpr::Draft => Ok(phase_filter(ctx, Phase::Draft)),
         RevExpr::Public => Ok(phase_filter(ctx, Phase::Public)),
         RevExpr::Landed(queue) => Ok(ctx.landed(queue)),
+        RevExpr::Queued(queue) => Ok(ctx.queued(queue)),
     }
 }
 
@@ -392,6 +425,10 @@ impl Parser {
                         // Bare landed() means the implicit trunk queue.
                         ("landed", arg) => {
                             Ok(RevExpr::Landed(arg.unwrap_or_else(|| "trunk".to_owned())))
+                        }
+                        // Bare queued() means the implicit trunk queue too.
+                        ("queued", arg) => {
+                            Ok(RevExpr::Queued(arg.unwrap_or_else(|| "trunk".to_owned())))
                         }
                         (other, Some(arg)) => Err(WorkError::Parse(format!(
                             "function '{other}' takes no argument (got '{arg}')"
@@ -606,5 +643,35 @@ mod landed_tests {
             query("landed(trunk)", &ctx).unwrap()
         );
         assert!(matches!(parse("draft(x)"), Err(WorkError::Parse(_))));
+    }
+
+    #[test]
+    fn queued_parses_with_and_without_queue() {
+        assert_eq!(parse("queued()").unwrap(), RevExpr::Queued("trunk".into()));
+        assert_eq!(
+            parse("queued(release-1.2)").unwrap(),
+            RevExpr::Queued("release-1.2".into())
+        );
+    }
+
+    #[test]
+    fn queued_composes_with_landed_and_joins_the_universe() {
+        let ctx = ctx()
+            .with_queued("trunk", [CommitId::new("c-a-12"), CommitId::new("c-q")])
+            .with_queued("release-1.2", [CommitId::new("c-b")]);
+        let q = query("queued()", &ctx).unwrap();
+        assert_eq!(q.len(), 2);
+        // A commit only in the queue is still part of all().
+        assert!(query("all()", &ctx)
+            .unwrap()
+            .contains(&CommitId::new("c-q")));
+        // Waiting for trunk and already on the release line.
+        let both = query("queued() & landed(release-1.2)", &ctx).unwrap();
+        assert_eq!(both, [CommitId::new("c-a-12")].into_iter().collect());
+        // Waiting nowhere: complement.
+        assert!(!query("~queued()", &ctx)
+            .unwrap()
+            .contains(&CommitId::new("c-q")));
+        assert!(query("queued(nope)", &ctx).unwrap().is_empty());
     }
 }

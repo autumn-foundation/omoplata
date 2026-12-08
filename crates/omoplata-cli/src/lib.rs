@@ -11,6 +11,7 @@ use clap::{Parser, Subcommand};
 mod attest;
 mod exit;
 mod git_bridge;
+mod landq;
 mod report;
 mod resolve;
 pub mod sync;
@@ -531,8 +532,9 @@ enum Command {
     /// Evaluate a revset expression over the current refs (§5.8).
     ///
     /// Prints the matching commit ids, one per line. Supports `a & b`, `a | b`,
-    /// `~a`, parentheses, `all()`, `heads()`, `draft()`, `public()`, bare ref
-    /// names, and `id:<hex>` literals.
+    /// `~a`, parentheses, `all()`, `heads()`, `draft()`, `public()`,
+    /// `landed(<queue>)`, `queued(<queue>)` (bare forms mean `trunk`), bare
+    /// ref names, and `id:<hex>` literals.
     Revset {
         /// The revset expression, e.g. `'main | feature'`.
         expr: String,
@@ -846,6 +848,71 @@ enum QueueCommand {
         #[arg(long)]
         repo: Option<PathBuf>,
     },
+    /// Put submissions in line to land (ADR-0020). They wait, visible to
+    /// `queued()`, until `omo queue run` reaches them; the queue's gates run
+    /// then, not now.
+    Enqueue {
+        /// Submission ID(s), landed in the order given.
+        #[arg(required = true)]
+        ids: Vec<String>,
+        /// Queue to land into (defaults to `trunk`).
+        #[arg(long, default_value = "trunk")]
+        queue: String,
+        /// Repository directory (defaults to the current directory).
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
+    /// Withdraw a waiting submission from a queue (ADR-0020).
+    Dequeue {
+        /// Submission ID.
+        id: String,
+        /// Queue it waits in (defaults to `trunk`).
+        #[arg(long, default_value = "trunk")]
+        queue: String,
+        /// Repository directory (defaults to the current directory).
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
+    /// List waiting submissions in landing order (ADR-0020).
+    Pending {
+        /// Only this queue (defaults to every queue).
+        #[arg(long)]
+        queue: Option<String>,
+        /// Also show what the runner recently landed or refused.
+        #[arg(long)]
+        history: bool,
+        /// Print JSON (`{"pending": [...], "processed": [...]}`).
+        #[arg(long)]
+        json: bool,
+        /// Repository directory (defaults to the current directory).
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
+    /// Run the repository's single landing runner (ADR-0020, ADR-0008
+    /// Option C): land waiting submissions oldest first, each through its
+    /// queue's full policy. A refused entry is recorded and skipped.
+    ///
+    /// Without `--watch` it drains and exits: 0 if everything landed clean,
+    /// 3 if it landed but carries conflict values, 1 if any entry was
+    /// refused, 2 if another runner is active or the runner failed. With
+    /// `--watch` it keeps polling until interrupted.
+    Run {
+        /// Only this queue (defaults to every queue).
+        #[arg(long)]
+        queue: Option<String>,
+        /// Keep running and land new entries as they arrive.
+        #[arg(long)]
+        watch: bool,
+        /// Poll interval for `--watch`, in milliseconds.
+        #[arg(long, default_value_t = 1000, value_name = "MS")]
+        interval_ms: u64,
+        /// Print each outcome as one JSON line.
+        #[arg(long)]
+        json: bool,
+        /// Repository directory (defaults to the current directory).
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
 }
 
 /// `omo remote …` — remote registry subcommands (ADR-0010).
@@ -1039,6 +1106,33 @@ fn run() -> anyhow::Result<i32> {
                 .map(|()| 0),
             QueueCommand::List { repo } => cmd_queue_list(repo).map(|()| 0),
             QueueCommand::Remove { name, repo } => cmd_queue_remove(repo, name).map(|()| 0),
+            QueueCommand::Enqueue { ids, queue, repo } => {
+                landq::cmd_enqueue(repo, &ids, &queue).map(|()| 0)
+            }
+            QueueCommand::Dequeue { id, queue, repo } => {
+                landq::cmd_dequeue(repo, &id, &queue).map(|()| 0)
+            }
+            QueueCommand::Pending {
+                queue,
+                history,
+                json,
+                repo,
+            } => landq::cmd_pending(repo, queue.as_deref(), history, json).map(|()| 0),
+            QueueCommand::Run {
+                queue,
+                watch,
+                interval_ms,
+                json,
+                repo,
+            } => landq::cmd_run(
+                repo,
+                &landq::RunOptions {
+                    queue,
+                    watch,
+                    interval: std::time::Duration::from_millis(interval_ms),
+                    json,
+                },
+            ),
         },
         Command::Remote { action } => match action {
             RemoteCommand::Add {
@@ -1292,7 +1386,7 @@ fn save_submission(repo: &Repository, sub: &Submission) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn load_submission(repo: &Repository, id: &SubmissionId) -> anyhow::Result<Submission> {
+pub(crate) fn load_submission(repo: &Repository, id: &SubmissionId) -> anyhow::Result<Submission> {
     let path = submission_path(repo, id);
     let bytes = std::fs::read(&path).with_context(|| format!("submission {} not found", id))?;
     let sub: Submission = serde_json::from_slice(&bytes)?;
@@ -3395,15 +3489,20 @@ fn cmd_revset(repo: Option<PathBuf>, expr: String) -> anyhow::Result<()> {
     // Registered queue names feed `landed()`'s ref-namespace disambiguation
     // (ADR-0009).
     let queues = QueueRegistry::load(QueueRegistry::path_in(&repo))?;
-    let ctx =
-        MapContext::new(log.refs_now()).with_queues(queues.queues().iter().map(|q| q.name.clone()));
+    let refs = log.refs_now();
+    let mut ctx =
+        MapContext::new(refs.clone()).with_queues(queues.queues().iter().map(|q| q.name.clone()));
+    // `queued(<queue>)` reads the persistent landing queue (ADR-0020).
+    for (name, tips) in landq::queued_sets(&repo, &refs)? {
+        ctx = ctx.with_queued(name, tips);
+    }
     for commit in omoplata_work::query(&expr, &ctx)? {
         println!("{commit}");
     }
     Ok(())
 }
 
-fn resolve(path: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+pub(crate) fn resolve(path: Option<PathBuf>) -> anyhow::Result<PathBuf> {
     match path {
         Some(p) => Ok(p),
         None => std::env::current_dir().context("could not determine current directory"),
