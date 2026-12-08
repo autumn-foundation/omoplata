@@ -1,4 +1,4 @@
-# ADR-0019: Release build profile and measured hot paths
+# ADR-0021: Release build profile and measured hot paths
 
 **Status:** accepted.
 

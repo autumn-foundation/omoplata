@@ -1,5 +1,5 @@
 //! Criterion benchmarks for the Tier-2 merge drivers and the kernel admission
-//! gate (ADR-0019), on a large real Rust file from this repository.
+//! gate (ADR-0021), on a large real Rust file from this repository.
 //!
 //! Left adds a definition at the top and right one at the bottom, so the merge
 //! is clean and exercises the full structural path plus certificate checking.

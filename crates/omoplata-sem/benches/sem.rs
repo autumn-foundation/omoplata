@@ -1,4 +1,4 @@
-//! Criterion benchmarks for the semantic layer's hot paths (ADR-0019).
+//! Criterion benchmarks for the semantic layer's hot paths (ADR-0021).
 //!
 //! `omo dup` is dominated by the O(n²) pairwise cosine in [`find_duplicates`]
 //! and by per-definition embedding; both are measured over this repository's

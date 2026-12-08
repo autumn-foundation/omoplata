@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end wall-clock benchmark of the `omo` binary on a fixed workload.
 #
-# Used to compare build profiles (see docs/adr/0019-release-build-profile.md):
+# Used to compare build profiles (see docs/adr/0021-release-build-profile.md):
 # each scenario runs RUNS times and the median wall time in milliseconds is
 # printed as `<scenario> <median_ms>`. Inputs are derived from this checkout
 # (its own Rust sources and git history), so no network is needed.

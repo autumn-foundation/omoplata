@@ -51,7 +51,7 @@ Release builds use fat LTO and a single codegen unit, so a full build takes a
 minute or so longer than a dev build. To measure performance, run
 `bench/workload.sh` (whole commands against `target/release/omo`) or
 `cargo bench -p omoplata-sem -p omoplata-drivers` (criterion micro-benchmarks);
-see [ADR-0019](docs/adr/0019-release-build-profile.md).
+see [ADR-0021](docs/adr/0021-release-build-profile.md).
 
 ## Command reference
 
