@@ -202,6 +202,26 @@ whatever order the stack is drained in. The shipping code is tested against
 them in `crates/omoplata-git/tests/push.rs`, which runs `git fsck --full
 --strict` on every remote it pushes to.
 
+`omoplata_landing_queue_model.rs` — verified as **`13 verified, 0 errors`**,
+with no `assume` / `admit` / `external_body`. It models the persistent landing
+queue (`LandingQueue`, ADR-0020): a monotonic seq counter, the pending entries,
+and the seqs that have left the queue (completed by the runner or withdrawn).
+Submissions and queue names are opaque ints.
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **Q1** enqueue, complete and dequeue keep pending seqs strictly increasing and below the counter | `q1_enqueue_preserves_wf`, `q1_complete_preserves_wf`, `q1_dequeue_preserves_wf` | fully proven |
+| **Q2** a submission waits in a given queue at most once; enqueue of a non-member keeps it so | part of `wf`; `q2_enqueue_refuses_member` | fully proven |
+| **Q3** the runner's head is the oldest entry its filter selects (FIFO) | `q3_head_is_oldest` | fully proven |
+| **Q4** a retired seq is never pending again after any later operation | `q4_retired_never_pending` | fully proven |
+| **Q5** a matching entry implies a head, and completing it shrinks the queue (a drain terminates) | `q5_head_exists`, `q5_complete_shrinks` | fully proven |
+| **Q6** the executable head computes exactly the spec head | `head_exec` (exec) | fully proven |
+
+The shipping code is guarded by unit tests and a proptest that replays
+arbitrary enqueue/dequeue/complete sequences against Q1-Q5 in
+`crates/omoplata-work/src/landing_tests.rs`, and by CLI tests (including an
+exclusive `--watch` runner) in `crates/omoplata-cli/tests/landing_queue.rs`.
+
 ## Running the proofs
 
 ```bash

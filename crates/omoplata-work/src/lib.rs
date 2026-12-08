@@ -46,6 +46,7 @@
 mod autorebase;
 mod error;
 mod keyring;
+mod landing;
 mod oplog;
 mod provenance;
 mod queue;
@@ -57,6 +58,10 @@ mod workspace;
 pub use autorebase::{ChangeHistory, RebaseEngine, RebaseOutcome, RebaseRecord, StackItem};
 pub use error::WorkError;
 pub use keyring::{AttestedReviewers, ReviewerKeyring};
+pub use landing::{
+    is_landed_at_tip, queued_tips, EntryOutcome, EntrySeq, LandingQueue, PendingEntry,
+    ProcessedEntry, HISTORY_LIMIT,
+};
 pub use oplog::{OpKind, OpLog, Operation};
 pub use provenance::{
     load_provenance, provenance_dir, save_provenance, value_key, ConflictProvenance,

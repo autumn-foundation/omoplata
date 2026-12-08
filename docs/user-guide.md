@@ -438,6 +438,57 @@ sha256:a786f9439cffed5e1751f357d78df193fb1a7a60d4814b09b7741a4d8c9a5e49
 
 — exactly one commit: `sub-beta`'s tip, since `sub-alpha` was just backported.
 
+### The persistent landing queue (ADR-0020)
+
+`omo land` lands now, in your process. When many agents finish work at once,
+put it **in line** instead and let one runner land it in arrival order:
+
+```console
+$ omo queue enqueue sub-a sub-b
+queued sub-a in trunk as #0 (position 1)
+queued sub-b in trunk as #1 (position 2)
+$ omo queue pending
+#0  trunk  sub-a
+#1  trunk  sub-b
+$ omo revset 'queued()'          # tips of everything waiting for trunk
+sha256:3f0c…
+sha256:9a12…
+$ omo queue run
+#0  trunk  sub-a  landed: Submission sub-a landed in queue trunk
+#1  trunk  sub-b  landed: Submission sub-b landed in queue trunk
+```
+
+Each entry lands through exactly the gates `omo land` applies (approval and
+attestation, the validator, the strict carried-conflict rule), evaluated when
+the runner reaches it, against the queue's landed state at that moment. A
+refused entry is recorded with its reason and the runner moves on, so one bad
+submission never blocks the line:
+
+```console
+$ omo queue run --queue strict-q
+#2  strict-q  sub-a  landed: Submission sub-a landed in queue strict-q
+#3  strict-q  sub-b  refused: queue strict-q refuses carried conflict values (1 after reconciling the landing); …
+#4  strict-q  sub-c  landed: Submission sub-c landed in queue strict-q
+$ echo $?
+1
+```
+
+Without `--watch`, `omo queue run` drains and exits 0 (all landed clean), 3
+(landed, but a queue head carries conflict values) or 1 (something was
+refused). `omo queue run --watch [--interval-ms 1000]` keeps running and lands
+new entries as they arrive: that is the repository's landing runner. Only one
+runner can be active per repository (a second exits 2 with "another landing
+runner is already draining"), and enqueues, revsets and even direct `omo land`
+keep working while it runs. Add `--json` for one JSON line per outcome.
+
+`omo queue dequeue <id> [--queue Q]` withdraws an entry; `omo queue pending
+--history` shows what the runner recently landed or refused. `queued(<queue>)`
+composes with the rest of the revset language, e.g. `queued() &
+landed(release-1.2)` is work already on the release line that is still waiting
+for trunk. If a runner dies after landing an entry but before recording it,
+the next run sees the entry already landed at its tip and records it without
+landing it twice.
+
 
 ### "Branching" today
 
@@ -707,7 +758,8 @@ the remaining two are deliberate omissions, not pending work:
 | `git show-ref` | `omo ref list` | Lists refs as `name commit` (`(no refs)` on stderr when empty). |
 | `git reflog` | `omo op log` | Bi-temporal op log, newest first (§6). |
 | *(no clean analog)* | `omo op undo` | True inverse of the last op; not just a pointer you read. |
-| `git rev-list` / set ops | `omo revset '<expr>'` | `a & b`, `a \| b`, `~a`, `all()`, `heads()`, `draft()`, `public()`. |
+| `git rev-list` / set ops | `omo revset '<expr>'` | `a & b`, `a \| b`, `~a`, `all()`, `heads()`, `draft()`, `public()`, `landed(q)`, `queued(q)`. |
+| *(GitHub merge queue)* | `omo queue enqueue <id>` + `omo queue run --watch` | Ordered landing by one runner through the queue's policy; refusals are recorded and skipped (ADR-0020). |
 | `git rebase` | `omo rebase <base> <mine> <onto>` | Never fails; overlaps carried as conflict values. |
 | *(rebase-as-recorded-value)* | `omo autorebase <base> <mine> <onto>` | Records the move on both time axes + change graph. |
 | `git fsck` (round-trip sense) | `omo git verify <git-dir>` | Runs the I9 round-trip gate over every object. |
@@ -1336,10 +1388,13 @@ what is not yet the real thing:
   change's tip. But there is still no `omo commit` (auto-snapshot replaces it) and
   no `omo branch` (branches are deliberately not a primary object, §5.9). See
   §3's "git verbs still missing".
-- **Landing is immediate, not a persistent queue.** `omo land` applies queue
-  policy and transitions `Draft → Public` synchronously; there is no standing
-  queue membership, `queued()` revset, or single-writer landing daemon
-  (ADR-0008 Option C) yet. Approvals are counted per distinct reviewer
+- **The landing queue is a file and a polling runner, not a socket daemon.**
+  `omo queue enqueue` + `omo queue run [--watch]` give standing membership,
+  arrival-order landing, one runner at a time and the `queued()` revset
+  (ADR-0020), but the runner lands one entry at a time (no Tier-0 batching
+  through the queue yet), polls rather than being notified, and `omo push` /
+  `omo serve` still land synchronously on the authority. `omo land` also still
+  lands immediately, without waiting its turn. Approvals are counted per distinct reviewer
   (ADR-0015) and are attested only on `--attested` queues (ADR-0018); elsewhere
   a reviewer is a name the client asserts. Signing keys are plain files. Backport carries
   approval across moved content under an I5 commutation certificate (a changed
