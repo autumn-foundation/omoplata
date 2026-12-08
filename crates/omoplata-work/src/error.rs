@@ -108,6 +108,28 @@ pub enum WorkError {
     #[error("unknown queue: {0:?}")]
     UnknownQueue(String),
 
+    /// A submission was enqueued into a landing queue it is already waiting
+    /// in (ADR-0019, Q2).
+    #[error("submission {submission} is already queued in {queue:?} (entry #{seq})")]
+    AlreadyQueued {
+        /// The submission.
+        submission: String,
+        /// The queue it is waiting in.
+        queue: String,
+        /// The existing entry's sequence number.
+        seq: u64,
+    },
+
+    /// A submission was withdrawn from a landing queue it is not waiting in
+    /// (ADR-0019).
+    #[error("submission {submission} is not queued in {queue:?}")]
+    NotQueued {
+        /// The submission.
+        submission: String,
+        /// The queue named.
+        queue: String,
+    },
+
     /// A remote with the requested name is already registered (ADR-0010).
     #[error("a remote named {0:?} already exists")]
     RemoteExists(String),

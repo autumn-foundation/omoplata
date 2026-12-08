@@ -25,6 +25,11 @@ pub const CONTROL_DIR: &str = ".omoplata";
 /// Name of the advisory lock file inside the control directory (ADR-0008).
 pub const LOCK_FILE: &str = "lock";
 
+/// Name of the landing-runner lock file inside the control directory
+/// (ADR-0019). Held for the runner's whole life so at most one runner drains
+/// the landing queue at a time.
+pub const RUNNER_LOCK_FILE: &str = "landing-runner.lock";
+
 /// Errors that can occur while operating on an omoplata store.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -154,6 +159,23 @@ impl Repository {
     /// a reason other than the lock being held.
     pub fn try_lock(&self) -> Result<Option<RepoLock>, StoreError> {
         RepoLock::try_acquire(self.lock_path())
+    }
+
+    /// Try to become the repository's **single landing runner** (ADR-0019,
+    /// ADR-0008 Option C) without blocking.
+    ///
+    /// This is a separate lock from [`lock`](Self::lock): the runner holds it
+    /// for its whole life while each landing still takes the repository lock
+    /// for its own critical section, so enqueues, reads, and direct `omo land`
+    /// calls keep working while a runner is up. Returns `Ok(None)` if another
+    /// runner holds it. Like every `flock`, it is released if the runner dies.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Io`] if the lock file cannot be opened, or locking fails
+    /// for a reason other than the lock being held.
+    pub fn try_lock_runner(&self) -> Result<Option<RepoLock>, StoreError> {
+        RepoLock::try_acquire(self.control_dir().join(RUNNER_LOCK_FILE))
     }
 
     /// Loose-object path for `id`: `.omoplata/objects/<alg>/<xx>/<rest>`.
