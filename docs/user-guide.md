@@ -21,7 +21,19 @@ binary — nothing here is hypothetical. Where output was trimmed, it is noted.
 
 ## 1. Install / build
 
-Build the release binary (it lands at `target/release/omo`):
+Prebuilt binaries of the latest `main` are on the rolling
+[`edge` prerelease](https://github.com/autumn-foundation/omoplata/releases/tag/edge)
+(Linux x86_64/arm64 static, macOS Intel/Apple silicon, Windows x86_64; ADR-0019).
+It is rebuilt on every push to `main`, so it is unstable by design:
+
+```sh
+# pick your target: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl,
+# x86_64-apple-darwin, aarch64-apple-darwin
+curl -fsSL https://github.com/autumn-foundation/omoplata/releases/download/edge/omo-aarch64-apple-darwin.tar.gz | tar xz
+./omo-aarch64-apple-darwin/omo --version
+```
+
+Or build from source. Build the release binary (it lands at `target/release/omo`):
 
 ```sh
 cargo build --release
