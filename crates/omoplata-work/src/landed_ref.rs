@@ -322,6 +322,15 @@ mod tests {
     }
 
     #[test]
+    fn landings_iterate_in_change_order_whatever_the_layout() {
+        // Overlay order must not depend on which refs were migrated: by ref
+        // name `public/trunk/ws/b` sorts before `public/ws/a`.
+        let r = refs(&[("public/ws/a", "a"), ("public/trunk/ws/b", "b")]);
+        let order: Vec<&str> = landed_on(&r, TRUNK, reg(&[])).into_keys().collect();
+        assert_eq!(order, ["ws/a", "ws/b"]);
+    }
+
+    #[test]
     fn trunk_lookup_never_returns_a_queue_ref() {
         let r = refs(&[("public/release/x", "c")]);
         assert!(find_landing(&r, TRUNK, &ChangeId::new("release/x"), reg(&["release"])).is_none());
