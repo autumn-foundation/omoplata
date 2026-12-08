@@ -157,26 +157,49 @@ fn sub(id: &str, changes: &[&str]) -> Submission {
 
 #[test]
 fn is_landed_at_tip_requires_every_change_at_its_tip() {
+    let none = |_: &str| false;
+    let rel_q = |q: &str| q == "release";
     let s = sub("s", &["ws/a", "ws/b"]);
     let r = refs(&[
         ("ws/a", "1"),
         ("ws/b", "2"),
-        ("public/ws/a", "1"),
-        ("public/ws/b", "2"),
+        ("public/trunk/ws/a", "1"),
+        ("public/trunk/ws/b", "2"),
     ]);
-    assert!(is_landed_at_tip(&r, &s, "trunk"));
-    assert!(!is_landed_at_tip(&r, &s, "release"));
+    assert!(is_landed_at_tip(&r, &s, "trunk", none));
+    assert!(!is_landed_at_tip(&r, &s, "release", none));
     // A change moved after landing: not landed at its current tip.
     let moved = refs(&[
         ("ws/a", "9"),
         ("ws/b", "2"),
-        ("public/ws/a", "1"),
-        ("public/ws/b", "2"),
+        ("public/trunk/ws/a", "1"),
+        ("public/trunk/ws/b", "2"),
     ]);
-    assert!(!is_landed_at_tip(&moved, &s, "trunk"));
+    assert!(!is_landed_at_tip(&moved, &s, "trunk", none));
     let rel = refs(&[("ws/a", "1"), ("public/release/ws/a", "1")]);
-    assert!(is_landed_at_tip(&rel, &sub("r", &["ws/a"]), "release"));
-    assert!(!is_landed_at_tip(&r, &sub("empty", &[]), "trunk"));
+    assert!(is_landed_at_tip(
+        &rel,
+        &sub("r", &["ws/a"]),
+        "release",
+        rel_q
+    ));
+    assert!(!is_landed_at_tip(&r, &sub("empty", &[]), "trunk", none));
+    // A landing recorded by a pre-ADR-0022 runner is recovered too, but only
+    // when the old-shape ref really is trunk's.
+    let legacy = refs(&[("ws/a", "1"), ("public/ws/a", "1")]);
+    assert!(is_landed_at_tip(
+        &legacy,
+        &sub("l", &["ws/a"]),
+        "trunk",
+        none
+    ));
+    let ws_queue = |q: &str| q == "ws";
+    assert!(!is_landed_at_tip(
+        &legacy,
+        &sub("l", &["ws/a"]),
+        "trunk",
+        ws_queue
+    ));
 }
 
 #[test]

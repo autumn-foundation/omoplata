@@ -221,6 +221,12 @@ trunk  approval=required carried=allowed validate=(none) [implicit]
 release-1.2  approval=required carried=refused validate=./regression.sh {}
 ```
 
+A queue name is one ref segment: no `/` or whitespace. If an older version
+of omo landed a trunk change inside the new queue's namespace (a change named
+`release-1.2/x`, written as `public/release-1.2/x`), `queue add` first moves
+that ref to `public/trunk/release-1.2/x` and prints the move, so the new queue
+starts with no landings (ADR-0022).
+
 Note the two postures: the implicit `trunk` queue is permissive about carried
 conflict values — the fleet keeps landing while a conflict awaits resolution —
 while registered queues default strict, which is what a release line wants.
@@ -346,7 +352,7 @@ checks signatures against its own keys.
 
 The backport story is the same change landing in a second queue — one change
 object, two landings, no cherry-pick identity fork. Each queue records its own
-public ref (`trunk` keeps the legacy `public/<change>` shape):
+public ref, `public/<queue>/<change>` (ADR-0022; trunk's is `public/trunk/<change>`):
 
 ```console
 $ omo land sub-207
@@ -354,7 +360,7 @@ landed submission sub-207: Submission sub-207 landed in queue trunk
 
 $ omo ref list | grep public
 public/release-1.2/ws/hotfix sha256:77b05c7c99fb814eeb77321f4e664bd350502e8a4d6e87fb7a745bd4a68d2151
-public/ws/hotfix sha256:77b05c7c99fb814eeb77321f4e664bd350502e8a4d6e87fb7a745bd4a68d2151
+public/trunk/ws/hotfix sha256:77b05c7c99fb814eeb77321f4e664bd350502e8a4d6e87fb7a745bd4a68d2151
 ```
 
 And a change that fails the queue's validator is refused in-band — nothing
@@ -922,7 +928,7 @@ trunk: seeded from HEAD (git 3cc9b85); start a workspace on it with `omo workspa
 
 Every git ref is now an omo ref under `git/` (see `omo ref list` and
 `omo op log`), and `trunk` is seeded: `reconciled/trunk` and the landed change
-`public/git-import` point at the imported tip. Pass `--trunk <branch>` to seed
+`public/trunk/git-import` point at the imported tip. Pass `--trunk <branch>` to seed
 from something other than `HEAD`. The git → omo id map is plain text in
 `.omoplata/git/map`, and `omo git id` (or `omo cat`) takes a git oid or prefix:
 

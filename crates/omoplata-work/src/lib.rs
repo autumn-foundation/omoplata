@@ -46,6 +46,7 @@
 mod autorebase;
 mod error;
 mod keyring;
+mod landed_ref;
 mod landing;
 mod oplog;
 mod provenance;
@@ -58,6 +59,11 @@ mod workspace;
 pub use autorebase::{ChangeHistory, RebaseEngine, RebaseOutcome, RebaseRecord, StackItem};
 pub use error::WorkError;
 pub use keyring::{AttestedReviewers, ReviewerKeyring};
+pub use landed_ref::{
+    find_landing, is_valid_queue_name, landed_on, legacy_refs_captured_by, legacy_trunk_ref,
+    migrate_captured_legacy_refs, parse_landed_ref, queue_ref, validate_queue_name, LandedRef,
+    Landing, RefLayout, MIGRATION_NOTE, PUBLIC_PREFIX, TRUNK,
+};
 pub use landing::{
     is_landed_at_tip, queued_tips, EntryOutcome, EntrySeq, LandingQueue, PendingEntry,
     ProcessedEntry, HISTORY_LIMIT,
@@ -67,9 +73,9 @@ pub use provenance::{
     load_provenance, provenance_dir, save_provenance, value_key, ConflictProvenance,
 };
 pub use queue::{
-    land_batch_in_queue, land_submission, land_submission_in_queue, line_edit, queue_ref,
-    rust_support, ApprovalShortfall, BatchGates, LandResult, QueueGates, QueuePolicy,
-    QueueRegistry, WHOLE_FILE_SUPPORT,
+    land_batch_in_queue, land_submission, land_submission_in_queue, line_edit, rust_support,
+    ApprovalShortfall, BatchGates, LandResult, QueueGates, QueuePolicy, QueueRegistry,
+    WHOLE_FILE_SUPPORT,
 };
 pub use remote::{copy_closure, Remote, RemoteRegistry};
 pub use revset::{eval, parse, query, MapContext, RevExpr, RevsetContext};

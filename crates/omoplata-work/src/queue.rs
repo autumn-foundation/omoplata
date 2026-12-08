@@ -22,8 +22,9 @@
 //! The queue named `trunk` always exists implicitly ([`QueuePolicy::trunk`]):
 //! permissive about carried conflict values (the fleet keeps landing; §5.4)
 //! and validator-free unless registered explicitly with a stricter policy.
-//! Landing into `trunk` writes the legacy `public/<change>` refs; every other
-//! queue lands at `public/<queue>/<change>`.
+//! Every queue, `trunk` included, lands at `public/<queue>/<change>`
+//! ([`queue_ref`], ADR-0022); trunk's pre-ADR-0022 `public/<change>` refs still
+//! load (see [`crate::landed_ref`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -38,6 +39,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::WorkError;
 use crate::keyring::{AttestedReviewers, ReviewerKeyring};
+use crate::landed_ref::{queue_ref, validate_queue_name, TRUNK};
 use crate::oplog::{OpKind, OpLog};
 
 /// The support token for a whole non-Rust (or unparseable) file that changed
@@ -445,8 +447,11 @@ impl QueueRegistry {
     ///
     /// # Errors
     ///
-    /// [`WorkError::QueueExists`] if a queue with the same name is registered.
+    /// [`WorkError::QueueExists`] if a queue with the same name is registered;
+    /// [`WorkError::InvalidQueueName`] if the name is not one ref segment
+    /// (ADR-0022).
     pub fn add(&mut self, policy: QueuePolicy) -> Result<&QueuePolicy, WorkError> {
+        validate_queue_name(&policy.name)?;
         if self.get(&policy.name).is_some() {
             return Err(WorkError::QueueExists(policy.name));
         }
@@ -583,7 +588,7 @@ pub fn land_submission(
         landed_changes.push(change_id.clone());
 
         // Append a ref operation representing the public landing of this change tip.
-        let ref_name = format!("public/{}", change_id.as_str());
+        let ref_name = queue_ref(TRUNK, change_id);
         let old_ref = op_log.refs_now().get(&ref_name).cloned();
         let tip = change_graph.tip(change_id).cloned();
 
@@ -611,8 +616,8 @@ pub fn land_submission(
 /// (ADR-0009): approval requirement, carried-conflict rule, and the P9
 /// validation verdict. Refused landings mutate nothing.
 ///
-/// Landing into `trunk` writes the legacy `public/<change>` refs; any other
-/// queue lands at `public/<queue>/<change>` — which is what lets the *same*
+/// Every queue lands at `public/<queue>/<change>` ([`queue_ref`], ADR-0022) —
+/// which is what lets the *same*
 /// change land in several queues (trunk + a release line) without forking its
 /// identity.
 ///
@@ -700,17 +705,6 @@ pub fn land_submission_in_queue(
             submission.id, policy.name
         ),
     })
-}
-
-/// The public ref a queue landing writes for a change: `public/<change>` for
-/// `trunk` (legacy shape), `public/<queue>/<change>` for every other queue.
-#[must_use]
-pub fn queue_ref(queue: &str, change: &ChangeId) -> String {
-    if queue == "trunk" {
-        format!("public/{}", change.as_str())
-    } else {
-        format!("public/{queue}/{}", change.as_str())
-    }
 }
 
 /// The observed facts for a **batch** landing (§5.10 Tier-0 batching):
@@ -1045,7 +1039,7 @@ mod tests {
     #[test]
     fn queue_landing_writes_per_queue_refs_trunk_keeps_legacy_shape() {
         let c1 = ChangeId::new("c1");
-        assert_eq!(queue_ref("trunk", &c1), "public/c1");
+        assert_eq!(queue_ref("trunk", &c1), "public/trunk/c1");
         assert_eq!(queue_ref("release-1.2", &c1), "public/release-1.2/c1");
 
         let queue = QueuePolicy {

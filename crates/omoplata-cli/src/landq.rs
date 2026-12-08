@@ -219,7 +219,10 @@ fn run_entry(repo: &Repository, entry: &PendingEntry) -> anyhow::Result<EntryOut
     // not yet snapshotted has new work, so it goes through `land_core`,
     // which snapshots it, exactly as `omo land` would.
     let refs = OpLog::load(oplog_path(repo))?.refs_now();
-    if is_landed_at_tip(&refs, &sub, &entry.queue) && !has_unsnapshotted_work(repo, &sub, &refs) {
+    let queues = QueueRegistry::load(QueueRegistry::path_in(repo))?;
+    if is_landed_at_tip(&refs, &sub, &entry.queue, |q| queues.get(q).is_some())
+        && !has_unsnapshotted_work(repo, &sub, &refs)
+    {
         return Ok(EntryOutcome::Landed {
             message: format!(
                 "Submission {} was already landed in queue {} at its current tip",

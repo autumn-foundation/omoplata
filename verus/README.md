@@ -222,6 +222,27 @@ arbitrary enqueue/dequeue/complete sequences against Q1-Q5 in
 `crates/omoplata-work/src/landing_tests.rs`, and by CLI tests (including an
 exclusive `--watch` runner) in `crates/omoplata-cli/tests/landing_queue.rs`.
 
+`omoplata_landed_ref_model.rs` — verified as **`13 verified, 0 errors`**,
+with no `assume` / `admit` / `external_body`. It models the landed-ref
+namespace (ADR-0022, issue #50): a ref name below `public/` is a sequence of
+opaque segments, `queue_ref(q, c)` is `[q] + c` for every queue (trunk
+included), and `parse` reads a ref back as `(queue, change, layout)` under a
+registry of queue names, with the pre-ADR-0022 trunk shape as the fallback.
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **N1** a queue's landing ref parses back to that queue and change | `n1_round_trip` | fully proven |
+| **N2** a trunk landing is trunk's whatever the change id and registry; a trunk change `<q>/x` is never `q`'s | `n2_trunk_landing_is_trunks`, `n2_queue_named_change_is_not_that_queues` | fully proven |
+| **N3** registering or removing other queues never changes a current-layout ref's owner | `n3_owner_stable`, `n3_registering_another_queue_steals_nothing` | fully proven |
+| **N4** `queue_ref` is injective in `(queue, change)` | `n4_queue_ref_injective` | fully proven |
+| **N5** an old trunk ref that cannot be a queue's reads as that trunk change | `n5_legacy_trunk_ref_reads_as_trunk` | fully proven |
+| **N6** after `omo queue add`'s migration, registering the queue preserves every owner and gives it no landing | `n6_registration_after_migration_preserves_owners`, `n6_new_queue_starts_empty` | fully proven |
+| **N7** a trunk lookup returns a ref that parses as that trunk change, never a queue's | `n7_found_ref_is_that_trunk_change`, `n7_lookup_never_returns_a_queue_ref` | fully proven |
+
+The shipping code (`crates/omoplata-work/src/landed_ref.rs`) is guarded by unit
+tests and proptests of N1-N4 and N6, and by CLI tests of the push path through
+`sync::respond` and of the migration in `crates/omoplata-cli/tests/hosted_remote.rs`.
+
 ## Running the proofs
 
 ```bash

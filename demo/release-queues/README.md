@@ -26,7 +26,7 @@ commands (needs `omo` built at `../../target/release/omo`).
 
 4. **Backports without cherry-picks.** The same change lands in `trunk` as a
    second landing of the *same identity*: one change object, two queues, two
-   refs (`public/ws/hotfix` and `public/release-1.2/ws/hotfix`) pointing at
+   refs (`public/trunk/ws/hotfix` and `public/release-1.2/ws/hotfix`) pointing at
    the same tip. No identity fork, no patch-replay drift.
 
 5. **A broken change never reaches the line.** `sub-208` fails the regression

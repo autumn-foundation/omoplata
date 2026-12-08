@@ -36,6 +36,7 @@ models=(
   "$here/omoplata_batch_model.rs"       # L1-L6 line-disjoint batch landing (ADR-0016)
   "$here/omoplata_push_model.rs"        # P1-P5 git push ref updates and pack connectivity
   "$here/omoplata_landing_queue_model.rs" # Q1-Q6 persistent landing queue (ADR-0020)
+  "$here/omoplata_landed_ref_model.rs"  # N1-N7 landed-ref namespace (ADR-0022)
 )
 echo "== verus $("$VERUS_BIN" --version 2>/dev/null | tr '\n' ' ')"
 echo "== z3   ${VERUS_Z3_PATH:-<bundled>}"
@@ -45,4 +46,4 @@ for model in "${models[@]}"; do
   # --verify-root: each model is a standalone file, not a crate.
   "$VERUS_BIN" "$model"
 done
-echo "verus: all theorems verified (I1b, I10; I5, I8; R1-R4; B1; G1-G5; T1-T3; M1-M2; C1-C5; A1-A13; L1-L6; P1-P5; Q1-Q6)"
+echo "verus: all theorems verified (I1b, I10; I5, I8; R1-R4; B1; G1-G5; T1-T3; M1-M2; C1-C5; A1-A13; L1-L6; P1-P5; Q1-Q6; N1-N7)"

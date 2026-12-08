@@ -153,7 +153,7 @@ fn push_and_fetch_against_a_repository_mounted_under_a_path() {
         .arg(hosted.path())
         .assert()
         .success()
-        .stdout(predicate::str::contains("public/ws/wd"));
+        .stdout(predicate::str::contains("public/trunk/ws/wd"));
 
     // Another client fetches the landed state through the same path.
     let other = tempdir().unwrap();
@@ -171,7 +171,7 @@ fn push_and_fetch_against_a_repository_mounted_under_a_path() {
         .arg(c)
         .assert()
         .success()
-        .stdout(predicate::str::contains("public/ws/wd"));
+        .stdout(predicate::str::contains("public/trunk/ws/wd"));
 
     // The forge's own auth applies: no token, no access.
     omo()
@@ -201,4 +201,109 @@ fn respond_answers_the_protocol_without_a_socket() {
     assert_eq!(bad_push.status, 200, "refusals travel as {{ok:false}}");
     let result: serde_json::Value = serde_json::from_slice(&bad_push.body).unwrap();
     assert_eq!(result["ok"], false);
+}
+
+fn hosted_omo(hosted: &Path, args: &[&str]) -> String {
+    let out = omo().args(args).arg("--repo").arg(hosted).output().unwrap();
+    assert!(out.status.success(), "{args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn ref_lines(hosted: &Path) -> Vec<(String, String)> {
+    hosted_omo(hosted, &["ref", "list"])
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .map(|(n, c)| (n.to_owned(), c.trim().to_owned()))
+        .collect()
+}
+
+/// Push `ws/wd` from a fresh client to the forge serving `hosted`.
+fn push_ws_wd(url: &str) -> tempfile::TempDir {
+    let client = tempdir().unwrap();
+    let b = client.path();
+    omo().arg("init").arg(b).assert().success();
+    omo()
+        .args(["remote", "add", "origin", url, "--token", TOKEN, "--repo"])
+        .arg(b)
+        .assert()
+        .success();
+    workspace_submit(b, "wd", &format!("{FOO}{BAR}"), "sub-b");
+    omo()
+        .args(["push", "origin", "sub-b", "--repo"])
+        .arg(b)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("landed in queue trunk"));
+    client
+}
+
+/// Issue #50: a change named `<queue>/x` pushed onto trunk through
+/// `sync::respond` must not count as a landing on `<queue>`. Here the queue is
+/// `ws` and the change is `ws/wd`; before ADR-0022 the trunk landing wrote
+/// `public/ws/wd`, which `landed(ws)` (and the base a `ws` landing reconciles
+/// from) read as a `ws` landing.
+#[test]
+fn trunk_push_of_a_queue_named_change_is_not_that_queues_landing() {
+    let hosted = tempdir().unwrap();
+    let h = hosted.path();
+    omo().arg("init").arg(h).assert().success();
+    hosted_omo(h, &["queue", "add", "ws"]);
+    let url = spawn_forge(h.to_owned());
+    let _client = push_ws_wd(&url);
+
+    let refs = ref_lines(h);
+    assert!(
+        refs.iter().any(|(n, _)| n == "public/trunk/ws/wd"),
+        "trunk lands under public/trunk/: {refs:?}"
+    );
+    assert!(
+        !refs.iter().any(|(n, _)| n == "public/ws/wd"),
+        "no ref in the ws queue's namespace: {refs:?}"
+    );
+    assert_eq!(hosted_omo(h, &["revset", "landed(ws)"]).trim(), "");
+    assert!(!hosted_omo(h, &["revset", "landed(trunk)"])
+        .trim()
+        .is_empty());
+}
+
+/// Existing repositories keep their trunk landings (ADR-0022): a pre-ADR-0022
+/// `public/<change>` ref still reads as trunk's, and registering a queue whose
+/// namespace it sits in moves it to `public/trunk/…` instead of handing it to
+/// the new queue.
+#[test]
+fn legacy_trunk_refs_load_and_move_when_a_queue_would_capture_them() {
+    let hosted = tempdir().unwrap();
+    let h = hosted.path();
+    omo().arg("init").arg(h).assert().success();
+    let url = spawn_forge(h.to_owned());
+    let _client = push_ws_wd(&url);
+    let tip = ref_lines(h)
+        .into_iter()
+        .find(|(n, _)| n == "public/trunk/ws/wd")
+        .map(|(_, c)| c)
+        .unwrap();
+    // A landing recorded by an older omo, in the old trunk shape.
+    hosted_omo(h, &["ref", "set", "public/ws/old", &tip]);
+    assert!(hosted_omo(h, &["revset", "landed(trunk)"]).contains(&tip));
+
+    // The served refs carry it as before.
+    let served = omoplata_cli::sync::respond(h, "GET", "/refs", b"");
+    let served: std::collections::BTreeMap<String, String> =
+        serde_json::from_slice(&served.body).unwrap();
+    assert!(served.contains_key("public/ws/old"), "{served:?}");
+
+    let out = hosted_omo(h, &["queue", "add", "ws"]);
+    assert!(
+        out.contains("moved trunk landing public/ws/old -> public/trunk/ws/old"),
+        "{out}"
+    );
+    let refs = ref_lines(h);
+    assert!(
+        refs.iter()
+            .any(|(n, c)| n == "public/trunk/ws/old" && *c == tip),
+        "{refs:?}"
+    );
+    assert!(!refs.iter().any(|(n, _)| n == "public/ws/old"), "{refs:?}");
+    assert_eq!(hosted_omo(h, &["revset", "landed(ws)"]).trim(), "");
+    assert!(hosted_omo(h, &["revset", "landed(trunk)"]).contains(&tip));
 }

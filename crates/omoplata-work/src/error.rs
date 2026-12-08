@@ -103,6 +103,11 @@ pub enum WorkError {
     #[error("a queue named {0:?} already exists")]
     QueueExists(String),
 
+    /// A queue name was not a single ref segment (ADR-0022): it was empty,
+    /// `.`/`..`, or contained `/`, `\\`, whitespace or a control character.
+    #[error("invalid queue name {0:?}: a queue name is one ref segment with no '/' or whitespace")]
+    InvalidQueueName(String),
+
     /// A queue name did not resolve to a registered queue (and was not the
     /// implicit `trunk`).
     #[error("unknown queue: {0:?}")]

@@ -1267,7 +1267,8 @@ fn cmd_workspace_add(
         Some(target) => {
             let refs = OpLog::load(oplog_path(&repo))?.refs_now();
             let reg = WorkspaceRegistry::load(WorkspaceRegistry::path_in(&repo))?;
-            let tip = resolve_start_target(&refs, &reg, target).with_context(|| {
+            let queues = QueueRegistry::load(QueueRegistry::path_in(&repo))?;
+            let tip = resolve_start_target(&refs, &reg, &queues, target).with_context(|| {
                 format!("cannot start from {target:?}: no queue head, ref, workspace, or landed change by that name")
             })?;
             let oid = tip.as_str().parse::<ObjectId>().map_err(|_| {
@@ -1327,12 +1328,13 @@ fn cmd_workspace_add(
 fn resolve_start_target(
     refs: &std::collections::BTreeMap<String, CommitId>,
     reg: &WorkspaceRegistry,
+    queues: &QueueRegistry,
     target: &str,
 ) -> Option<CommitId> {
     if let Some(tip) = refs.get(&format!("reconciled/{target}")) {
         return Some(tip.clone());
     }
-    resolve_switch_target(refs, reg, target).map(|(_, tip)| tip)
+    resolve_switch_target(refs, reg, queues, target).map(|(_, tip)| tip)
 }
 
 /// `omo workspace list` — print each workspace with its dir, change, and tip.
@@ -1436,9 +1438,11 @@ fn cmd_switch(
     let ws = resolve_workspace(&reg, workspace.as_deref())?.clone();
 
     let refs = OpLog::load(oplog_path(&repo))?.refs_now();
-    let (change_id, tip) = resolve_switch_target(&refs, &reg, &target).with_context(|| {
-        format!("cannot switch to {target:?}: no matching workspace, change, or landed ref")
-    })?;
+    let queues = QueueRegistry::load(QueueRegistry::path_in(&repo))?;
+    let (change_id, tip) =
+        resolve_switch_target(&refs, &reg, &queues, &target).with_context(|| {
+            format!("cannot switch to {target:?}: no matching workspace, change, or landed ref")
+        })?;
 
     // Never clobber un-snapshotted edits: they live only in the working copy
     // until `omo stack` records them onto the current change.
@@ -1473,11 +1477,13 @@ fn cmd_switch(
 /// Resolve an `omo switch` target to `(change id, tip commit)` against the live
 /// refs. Tries, first hit wins: an exact ref / change id; a registered workspace
 /// name (`agent-2` → its current change); the `ws/<name>` shorthand; and a
-/// change landed on trunk (`public/<name>`). Returns `None` if nothing matches
+/// change landed on trunk (`public/trunk/<name>`, or the pre-ADR-0022
+/// `public/<name>`). Returns `None` if nothing matches
 /// or the match has no tip yet (an empty change).
 fn resolve_switch_target(
     refs: &std::collections::BTreeMap<String, CommitId>,
     reg: &WorkspaceRegistry,
+    queues: &QueueRegistry,
     target: &str,
 ) -> Option<(ChangeId, CommitId)> {
     // Exact ref / change id (covers `ws/<name>` and a full `remotes/…` ref).
@@ -1495,15 +1501,21 @@ fn resolve_switch_target(
     if let Some(tip) = refs.get(&ws_ref) {
         return Some((ChangeId::new(ws_ref), tip.clone()));
     }
-    // A change landed on the local trunk.
-    let public_ref = omoplata_work::queue_ref("trunk", &ChangeId::new(target));
-    if let Some(tip) = refs.get(&public_ref) {
-        return Some((ChangeId::new(target), tip.clone()));
+    // A change landed on the local trunk: its ADR-0022 ref, or an old-shape
+    // ref only when that really is trunk's landing of `target`.
+    let change = ChangeId::new(target);
+    if let Some((_, tip)) = omoplata_work::find_landing(refs, omoplata_work::TRUNK, &change, |q| {
+        queues.get(q).is_some()
+    }) {
+        return Some((change, tip.clone()));
     }
     // Remote-tracking shorthand `<remote>/<change>` (ADR-0010): e.g.
-    // `origin/agent-2` or `origin/ws/agent-2` → a `remotes/origin/public/…` ref.
+    // `origin/agent-2` or `origin/ws/agent-2` → a `remotes/origin/public/…` ref
+    // (`public/trunk/…` since ADR-0022, `public/…` before it).
     if let Some((remote, rest)) = target.split_once('/') {
         for cand in [
+            format!("remotes/{remote}/public/trunk/{rest}"),
+            format!("remotes/{remote}/public/trunk/ws/{rest}"),
             format!("remotes/{remote}/public/{rest}"),
             format!("remotes/{remote}/public/ws/{rest}"),
             format!("remotes/{remote}/{rest}"),
@@ -1528,7 +1540,12 @@ fn change_id_of_ref(refname: &str) -> ChangeId {
             .split_once('/')
             .map_or(after_remotes, |(_, r)| r);
     }
-    let rest = rest.strip_prefix("public/").unwrap_or(rest);
+    let rest = rest.strip_prefix("public/").map_or(rest, |landed| {
+        landed
+            .strip_prefix("trunk/")
+            .filter(|c| !c.is_empty())
+            .unwrap_or(landed)
+    });
     ChangeId::new(rest)
 }
 
@@ -1723,8 +1740,8 @@ fn approval_gate(
 ///
 /// The observed gate facts go to [`land_submission_in_queue`], which applies
 /// policy and performs the `Draft -> Public` transition, writing
-/// `public/<change>` refs for `trunk` and `public/<queue>/<change>` for other
-/// queues — the same change may therefore land in several queues (the
+/// `public/<queue>/<change>` refs for every queue, `trunk` included (ADR-0022)
+/// — the same change may therefore land in several queues (the
 /// backport story) without forking its identity.
 fn cmd_land(
     repo: Option<PathBuf>,
@@ -2501,14 +2518,13 @@ fn commutation_witness(
         // `Ssrc`: the source queue's landed truth with this change's own ref
         // removed, so a definition that `current` shares with it can only have
         // come from an intervening landing (not from this change).
-        let exclude = omoplata_work::queue_ref(source_queue, change);
         let ssrc = materialize_queue_base(
             repo,
             registry,
             refs,
             source_queue,
             &scratch.join("ssrc"),
-            Some(&exclude),
+            Some(change.as_str()),
         )?;
 
         let mut files: BTreeSet<&String> = BTreeSet::new();
@@ -2611,18 +2627,21 @@ fn materialize_commit_map(
 }
 
 /// Find the queue (and landed tip) a change is already landed in, if any:
-/// `trunk`'s legacy `public/<change>` ref first, then each registered queue's
-/// `public/<queue>/<change>`.
+/// `trunk` first (its current ref, then a pre-ADR-0022 one that really is
+/// trunk's), then each registered queue.
 fn find_landed(
     refs: &std::collections::BTreeMap<String, CommitId>,
     registry: &QueueRegistry,
     change: &ChangeId,
 ) -> Option<(String, CommitId)> {
-    if let Some(tip) = refs.get(&omoplata_work::queue_ref("trunk", change)) {
-        return Some(("trunk".to_owned(), tip.clone()));
+    let registered = |q: &str| registry.get(q).is_some();
+    if let Some((_, tip)) =
+        omoplata_work::find_landing(refs, omoplata_work::TRUNK, change, registered)
+    {
+        return Some((omoplata_work::TRUNK.to_owned(), tip.clone()));
     }
     for q in registry.queues() {
-        if let Some(tip) = refs.get(&omoplata_work::queue_ref(&q.name, change)) {
+        if let Some((_, tip)) = omoplata_work::find_landing(refs, &q.name, change, registered) {
             return Some((q.name.clone(), tip.clone()));
         }
     }
@@ -2752,34 +2771,28 @@ fn whole_file_support() -> BTreeSet<String> {
 /// Materialize the target queue's currently-landed content into `into` and
 /// return it as `tree-relative path -> content` (ADR-0009 base for support).
 ///
-/// A `public/…` ref belongs to a non-trunk queue iff its first segment names a
-/// registered queue (the same disambiguation `landed()` uses); refs owned by
-/// `queue` are overlaid in ref-name order.
+/// The landings that count are [`omoplata_work::landed_on`]'s (ADR-0022): every
+/// queue's `public/<queue>/<change>` refs plus, for `trunk`, the pre-ADR-0022
+/// `public/<change>` refs that cannot be another queue's; they are overlaid in
+/// change-id order. `exclude_change` drops one change's landing, so callers can
+/// recover the *rest* of the queue as a base (backport uses it to find a
+/// change's own authored support).
 fn materialize_queue_base(
     repo: &Repository,
     registry: &QueueRegistry,
     refs: &std::collections::BTreeMap<String, CommitId>,
     queue: &str,
     into: &Path,
-    exclude: Option<&str>,
+    exclude_change: Option<&str>,
 ) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
     let mut base: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-    for (name, commit) in refs {
-        if exclude == Some(name.as_str()) {
-            continue; // a change's own landed ref, so callers can recover the
-                      // *rest* of the queue as a base (used by backport to find
-                      // a change's own authored support).
-        }
-        let Some(rest) = name.strip_prefix("public/") else {
-            continue;
-        };
-        let owner = match rest.split_once('/') {
-            Some((first, _)) if registry.get(first).is_some() => first,
-            _ => "trunk",
-        };
-        if owner != queue {
-            continue;
-        }
+    // Overlay in change-id order (`landed_on` is keyed by change), whatever
+    // each ref's layout, so a mix of old and new refs overlays as before.
+    let landings = omoplata_work::landed_on(refs, queue, |q| registry.get(q).is_some())
+        .into_iter()
+        .filter(|(change, _)| exclude_change != Some(*change))
+        .map(|(_, l)| (l.ref_name, l.tip));
+    for (name, commit) in landings {
         let Ok(oid) = commit.as_str().parse::<ObjectId>() else {
             continue;
         };
@@ -2868,10 +2881,31 @@ fn cmd_queue_add(
         require_attested: approval.attested,
         allow_carried,
     };
-    QueueRegistry::mutate_locked(&repo, |reg| {
+    // One critical section for both files: the old-shape trunk refs in the new
+    // queue's namespace move to `public/trunk/…` before the queue exists, so
+    // registering it hands it no landing it never reviewed (ADR-0022, N6). The
+    // op log is saved first; a crash before the registry write leaves trunk's
+    // landings where trunk still owns them.
+    let moved = {
+        let _guard = repo.lock()?;
+        let reg_path = QueueRegistry::path_in(&repo);
+        let mut reg = QueueRegistry::load(&reg_path)?;
+        let registered = reg.clone();
         reg.add(policy.clone())?;
-        Ok(())
-    })?;
+        let log_path = oplog_path(&repo);
+        let mut log = OpLog::load(&log_path)?;
+        let moved = omoplata_work::migrate_captured_legacy_refs(&mut log, &name, |q| {
+            registered.get(q).is_some()
+        });
+        if !moved.is_empty() {
+            log.save(&log_path)?;
+        }
+        reg.save(&reg_path)?;
+        moved
+    };
+    for (old, new) in &moved {
+        println!("moved trunk landing {old} -> {new} (it is not a {name} landing)");
+    }
     println!("registered queue {name} ({})", describe_policy(&policy));
     Ok(())
 }
@@ -4538,4 +4572,48 @@ fn cmd_similar(query: String, files: Vec<PathBuf>, top: usize, real: bool) -> an
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod switch_target_tests {
+    use super::*;
+
+    fn refs(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, CommitId> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), CommitId::new(*v)))
+            .collect()
+    }
+
+    fn queues(names: &[&str]) -> QueueRegistry {
+        let mut reg = QueueRegistry::new();
+        for n in names {
+            let mut p = QueuePolicy::trunk();
+            p.name = (*n).to_owned();
+            reg.add(p).unwrap();
+        }
+        reg
+    }
+
+    #[test]
+    fn switch_finds_current_and_legacy_trunk_landings() {
+        let ws = WorkspaceRegistry::new();
+        let r = refs(&[("public/trunk/ws/a", "new"), ("public/ws/b", "old")]);
+        let q = queues(&[]);
+        let (c, t) = resolve_switch_target(&r, &ws, &q, "ws/a").unwrap();
+        assert_eq!((c.as_str(), t.as_str()), ("ws/a", "new"));
+        let (c, t) = resolve_switch_target(&r, &ws, &q, "ws/b").unwrap();
+        assert_eq!((c.as_str(), t.as_str()), ("ws/b", "old"));
+    }
+
+    #[test]
+    fn switch_legacy_fallback_checks_ownership() {
+        let ws = WorkspaceRegistry::new();
+        // `public/trunk/ws/a` is trunk's `ws/a`, not an old-shape `trunk/ws/a`.
+        let r = refs(&[("public/trunk/ws/a", "c")]);
+        assert!(resolve_switch_target(&r, &ws, &queues(&[]), "trunk/ws/a").is_none());
+        // `public/release/x` is release's `x`, not trunk's `release/x`.
+        let r = refs(&[("public/release/x", "c")]);
+        assert!(resolve_switch_target(&r, &ws, &queues(&["release"]), "release/x").is_none());
+    }
 }

@@ -127,7 +127,7 @@ jobs:
           source ../tools/activate
           export PATH="$PWD/../tools/vargo/target/release:$PATH"
           vargo build --release
-      - name: Machine-check the Verus models (I1b, I10; I5, I8; R1-R4; B1; G1-G5; C1-C5; A1-A13; L1-L6; P1-P5; Q1-Q6)
+      - name: Machine-check the Verus models (I1b, I10; I5, I8; R1-R4; B1; G1-G5; C1-C5; A1-A13; L1-L6; P1-P5; Q1-Q6; N1-N7)
         run: |
           set -euo pipefail
           VERUS_BIN="$RUNNER_TEMP/verus-src/source/target-verus/release/verus" \

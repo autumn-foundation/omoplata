@@ -231,8 +231,9 @@ omo land sub-42 --queue release-1.2       # gated on approval, carried-conflict 
 - **The structural merge is Rust-only.** Non-`.rs` files fall back to Mergiraf or
   line merge, so definition-granularity wins (clean disjoint merges, batch
   disjointness) apply to Rust.
-- **Refs you'll see:** landed changes are `public/<change>` for trunk,
-  `public/<queue>/<change>` for other queues; workspace tips are `ws/<name>`.
+- **Refs you'll see:** landed changes are `public/<queue>/<change>`, so
+  `public/trunk/<change>` for trunk (older repositories may also show
+  trunk's pre-ADR-0022 `public/<change>`); workspace tips are `ws/<name>`.
   Inspect with `omo ref list` and the history with `omo op log` (a true
   bi-temporal log — `omo op undo` is a real inverse, not a reflog pointer).
 
