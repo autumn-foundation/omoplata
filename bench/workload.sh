@@ -57,7 +57,11 @@ bench() {
   for ((i = 0; i < RUNS; i++)); do
     [ "$setup" = "-" ] || "$setup"
     t0=$(now_ns)
-    "$@" >/dev/null 2>&1 || true
+    if ! "$@" >/dev/null 2>"$WORK/err"; then
+      echo "$name: command failed (run $((i + 1))): $*" >&2
+      cat "$WORK/err" >&2
+      exit 1
+    fi
     t1=$(now_ns)
     times+=($(((t1 - t0) / 1000000)))
   done
