@@ -280,10 +280,12 @@ impl Repository {
     }
 
     /// Look `id` up the way every read does (K5): packs this handle knows,
-    /// then the loose file, then, if the pack directory changed since the last
-    /// scan, the same again. A miss is final only when a whole round saw an
-    /// unchanged set of packs, so an object a concurrent repack or unpack moved
-    /// between a pack and a loose file is still found. `from_pack` and
+    /// then the loose file, then a rescan and the same again. A miss is final
+    /// only after a round that **began** from a scan made during this lookup
+    /// and whose closing rescan saw no change, so an object a concurrent repack
+    /// or unpack moved between a pack and a loose file is still found. (The
+    /// first round starts from the cache, which may predate a publish, so it
+    /// can never end a lookup with a miss.) `from_pack` and
     /// `from_loose` turn a hit into the caller's result.
     fn lookup<T>(
         &self,
@@ -293,6 +295,7 @@ impl Repository {
     ) -> Result<Option<T>, StoreError> {
         let dir = self.pack_dir();
         let path = self.object_path(id);
+        let mut fresh = false;
         for _ in 0..MAX_LOOKUP_ROUNDS {
             for p in self.packs.packs(&dir)? {
                 if let Some(hit) = from_pack(&p) {
@@ -302,9 +305,11 @@ impl Repository {
             if let Some(hit) = from_loose(&path)? {
                 return Ok(Some(hit));
             }
-            if !self.packs.rescan(&dir, false)? {
+            let changed = self.packs.rescan(&dir, false)?;
+            if fresh && !changed {
                 return Ok(None);
             }
+            fresh = true;
         }
         Ok(None)
     }

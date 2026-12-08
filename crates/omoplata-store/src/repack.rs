@@ -271,9 +271,11 @@ impl Repository {
         let dir = self.pack_dir();
         self.packs.rescan(&dir, true)?;
         let packs = self.packs.packs(&dir)?;
-        let mut objects = Vec::new();
-        for p in &packs {
-            for i in 0..p.index.len() {
+        // Streamed: each object is read, verified and staged before the next
+        // is read, so memory does not grow with the repository.
+        let objects = packs.iter().flat_map(|p| {
+            let dir = &dir;
+            (0..p.index.len()).map(move |i| {
                 let id = p.index.id(i);
                 let (off, len) = p.index.entry_range(i);
                 let bytes = p
@@ -282,9 +284,9 @@ impl Repository {
                 if ObjectId::of_serialized(id.alg(), &bytes) != id {
                     return Err(StoreError::Integrity(id));
                 }
-                objects.push((id, bytes));
-            }
-        }
+                Ok((id, bytes))
+            })
+        });
         let written = write_loose_batch(self, objects)?;
         let stems: Vec<String> = packs.iter().map(|p| p.stem.clone()).collect();
         self.packs.remove(&stems);

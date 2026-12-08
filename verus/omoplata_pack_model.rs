@@ -450,7 +450,10 @@ pub proof fn k4_retire_keeps_others(s: Store, p: int, q: int)
 
 /// One round of `Repository::lookup`: the reader saw published packs `seen`
 /// (and found `o` in none of them), then checked the loose file in state `s`,
-/// then rescanned and saw the same set of packs. Packs are immutable, so `s`
+/// then rescanned and saw the same set of packs. `seen` must come from a scan
+/// made during the lookup, before the loose check: a cache from an earlier
+/// scan may already differ from `s.published`, which is why the shipping
+/// lookup never ends its first, cache-based round with a miss. Packs are immutable, so `s`
 /// agrees with what it read. If `o` is visible in `s`, the loose check found
 /// it.
 pub proof fn k5_unchanged_round_cannot_miss(s: Store, seen: Set<int>, o: int)

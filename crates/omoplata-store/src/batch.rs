@@ -151,10 +151,11 @@ impl<'r> ObjectBatch<'r> {
 
 /// Write `objects` as loose files with two barriers in total: stage every temp
 /// file, one barrier, rename each into place, one barrier over the shard
-/// directories. Used by [`Repository::unpack`].
+/// directories. Used by [`Repository::unpack`]. `objects` is consumed one at a
+/// time, so only staging paths are held in memory, never object bytes.
 pub(crate) fn write_loose_batch(
     repo: &Repository,
-    objects: impl IntoIterator<Item = (ObjectId, Vec<u8>)>,
+    objects: impl IntoIterator<Item = Result<(ObjectId, Vec<u8>), StoreError>>,
 ) -> Result<usize, StoreError> {
     let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut dirs = std::collections::BTreeSet::new();
@@ -164,7 +165,14 @@ pub(crate) fn write_loose_batch(
             let _ = fs::remove_file(tmp);
         }
     };
-    for (id, bytes) in objects {
+    for next in objects {
+        let (id, bytes) = match next {
+            Ok(x) => x,
+            Err(e) => {
+                cleanup(&staged);
+                return Err(e);
+            }
+        };
         let path = repo.object_path(&id);
         if !seen.insert(id) || path.exists() {
             continue;

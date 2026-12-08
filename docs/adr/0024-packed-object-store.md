@@ -65,9 +65,11 @@ read (`pread`) from a handle opened once per pack.
 Every lookup (`read_object`, `has_object`) runs rounds of: packs this handle
 knows, then the loose file, then a rescan of the pack directory if its mtime
 changed (or the last scan was within 2 s of it, where timestamps may hide a
-change). A miss is final only after a round in which the set of packs did not
-change, so an object moved between a pack and a loose file by a concurrent
-repack or unpack is still found (K5). Clones of a `Repository` share one pack
+change). A miss is final only after a round that started from a scan made
+during this lookup and ended with a rescan that saw no change, so an object
+moved between a pack and a loose file by a concurrent repack or unpack is
+still found (K5). The first round starts from the cache, which may predate a
+publish, so it never ends a lookup with a miss. Clones of a `Repository` share one pack
 cache.
 
 ### Maintenance and migration
