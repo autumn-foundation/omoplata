@@ -92,8 +92,9 @@ one `impl` are disjoint), but a shared definition is now merged, not refused.
 
 ### Per-queue refs
 
-Trunk landings write `public/<change>` (legacy shape); every other queue writes
-`public/<queue>/<change>`. The same change can therefore land in several queues
+Every queue, trunk included, writes `public/<queue>/<change>` (ADR-0022), so a
+trunk landing is `public/trunk/<change>`. Repositories from before ADR-0022 may
+still hold trunk refs as `public/<change>`; those keep reading as trunk's. The same change can therefore land in several queues
 (the backport story) without forking identity.
 
 ## Merge, kernel, conflicts
@@ -141,8 +142,9 @@ Atoms and functions:
 - a bare ref name (`main`), or `id:<hex>` for a specific commit
 - `all()`, `heads()`, `draft()`, `public()`
 - `landed(<queue>)` — commits landed in a queue; bare `landed()` means `trunk`.
-  Ref-namespace disambiguation is registry-driven: a `public/…` ref belongs to a
-  non-trunk queue iff its first segment names a registered queue.
+  A `public/<q>/<change>` ref belongs to queue `q` (`public/trunk/…` to trunk); an
+  old-shape `public/<change>` ref counts for trunk unless its first segment is
+  `trunk` or a registered queue (ADR-0022).
 
 Canonical query — **what needs backporting from trunk to a release line**:
 

@@ -38,7 +38,8 @@ use omoplata_work::{OpKind, OpLog, QueueRegistry};
 use serde::{Deserialize, Serialize};
 
 /// The change id under which an imported git trunk tip is recorded as landed
-/// (`public/git-import`), so `landed(trunk)` includes it.
+/// (`public/trunk/git-import`; `public/git-import` before ADR-0022), so
+/// `landed(trunk)` includes it.
 pub(crate) const IMPORT_CHANGE: &str = "git-import";
 
 /// Where omo `<queue>` and git last agreed, per queue.
@@ -489,15 +490,9 @@ fn pick_trunk(import: &GitImport, wanted: &str) -> Option<(String, GitOid)> {
 
 /// Whether trunk already has landed state other than an import seed.
 fn trunk_has_landings(refs: &BTreeMap<String, CommitId>, registry: &QueueRegistry) -> bool {
-    refs.keys().any(|name| {
-        let Some(rest) = name.strip_prefix("public/") else {
-            return false;
-        };
-        let owned_elsewhere = rest
-            .split_once('/')
-            .is_some_and(|(first, _)| registry.get(first).is_some());
-        !owned_elsewhere && rest != IMPORT_CHANGE
-    })
+    omoplata_work::landed_on(refs, omoplata_work::TRUNK, |q| registry.get(q).is_some())
+        .keys()
+        .any(|change| *change != IMPORT_CHANGE)
 }
 
 /// What one [`bridge`] run did.
@@ -602,7 +597,8 @@ impl Run<'_> {
     /// Fold one op-log entry into the run: note landings, and write a commit
     /// when the queue's merged head moved to new content.
     fn observe(&mut self, log: &OpLog, op: &omoplata_work::Operation) -> anyhow::Result<()> {
-        if let Some(change) = landed_change(&op.kind, self.queue, &self.queues) {
+        if let Some(change) = landed_change(&op.kind, op.note.as_deref(), self.queue, &self.queues)
+        {
             self.landed.push(change);
             if let Some(sub) = op.note.as_deref().and_then(submission_of_note) {
                 if !self.landed_subs.contains(&sub) {
@@ -743,20 +739,25 @@ fn sync_branch(
     }
 }
 
-/// The change a `SetRef public/…` op lands on `queue`, if it is one.
-fn landed_change(kind: &OpKind, queue: &str, queues: &[String]) -> Option<String> {
+/// The change a `SetRef public/…` op lands on `queue`, if it is one. A ref
+/// move recorded by the ADR-0022 migration is not a landing.
+fn landed_change(
+    kind: &OpKind,
+    note: Option<&str>,
+    queue: &str,
+    queues: &[String],
+) -> Option<String> {
     let OpKind::SetRef {
         name, new: Some(_), ..
     } = kind
     else {
         return None;
     };
-    let rest = name.strip_prefix("public/")?;
-    let (owner, change) = match rest.split_once('/') {
-        Some((first, change)) if queues.iter().any(|q| q == first) => (first, change),
-        _ => ("trunk", rest),
-    };
-    (owner == queue && change != IMPORT_CHANGE).then(|| change.to_owned())
+    if note.is_some_and(|n| n.starts_with(omoplata_work::MIGRATION_NOTE)) {
+        return None;
+    }
+    let landed = omoplata_work::parse_landed_ref(name, |q| queues.iter().any(|r| r == q))?;
+    (landed.queue == queue && landed.change != IMPORT_CHANGE).then(|| landed.change.to_owned())
 }
 
 fn registry_names(repo: &Repository) -> Vec<String> {
@@ -920,22 +921,49 @@ mod tests {
         };
         let queues = vec!["release".to_owned()];
         assert_eq!(
-            landed_change(&set("public/ws/a"), "trunk", &queues).as_deref(),
+            landed_change(&set("public/ws/a"), None, "trunk", &queues).as_deref(),
             Some("ws/a")
         );
         assert_eq!(
-            landed_change(&set("public/release/x"), "trunk", &queues),
+            landed_change(&set("public/release/x"), None, "trunk", &queues),
             None
         );
         assert_eq!(
-            landed_change(&set("public/release/x"), "release", &queues).as_deref(),
+            landed_change(&set("public/release/x"), None, "release", &queues).as_deref(),
             Some("x")
         );
         assert_eq!(
-            landed_change(&set("public/git-import"), "trunk", &queues),
+            landed_change(&set("public/git-import"), None, "trunk", &queues),
             None
         );
-        assert_eq!(landed_change(&set("ws/a"), "trunk", &queues), None);
+        assert_eq!(landed_change(&set("ws/a"), None, "trunk", &queues), None);
+        // ADR-0022: current-layout refs, including issue #50's trunk change
+        // named after a queue, and migration moves that are not landings.
+        assert_eq!(
+            landed_change(&set("public/trunk/release/x"), None, "trunk", &queues).as_deref(),
+            Some("release/x")
+        );
+        assert_eq!(
+            landed_change(&set("public/trunk/release/x"), None, "release", &queues),
+            None
+        );
+        assert_eq!(
+            landed_change(&set("public/trunk/git-import"), None, "trunk", &queues),
+            None
+        );
+        let moved = format!(
+            "{} public/release/x -> public/trunk/release/x",
+            omoplata_work::MIGRATION_NOTE
+        );
+        assert_eq!(
+            landed_change(
+                &set("public/trunk/release/x"),
+                Some(&moved),
+                "trunk",
+                &queues
+            ),
+            None
+        );
     }
 
     #[test]

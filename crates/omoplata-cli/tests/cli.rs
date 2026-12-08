@@ -1545,7 +1545,9 @@ fn fetch_replicates_landed_state_and_switch_lands_on_it() {
         .arg(b)
         .assert()
         .success()
-        .stdout(predicate::str::contains("remotes/origin/public/ws/alice"));
+        .stdout(predicate::str::contains(
+            "remotes/origin/public/trunk/ws/alice",
+        ));
 
     // bob switches onto alice's remote-landed change via the shorthand.
     omo()
@@ -1683,7 +1685,7 @@ fn push_lands_submission_on_remote_authority() {
         .arg(a)
         .assert()
         .success()
-        .stdout(predicate::str::contains("public/ws/dev"));
+        .stdout(predicate::str::contains("public/trunk/ws/dev"));
 }
 
 #[test]
@@ -2192,7 +2194,7 @@ fn push_and_fetch_over_http() {
         .arg(a)
         .assert()
         .success()
-        .stdout(predicate::str::contains("public/ws/wd"))
+        .stdout(predicate::str::contains("public/trunk/ws/wd"))
         .stdout(predicate::str::contains("reconciled/trunk"));
 
     // A third repo fetches the server's landed state over http.
@@ -2211,7 +2213,7 @@ fn push_and_fetch_over_http() {
         .assert()
         .success()
         .stdout(predicate::str::contains("remotes/"))
-        .stdout(predicate::str::contains("public/ws/wd"));
+        .stdout(predicate::str::contains("public/trunk/ws/wd"));
 
     let _ = server.kill();
     let _ = server.wait();

@@ -81,13 +81,11 @@ pub trait RevsetContext {
     /// The commits landed in queue `queue` (ADR-0009) — the targets of its
     /// per-queue public refs.
     ///
-    /// Ref-namespace disambiguation: a non-`trunk` queue's landings live at
-    /// `public/<queue>/<change>`; `trunk` keeps the legacy `public/<change>`
-    /// shape, where `<change>` may itself contain `/` (e.g. `ws/hotfix`). A
-    /// `public/…` ref therefore belongs to a non-trunk queue **iff** its first
-    /// segment after `public/` names a *registered* queue, and to `trunk`
-    /// otherwise — which is why implementations need the registered-queue
-    /// name set.
+    /// Ref-namespace disambiguation (ADR-0022): every queue's landings live at
+    /// `public/<queue>/<change>`, `trunk`'s included. A pre-ADR-0022 trunk ref
+    /// `public/<change>` still counts for `trunk` unless its first segment
+    /// names `trunk` or a *registered* queue — which is why implementations
+    /// need the registered-queue name set. See [`crate::parse_landed_ref`].
     fn landed(&self, queue: &str) -> BTreeSet<CommitId>;
 
     /// The current tips of every change of every submission waiting in the
@@ -182,23 +180,10 @@ impl RevsetContext for MapContext {
     }
 
     fn landed(&self, queue: &str) -> BTreeSet<CommitId> {
-        let mut out = BTreeSet::new();
-        for (name, commit) in &self.refs {
-            let Some(rest) = name.strip_prefix("public/") else {
-                continue;
-            };
-            let owner = match rest.split_once('/') {
-                // First segment names a registered queue ⇒ that queue's ref;
-                // otherwise the whole rest is a trunk change id (which may
-                // itself contain '/', e.g. `ws/hotfix`).
-                Some((first, _)) if self.queues.contains(first) => first,
-                _ => "trunk",
-            };
-            if owner == queue {
-                out.insert(commit.clone());
-            }
-        }
-        out
+        crate::landed_ref::landed_on(&self.refs, queue, |q| self.queues.contains(q))
+            .into_values()
+            .map(|l| l.tip.clone())
+            .collect()
     }
 
     fn queued(&self, queue: &str) -> BTreeSet<CommitId> {
@@ -593,9 +578,15 @@ mod landed_tests {
 
     fn ctx() -> MapContext {
         let mut refs = BTreeMap::new();
-        // trunk landings (legacy shape; change ids contain '/').
+        // trunk landings: one pre-ADR-0022 (legacy) ref, one current ref
+        // (change ids contain '/').
         refs.insert("public/ws/a".to_owned(), CommitId::new("c-a"));
-        refs.insert("public/ws/b".to_owned(), CommitId::new("c-b"));
+        refs.insert("public/trunk/ws/b".to_owned(), CommitId::new("c-b"));
+        // Issue #50: a trunk change named after the release queue.
+        refs.insert(
+            "public/trunk/release-1.2/evil".to_owned(),
+            CommitId::new("c-evil"),
+        );
         // release-line landings.
         refs.insert(
             "public/release-1.2/ws/a".to_owned(),
@@ -613,8 +604,14 @@ mod landed_tests {
         assert!(trunk.contains(&CommitId::new("c-a")) && trunk.contains(&CommitId::new("c-b")));
         assert!(!trunk.contains(&CommitId::new("c-a-12")));
 
+        assert!(trunk.contains(&CommitId::new("c-evil")));
+
         let rel = ctx.landed("release-1.2");
-        assert_eq!(rel.len(), 1);
+        assert_eq!(
+            rel.len(),
+            1,
+            "a trunk change named release-1.2/… is not a release landing"
+        );
         assert!(rel.contains(&CommitId::new("c-a-12")));
     }
 

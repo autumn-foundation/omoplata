@@ -35,7 +35,7 @@ use omoplata_store::{atomic_write, Repository};
 use serde::{Deserialize, Serialize};
 
 use crate::error::WorkError;
-use crate::queue::queue_ref;
+use crate::landed_ref::queue_ref;
 
 /// How many processed entries the queue file keeps as history. Older
 /// outcomes are dropped; the op log keeps the landings themselves.

@@ -137,7 +137,7 @@ fn import_seeds_refs_oplog_id_map_and_trunk() {
             "reconciled/trunk {omo_id}"
         )))
         .stdout(predicate::str::contains(format!(
-            "public/git-import {omo_id}"
+            "public/trunk/git-import {omo_id}"
         )));
     omo()
         .args(["op", "log", "--repo"])
