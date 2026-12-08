@@ -139,7 +139,9 @@ stored bytes instead of re-serializing the parsed object.
   Windows the retirement cannot delete an open pack; it stays until a later
   repack, harmlessly duplicating objects.
 - Pack names are content hashes, so two writers that pack the same objects in
-  the same order produce the same name and the same bytes.
+  the same order produce the same name and the same bytes. Packs and indexes
+  are installed with a hard link, never a replacing rename, so the second
+  writer can never swap a published, durable file for its own unsynced copy.
 - Objects are not compressed and packs are never deltified. If repository
   sizes make that matter, a version-2 index can add it.
 - The garbage that ADR-0002 never collected is still not collected: repack

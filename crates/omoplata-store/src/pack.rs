@@ -453,7 +453,7 @@ impl PackWriter {
         let idx_sum = Sha256::digest(&bytes);
         bytes.extend_from_slice(&idx_sum);
 
-        fs::rename(&self.tmp_pack, &pack).map_err(io(&pack))?;
+        install(&self.tmp_pack, &pack)?;
         let idx_tmp = temp_sibling(&idx);
         fs::write(&idx_tmp, &bytes).map_err(io(&idx_tmp))?;
         Ok(FinishedPack {
@@ -484,25 +484,45 @@ pub(crate) fn publish(done: &FinishedPack) -> Result<usize, StoreError> {
         let _ = fs::remove_file(&done.idx_tmp);
         return Err(e);
     }
-    if let Err(source) = fs::rename(&done.idx_tmp, &done.idx) {
-        let _ = fs::remove_file(&done.idx_tmp);
-        return Err(StoreError::Io {
-            path: done.idx.clone(),
-            source,
-        });
-    }
+    install(&done.idx_tmp, &done.idx)?;
     crate::barrier(&[dir.as_path()])?;
     Ok(2)
+}
+
+/// Move `tmp` to `dest` **without ever replacing** an existing `dest`.
+///
+/// Pack and index names are content hashes, so an existing `dest` already
+/// holds these exact bytes, possibly published and durable. Replacing it would
+/// swap a durable inode for one only flushed to the OS, and a crash could then
+/// corrupt objects an earlier commit already published. So `dest` is created
+/// with a hard link (which fails if it exists) and `tmp` removed; an existing
+/// `dest` is kept as is, and its mtime refreshed so the stale-leftover sweep
+/// in `omo repack` (which removes unindexed packs an hour old) cannot remove
+/// it before this writer's index names it. Where hard links are unsupported,
+/// fall back to a rename only if `dest` does not exist.
+fn install(tmp: &Path, dest: &Path) -> Result<(), StoreError> {
+    let keep_existing = || {
+        if let Ok(f) = File::options().append(true).open(dest) {
+            let _ = f.set_modified(SystemTime::now());
+        }
+        Ok(())
+    };
+    let result = match fs::hard_link(tmp, dest) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => keep_existing(),
+        Err(_) if dest.exists() => keep_existing(),
+        Err(_) => fs::rename(tmp, dest).map_err(io(dest)),
+    };
+    let _ = fs::remove_file(tmp);
+    result
 }
 
 /// Remove a finished pack that will not be published.
 pub(crate) fn discard(done: &FinishedPack) {
     let _ = fs::remove_file(&done.idx_tmp);
-    // The pack has no index, so nothing reads it; drop it unless another
-    // writer published the same pack (same content, same name) meanwhile.
-    if !done.idx.exists() {
-        let _ = fs::remove_file(&done.pack);
-    }
+    // The pack itself stays: another writer of the same content may be about
+    // to publish an index for it. If none does, `omo repack` removes it once
+    // it is an hour old.
 }
 
 /// Retire a pack: remove its index first (unpublishing it), then its data.
@@ -692,6 +712,25 @@ mod tests {
         let done = write_pack(dir.path(), &[]);
         let pack = Pack::open(&done.idx).unwrap().unwrap();
         assert_eq!(pack.index.len(), 0);
+    }
+
+    /// Codex P1 on PR 56: a second writer of the same pack must not replace
+    /// the published (durable) files with its own unsynced copies.
+    #[test]
+    #[cfg(unix)]
+    fn identical_pack_does_not_replace_a_published_one() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempdir().unwrap();
+        let first = write_pack(dir.path(), &[b"same", b"bytes"]);
+        let inode = |p: &Path| fs::metadata(p).unwrap().ino();
+        let (pack_ino, idx_ino) = (inode(&first.pack), inode(&first.idx));
+        let second = write_pack(dir.path(), &[b"same", b"bytes"]);
+        assert_eq!(second.pack, first.pack);
+        assert_eq!(inode(&first.pack), pack_ino);
+        assert_eq!(inode(&first.idx), idx_ino);
+        assert!(Pack::open(&first.idx).unwrap().is_some());
+        // No temp files are left behind.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]
