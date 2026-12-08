@@ -35,7 +35,7 @@ models=(
   "$here/omoplata_attestation_model.rs" # A7-A13 attested approval gate and keyring (ADR-0018)
   "$here/omoplata_batch_model.rs"       # L1-L6 line-disjoint batch landing (ADR-0016)
   "$here/omoplata_push_model.rs"        # P1-P5 git push ref updates and pack connectivity
-  "$here/omoplata_landing_queue_model.rs" # Q1-Q6 persistent landing queue (ADR-0019)
+  "$here/omoplata_landing_queue_model.rs" # Q1-Q6 persistent landing queue (ADR-0020)
 )
 echo "== verus $("$VERUS_BIN" --version 2>/dev/null | tr '\n' ' ')"
 echo "== z3   ${VERUS_Z3_PATH:-<bundled>}"

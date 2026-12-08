@@ -8,7 +8,7 @@
 //! * literal ref names (`main`), bare;
 //! * `id:<hex>` literals for a specific commit;
 //! * the nullary functions `all()`, `heads()`, `draft()`, `public()`;
-//! * `landed(<queue>)` and `queued(<queue>)` (ADR-0009, ADR-0019), bare forms
+//! * `landed(<queue>)` and `queued(<queue>)` (ADR-0009, ADR-0020), bare forms
 //!   meaning the implicit `trunk` queue;
 //! * the set operators `&` (intersection), `|` (union) and `~` (complement),
 //!   with parentheses.
@@ -52,7 +52,7 @@ pub enum RevExpr {
     /// ~landed(trunk)` is the "needs backporting to trunk" query.
     Landed(String),
     /// Current tips of the changes of submissions waiting in a landing queue
-    /// (`queued(release-1.2)`; bare `queued()` means `trunk`). See ADR-0019:
+    /// (`queued(release-1.2)`; bare `queued()` means `trunk`). See ADR-0020:
     /// `queued() & landed(release-1.2)` is "already on the release line and
     /// waiting for trunk".
     Queued(String),
@@ -91,7 +91,7 @@ pub trait RevsetContext {
     fn landed(&self, queue: &str) -> BTreeSet<CommitId>;
 
     /// The current tips of every change of every submission waiting in the
-    /// persistent landing queue `queue` (ADR-0019).
+    /// persistent landing queue `queue` (ADR-0020).
     fn queued(&self, queue: &str) -> BTreeSet<CommitId>;
 }
 
@@ -122,7 +122,7 @@ impl MapContext {
         }
     }
 
-    /// Record the commits waiting in landing queue `queue` (ADR-0019), the
+    /// Record the commits waiting in landing queue `queue` (ADR-0020), the
     /// answer to `queued(<queue>)`. They join the universe.
     #[must_use]
     pub fn with_queued(

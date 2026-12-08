@@ -86,7 +86,7 @@ jobs:
   # B1 batched object publication; G1-G5 git bridge, ADR-0012; C1-C5 merge
   # certificate admission, ADR-0013; A1-A6 queue approval gate, ADR-0015; A7-A13 attested approvals, ADR-0018; L1-L6
   # line-disjoint batch landing, ADR-0016; P1-P5 git push, ADR-0005; Q1-Q6
-  # persistent landing queue, ADR-0019).
+  # persistent landing queue, ADR-0020).
   #
   # It is DELIBERATELY isolated: no `needs:` and nothing `needs:` it, so a Verus
   # regression never gates build/test/dynamic-validation. It is also SLOW —

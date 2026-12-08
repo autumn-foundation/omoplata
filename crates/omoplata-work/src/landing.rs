@@ -1,4 +1,4 @@
-//! The **persistent landing queue** (ADR-0019, ADR-0008 Option C).
+//! The **persistent landing queue** (ADR-0020, ADR-0008 Option C).
 //!
 //! `omo land` applies a queue's policy and lands synchronously. This module
 //! adds standing queue membership: a submission is *enqueued* into a named
@@ -100,7 +100,7 @@ pub struct ProcessedEntry {
     pub outcome: EntryOutcome,
 }
 
-/// The repository's persistent landing queue (ADR-0019).
+/// The repository's persistent landing queue (ADR-0020).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandingQueue {
     /// The seq the next enqueue receives. Only ever grows (Q1, Q4).
@@ -332,7 +332,7 @@ pub fn is_landed_at_tip(
         })
 }
 
-/// The `queued(<queue>)` revset (ADR-0019).
+/// The `queued(<queue>)` revset (ADR-0020).
 ///
 /// The current tips of every change of every submission waiting in `queue`.
 /// `submissions` maps a pending

@@ -1,4 +1,4 @@
-//! The persistent landing queue and its single runner (ADR-0019).
+//! The persistent landing queue and its single runner (ADR-0020).
 //!
 //! `omo queue enqueue` puts submissions in line, `queued()` sees them while
 //! they wait, and `omo queue run` lands them oldest first through the same

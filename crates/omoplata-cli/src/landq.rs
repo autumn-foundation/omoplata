@@ -1,5 +1,5 @@
 //! `omo queue enqueue | dequeue | pending | run` — the persistent landing
-//! queue and its single runner (ADR-0019, ADR-0008 Option C).
+//! queue and its single runner (ADR-0020, ADR-0008 Option C).
 //!
 //! Membership lives in [`LandingQueue`]; the runner lands each entry through
 //! the same [`land_core`](crate::land_core) that `omo land` uses, so a queued

@@ -1,4 +1,4 @@
-# ADR-0019: A persistent landing queue with a single runner
+# ADR-0020: A persistent landing queue with a single runner
 
 **Status:** accepted. Implements the first step of
 [ADR-0008](0008-multi-writer-concurrency.md) Option C (the single-writer

@@ -86,8 +86,8 @@ directory); `init`/`status` take a positional path.
 | `omo backport <id> --to <queue>` | Land an already-landed submission into a second queue, carrying its approval forward with a certificate — *identity* (content byte-identical to the reviewed tip) or *commutation* (moved, but every changed definition matches the source queue's landed history, so nothing reviewed was altered); an invented, unreviewed definition demands re-review. Target queue gates still apply. | `omo backport sub-101 --to release-1.2` |
 | `omo queue add <name>` | Register a landing queue with its policy: `--validate CMD` (P9 validator, `{}` = content dir), `--allow-carried`, `--no-approval`, `--min-approvals N`, `--reviewer NAME` (repeatable), `--exclude-author`, `--attested` (count only approvals signed by a trusted key, ADR-0018), `--description`. Registered queues default strict (carried values refused); the implicit `trunk` is permissive. | `omo queue add release-1.2 --validate './regression.sh {}'` |
 | `omo queue list` | List queues (including the implicit `trunk`) with their policies. | `omo queue list` |
-| `omo queue enqueue <id...> [--queue Q]` / `dequeue <id>` / `pending [--history] [--json]` | Put submissions in line to land, withdraw one, or list what is waiting (and, with `--history`, what the runner recently landed or refused). Gates run when the runner reaches an entry (ADR-0019). | `omo queue enqueue sub-101 --queue release-1.2` |
-| `omo queue run [--queue Q] [--watch] [--interval-ms N] [--json]` | The repository's single landing runner: land waiting entries oldest first through each queue's policy, record a refusal and move on. Drains and exits 0 / 3 (carried) / 1 (something refused); `--watch` keeps landing new entries until interrupted. A second runner exits 2 (ADR-0019). | `omo queue run --watch` |
+| `omo queue enqueue <id...> [--queue Q]` / `dequeue <id>` / `pending [--history] [--json]` | Put submissions in line to land, withdraw one, or list what is waiting (and, with `--history`, what the runner recently landed or refused). Gates run when the runner reaches an entry (ADR-0020). | `omo queue enqueue sub-101 --queue release-1.2` |
+| `omo queue run [--queue Q] [--watch] [--interval-ms N] [--json]` | The repository's single landing runner: land waiting entries oldest first through each queue's policy, record a refusal and move on. Drains and exits 0 / 3 (carried) / 1 (something refused); `--watch` keeps landing new entries until interrupted. A second runner exits 2 (ADR-0020). | `omo queue run --watch` |
 
 ### Remotes and distribution (ADR-0010, Phase 1)
 
@@ -126,7 +126,7 @@ directory); `init`/`status` take a positional path.
 | `omo ref list [--repo DIR]` | List the current refs as `name commit`. | `omo ref list` |
 | `omo op log [--repo DIR]` | Print the bi-temporal operation log, newest first. | `omo op log` |
 | `omo op undo [--repo DIR]` | Undo the most recent operation still in effect (total, invertible undo). | `omo op undo` |
-| `omo revset <expr> [--repo DIR]` | Evaluate a revset expression (`a & b`, `a \| b`, `~a`, `all()`, `heads()`, `draft()`, `public()`, `landed(<queue>)`, `queued(<queue>)`, `id:<hex>`). `landed(release-1.2) & ~landed(trunk)` is the "needs backporting to trunk" query; `queued()` is what waits in the trunk landing queue (ADR-0019). | `omo revset 'landed(trunk) & ~landed(release-1.2)'` |
+| `omo revset <expr> [--repo DIR]` | Evaluate a revset expression (`a & b`, `a \| b`, `~a`, `all()`, `heads()`, `draft()`, `public()`, `landed(<queue>)`, `queued(<queue>)`, `id:<hex>`). `landed(release-1.2) & ~landed(trunk)` is the "needs backporting to trunk" query; `queued()` is what waits in the trunk landing queue (ADR-0020). | `omo revset 'landed(trunk) & ~landed(release-1.2)'` |
 
 ### Git interop
 
@@ -266,7 +266,7 @@ shipped** — recorded here so the reductions stay honest:
 - **The landing queue is a file plus one polling runner, not a socket daemon.**
   `omo queue enqueue` gives standing membership, `queued()` sees it, and
   `omo queue run [--watch]` is the single runner that lands entries in arrival
-  order through each queue's policy (ADR-0019, Q1-Q6 Verus-checked). The
+  order through each queue's policy (ADR-0020, Q1-Q6 Verus-checked). The
   runner lands one entry at a time (no Tier-0 batching through the queue),
   polls for new entries, and `omo push`/`omo serve` still land synchronously;
   the IPC daemon of ADR-0008 Option C remains future work.

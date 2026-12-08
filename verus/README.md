@@ -204,7 +204,7 @@ them in `crates/omoplata-git/tests/push.rs`, which runs `git fsck --full
 
 `omoplata_landing_queue_model.rs` — verified as **`13 verified, 0 errors`**,
 with no `assume` / `admit` / `external_body`. It models the persistent landing
-queue (`LandingQueue`, ADR-0019): a monotonic seq counter, the pending entries,
+queue (`LandingQueue`, ADR-0020): a monotonic seq counter, the pending entries,
 and the seqs that have left the queue (completed by the runner or withdrawn).
 Submissions and queue names are opaque ints.
 

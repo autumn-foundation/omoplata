@@ -26,7 +26,7 @@ pub const CONTROL_DIR: &str = ".omoplata";
 pub const LOCK_FILE: &str = "lock";
 
 /// Name of the landing-runner lock file inside the control directory
-/// (ADR-0019). Held for the runner's whole life so at most one runner drains
+/// (ADR-0020). Held for the runner's whole life so at most one runner drains
 /// the landing queue at a time.
 pub const RUNNER_LOCK_FILE: &str = "landing-runner.lock";
 
@@ -161,7 +161,7 @@ impl Repository {
         RepoLock::try_acquire(self.lock_path())
     }
 
-    /// Try to become the repository's **single landing runner** (ADR-0019,
+    /// Try to become the repository's **single landing runner** (ADR-0020,
     /// ADR-0008 Option C) without blocking.
     ///
     /// This is a separate lock from [`lock`](Self::lock): the runner holds it

@@ -109,7 +109,7 @@ pub enum WorkError {
     UnknownQueue(String),
 
     /// A submission was enqueued into a landing queue it is already waiting
-    /// in (ADR-0019, Q2).
+    /// in (ADR-0020, Q2).
     #[error("submission {submission} is already queued in {queue:?} (entry #{seq})")]
     AlreadyQueued {
         /// The submission.
@@ -121,7 +121,7 @@ pub enum WorkError {
     },
 
     /// A submission was withdrawn from a landing queue it is not waiting in
-    /// (ADR-0019).
+    /// (ADR-0020).
     #[error("submission {submission} is not queued in {queue:?}")]
     NotQueued {
         /// The submission.

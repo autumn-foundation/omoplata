@@ -438,7 +438,7 @@ sha256:a786f9439cffed5e1751f357d78df193fb1a7a60d4814b09b7741a4d8c9a5e49
 
 — exactly one commit: `sub-beta`'s tip, since `sub-alpha` was just backported.
 
-### The persistent landing queue (ADR-0019)
+### The persistent landing queue (ADR-0020)
 
 `omo land` lands now, in your process. When many agents finish work at once,
 put it **in line** instead and let one runner land it in arrival order:
@@ -759,7 +759,7 @@ the remaining two are deliberate omissions, not pending work:
 | `git reflog` | `omo op log` | Bi-temporal op log, newest first (§6). |
 | *(no clean analog)* | `omo op undo` | True inverse of the last op; not just a pointer you read. |
 | `git rev-list` / set ops | `omo revset '<expr>'` | `a & b`, `a \| b`, `~a`, `all()`, `heads()`, `draft()`, `public()`, `landed(q)`, `queued(q)`. |
-| *(GitHub merge queue)* | `omo queue enqueue <id>` + `omo queue run --watch` | Ordered landing by one runner through the queue's policy; refusals are recorded and skipped (ADR-0019). |
+| *(GitHub merge queue)* | `omo queue enqueue <id>` + `omo queue run --watch` | Ordered landing by one runner through the queue's policy; refusals are recorded and skipped (ADR-0020). |
 | `git rebase` | `omo rebase <base> <mine> <onto>` | Never fails; overlaps carried as conflict values. |
 | *(rebase-as-recorded-value)* | `omo autorebase <base> <mine> <onto>` | Records the move on both time axes + change graph. |
 | `git fsck` (round-trip sense) | `omo git verify <git-dir>` | Runs the I9 round-trip gate over every object. |
@@ -1391,7 +1391,7 @@ what is not yet the real thing:
 - **The landing queue is a file and a polling runner, not a socket daemon.**
   `omo queue enqueue` + `omo queue run [--watch]` give standing membership,
   arrival-order landing, one runner at a time and the `queued()` revset
-  (ADR-0019), but the runner lands one entry at a time (no Tier-0 batching
+  (ADR-0020), but the runner lands one entry at a time (no Tier-0 batching
   through the queue yet), polls rather than being notified, and `omo push` /
   `omo serve` still land synchronously on the authority. `omo land` also still
   lands immediately, without waiting its turn. Approvals are counted per distinct reviewer

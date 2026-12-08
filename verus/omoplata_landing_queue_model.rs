@@ -1,4 +1,4 @@
-// Machine-checked model of the **persistent landing queue** (ADR-0019,
+// Machine-checked model of the **persistent landing queue** (ADR-0020,
 // ADR-0008 Option C): standing queue membership and the single runner that
 // drains it.
 //

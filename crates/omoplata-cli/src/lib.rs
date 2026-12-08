@@ -848,7 +848,7 @@ enum QueueCommand {
         #[arg(long)]
         repo: Option<PathBuf>,
     },
-    /// Put submissions in line to land (ADR-0019). They wait, visible to
+    /// Put submissions in line to land (ADR-0020). They wait, visible to
     /// `queued()`, until `omo queue run` reaches them; the queue's gates run
     /// then, not now.
     Enqueue {
@@ -862,7 +862,7 @@ enum QueueCommand {
         #[arg(long)]
         repo: Option<PathBuf>,
     },
-    /// Withdraw a waiting submission from a queue (ADR-0019).
+    /// Withdraw a waiting submission from a queue (ADR-0020).
     Dequeue {
         /// Submission ID.
         id: String,
@@ -873,7 +873,7 @@ enum QueueCommand {
         #[arg(long)]
         repo: Option<PathBuf>,
     },
-    /// List waiting submissions in landing order (ADR-0019).
+    /// List waiting submissions in landing order (ADR-0020).
     Pending {
         /// Only this queue (defaults to every queue).
         #[arg(long)]
@@ -888,7 +888,7 @@ enum QueueCommand {
         #[arg(long)]
         repo: Option<PathBuf>,
     },
-    /// Run the repository's single landing runner (ADR-0019, ADR-0008
+    /// Run the repository's single landing runner (ADR-0020, ADR-0008
     /// Option C): land waiting submissions oldest first, each through its
     /// queue's full policy. A refused entry is recorded and skipped.
     ///
@@ -3492,7 +3492,7 @@ fn cmd_revset(repo: Option<PathBuf>, expr: String) -> anyhow::Result<()> {
     let refs = log.refs_now();
     let mut ctx =
         MapContext::new(refs.clone()).with_queues(queues.queues().iter().map(|q| q.name.clone()));
-    // `queued(<queue>)` reads the persistent landing queue (ADR-0019).
+    // `queued(<queue>)` reads the persistent landing queue (ADR-0020).
     for (name, tips) in landq::queued_sets(&repo, &refs)? {
         ctx = ctx.with_queued(name, tips);
     }
