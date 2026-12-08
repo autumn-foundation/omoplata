@@ -35,7 +35,7 @@ use omoplata_store::{atomic_write, Repository};
 use serde::{Deserialize, Serialize};
 
 use crate::error::WorkError;
-use crate::landed_ref::queue_ref;
+use crate::landed_ref::find_landing;
 
 /// How many processed entries the queue file keeps as history. Older
 /// outcomes are dropped; the op log keeps the landings themselves.
@@ -311,22 +311,25 @@ impl LandingQueue {
 
 /// Whether `submission` has already landed in `queue` at its current content.
 ///
-/// True when every change has a tip and the queue's public ref for it points
-/// at that tip. The runner uses this to recover after a crash between landing an
+/// True when every change has a tip and the queue's landing ref for it
+/// ([`find_landing`]: the ADR-0022 ref, or for trunk a pre-ADR-0022 ref that
+/// really is trunk's) points at that tip. `is_registered` names the registered
+/// queues. The runner uses this to recover after a crash between landing an
 /// entry and recording its outcome, so the entry is not landed twice.
 #[must_use]
 pub fn is_landed_at_tip(
     refs: &BTreeMap<String, CommitId>,
     submission: &Submission,
     queue: &str,
+    is_registered: impl Fn(&str) -> bool,
 ) -> bool {
     !submission.changes.is_empty()
         && submission.changes.iter().all(|change| {
             match (
                 refs.get(change.as_str()),
-                refs.get(&queue_ref(queue, change)),
+                find_landing(refs, queue, change, &is_registered),
             ) {
-                (Some(tip), Some(landed)) => tip == landed,
+                (Some(tip), Some((_, landed))) => tip == landed,
                 _ => false,
             }
         })
