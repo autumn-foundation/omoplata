@@ -13,8 +13,8 @@ use anyhow::Context;
 use omoplata_identity::{Submission, SubmissionId};
 use omoplata_store::Repository;
 use omoplata_work::{
-    is_landed_at_tip, queued_tips, EntryOutcome, LandingQueue, OpLog, PendingEntry, ProcessedEntry,
-    QueueRegistry,
+    is_dirty, is_landed_at_tip, queued_tips, EntryOutcome, LandingQueue, OpLog, PendingEntry,
+    ProcessedEntry, QueueRegistry, WorkspaceRegistry,
 };
 
 use crate::{exit, land_core, load_submission, oplog_path, report, resolve};
@@ -215,15 +215,17 @@ fn run_entry(repo: &Repository, entry: &PendingEntry) -> anyhow::Result<EntryOut
     };
     // Crash recovery: a runner that died after landing but before recording
     // the outcome leaves the entry pending. Its refs already point at the
-    // tips, so record it instead of landing it twice.
+    // tips, so record it instead of landing it twice. A workspace with edits
+    // not yet snapshotted has new work, so it goes through `land_core`,
+    // which snapshots it, exactly as `omo land` would.
     let refs = OpLog::load(oplog_path(repo))?.refs_now();
-    if is_landed_at_tip(&refs, &sub, &entry.queue) {
+    if is_landed_at_tip(&refs, &sub, &entry.queue) && !has_unsnapshotted_work(repo, &sub, &refs)? {
         return Ok(EntryOutcome::Landed {
             message: format!(
                 "Submission {} was already landed in queue {} at its current tip",
                 sub.id, entry.queue
             ),
-            carried: 0,
+            carried: crate::resolve::carried_in_queue(repo, &entry.queue)?,
         });
     }
     Ok(
@@ -241,6 +243,30 @@ fn run_entry(repo: &Repository, entry: &PendingEntry) -> anyhow::Result<EntryOut
             },
         },
     )
+}
+
+/// Whether any registered workspace of `sub`'s changes has edits that are not
+/// yet snapshotted into the change's tip (the same workspaces `land_core`
+/// auto-snapshots).
+fn has_unsnapshotted_work(
+    repo: &Repository,
+    sub: &Submission,
+    refs: &BTreeMap<String, omoplata_identity::CommitId>,
+) -> anyhow::Result<bool> {
+    let Ok(reg) = WorkspaceRegistry::load(WorkspaceRegistry::path_in(repo)) else {
+        return Ok(false);
+    };
+    for change in &sub.changes {
+        for ws in reg.workspaces() {
+            if &ws.change == change || ws.name == change.as_str() {
+                let (dirty, _) = is_dirty(repo, &ws.working_dir, refs.get(change.as_str()))?;
+                if dirty {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// The `queued(<queue>)` sets for every queue with waiting entries, for the

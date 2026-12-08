@@ -233,6 +233,11 @@ fn materialize_files(
 
 /// Every value carried by the landed queue heads, plus the files whose
 /// markers are malformed.
+/// How many conflict values `queue`'s reconciled head carries now.
+pub(crate) fn carried_in_queue(repo: &Repository, queue: &str) -> anyhow::Result<usize> {
+    Ok(scan_repo(repo, Some(queue), None)?.count)
+}
+
 fn scan_repo(
     repo: &Repository,
     only_queue: Option<&str>,

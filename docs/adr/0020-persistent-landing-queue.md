@@ -96,8 +96,11 @@ refused (the ADR-0011 codes). With `--watch` it polls until interrupted.
 A runner can die after `land_core` committed the landing but before the
 outcome was recorded. The entry is then still pending. Before landing an
 entry, the runner checks `is_landed_at_tip`: every change of the submission
-has a tip and the queue's public ref for it already points at that tip. If
-so the entry is recorded as landed and nothing is written to the op log.
+has a tip and the queue's public ref for it already points at that tip, and
+no workspace of those changes has edits that are not yet snapshotted (those
+go through `land_core`, which snapshots them, as `omo land` would). If so the
+entry is recorded as landed, with the conflict values the queue's
+reconciled head carries now, and nothing is written to the op log.
 
 ### 5. `queued(<queue>)` revset
 

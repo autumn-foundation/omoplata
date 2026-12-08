@@ -289,3 +289,64 @@ fn watching_runner_is_exclusive_and_lands_new_entries() {
         .success()
         .stdout(predicate::str::contains("#0  trunk  sub-a  landed"));
 }
+
+/// Review regression: a re-enqueued submission whose workspace has edits not
+/// yet snapshotted is landed (with the edits), not short-cut as recovered.
+#[test]
+fn unsnapshotted_edits_are_landed_not_treated_as_recovered() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init(root);
+    submit(root, "a", "a.txt", "alpha\n", "sub-a");
+    omo()
+        .args(["land", "sub-a", "--repo"])
+        .arg(root)
+        .assert()
+        .success();
+    let first = revset(root, "landed()");
+    std::fs::write(root.join("wc-a").join("a.txt"), "alpha two\n").unwrap();
+    queue(root, &["enqueue", "sub-a"]).success();
+    // Exit 3 matches a direct `omo land` of the same re-edit: the change
+    // reconciles against the trunk it was authored on, where its own first
+    // landing is a competing add of `a.txt`.
+    queue(root, &["run"])
+        .code(3)
+        .stdout(predicate::str::contains("already landed").not())
+        .stdout(predicate::str::contains("sub-a  landed"));
+    let second = revset(root, "landed()");
+    assert_ne!(first, second, "the new edit landed");
+    assert_eq!(second, revset(root, "ws/a"));
+}
+
+/// Review regression: recovering an entry whose landing carried conflict
+/// values reports them (and exits 3), not a clean landing.
+#[test]
+fn recovered_entry_reports_carried_values() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init(root);
+    submit(root, "base", "shared.rs", FOO, "sub0");
+    omo()
+        .args(["land", "sub0", "--repo"])
+        .arg(root)
+        .assert()
+        .success();
+    submit(root, "a", "shared.rs", FOO_A, "sub-a");
+    submit(root, "b", "shared.rs", FOO_B, "sub-b");
+    omo()
+        .args(["land", "sub-a", "--repo"])
+        .arg(root)
+        .assert()
+        .success();
+    queue(root, &["enqueue", "sub-b"]).success();
+    // The landing happened (carrying a value) but was never recorded.
+    omo()
+        .args(["land", "sub-b", "--repo"])
+        .arg(root)
+        .assert()
+        .success();
+    queue(root, &["run", "--json"])
+        .code(3)
+        .stdout(predicate::str::contains("already landed"))
+        .stdout(predicate::str::contains(r#""carried":1"#));
+}
