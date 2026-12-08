@@ -75,7 +75,8 @@ cache.
 ### Maintenance and migration
 
 - **`omo repack`** folds every loose object and every pack into one pack, then
-  removes the loose files (and emptied shard directories) and the old packs.
+  removes the loose files (keeping shard directories, which concurrent loose
+  writers may be using) and the old packs.
   It is also the **migration** for repositories written before packs: nothing
   else is required, because loose objects stay readable forever. It verifies
   each object's digest before copying and removes nothing if one fails. It

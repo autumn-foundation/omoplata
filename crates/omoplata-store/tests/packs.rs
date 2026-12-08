@@ -81,11 +81,11 @@ fn legacy_loose_repository_reads_and_migrates() {
     assert_eq!(stats.loose_removed, 3);
     let counts = repo.object_counts().unwrap();
     assert_eq!((counts.loose, counts.packs, counts.packed), (0, 1, 3));
-    // Shard directories emptied by the migration are removed.
-    let shards = fs::read_dir(repo.control_dir().join("objects").join("sha256"))
-        .unwrap()
-        .count();
-    assert_eq!(shards, 0);
+    // Shard directories are kept (a concurrent loose writer may be using one),
+    // but hold no object files.
+    for shard in fs::read_dir(repo.control_dir().join("objects").join("sha256")).unwrap() {
+        assert_eq!(fs::read_dir(shard.unwrap().path()).unwrap().count(), 0);
+    }
     let fresh = Repository::open(dir.path()).unwrap();
     assert_blob(&fresh, &a, b"alpha");
     assert_blob(&fresh, &b, b"beta");

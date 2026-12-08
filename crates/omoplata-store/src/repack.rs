@@ -244,11 +244,11 @@ impl Repository {
         }
         let mut loose_removed = 0;
         for (_, path) in loose {
+            // Shard directories stay, even when empty: a concurrent
+            // `write_object` may have just created one and be about to write
+            // into it, and writers do not take the repack lock.
             if fs::remove_file(path).is_ok() {
                 loose_removed += 1;
-            }
-            if let Some(shard) = path.parent() {
-                let _ = fs::remove_dir(shard);
             }
         }
         Ok(RepackStats {

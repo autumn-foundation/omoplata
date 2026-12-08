@@ -223,7 +223,7 @@ impl Repository {
             .join(rest)
     }
 
-    fn objects_dir(&self) -> PathBuf {
+    pub(crate) fn objects_dir(&self) -> PathBuf {
         self.control_dir().join("objects")
     }
 

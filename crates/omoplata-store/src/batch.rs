@@ -194,7 +194,16 @@ pub(crate) fn write_loose_batch(
                 return Err(e);
             }
         }
-        dirs.insert(dir);
+        // The shard and every ancestor up to `objects/` may be new: sync them
+        // all, so the new entries survive a crash before packs are retired.
+        let mut d = Some(dir.as_path());
+        while let Some(p) = d {
+            dirs.insert(p.to_path_buf());
+            if p == repo.objects_dir() {
+                break;
+            }
+            d = p.parent();
+        }
     }
     if staged.is_empty() {
         return Ok(0);
