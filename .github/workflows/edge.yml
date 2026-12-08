@@ -19,12 +19,6 @@ on:
       - .github/workflows/edge.yml
   workflow_dispatch:
 
-# A newer trunk commit supersedes an in-flight edge build. PR runs get their
-# own group so they never cancel a publishing run.
-concurrency:
-  group: edge-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
-  cancel-in-progress: true
-
 permissions:
   contents: read
 
@@ -35,6 +29,12 @@ jobs:
   build:
     name: build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    # A newer commit supersedes an in-flight build of the same target. The group
+    # is per target (so matrix jobs never cancel each other) and per ref (so PR
+    # runs never cancel trunk builds). Publishing has its own group below.
+    concurrency:
+      group: edge-build-${{ github.ref }}-${{ matrix.target }}
+      cancel-in-progress: true
     strategy:
       fail-fast: false
       matrix:
@@ -101,6 +101,12 @@ jobs:
     needs: build
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    # Publishes are serialized and never cancelled mid-flight: a cancelled
+    # publish could leave the tag, notes and assets from different commits.
+    # A newer run waits; only the newest waiting run is kept.
+    concurrency:
+      group: edge-publish
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:

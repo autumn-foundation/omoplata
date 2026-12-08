@@ -37,8 +37,11 @@ be premature.
    between builds.
 5. **Triggers.** Push to `main` and `workflow_dispatch` publish. A pull request
    that changes `edge.yml` runs the full matrix and smoke test but never
-   publishes. `concurrency` cancels a superseded trunk build; PR runs use a
-   separate group so they never cancel a publishing run.
+   publishes.
+6. **Concurrency.** Build jobs cancel a superseded build of the same target
+   on the same ref. The `publish` job is in its own `edge-publish` group with
+   `cancel-in-progress: false`, so a publish already moving the tag and
+   replacing assets always finishes; a newer run waits for it.
 
 ## Consequences
 
