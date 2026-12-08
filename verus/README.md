@@ -243,6 +243,23 @@ The shipping code (`crates/omoplata-work/src/landed_ref.rs`) is guarded by unit
 tests and proptests of N1-N4 and N6, and by CLI tests of the push path through
 `sync::respond` and of the migration in `crates/omoplata-cli/tests/hosted_remote.rs`.
 
+`omoplata_reland_model.rs` — verified as **`10 verified, 0 errors`**, with no `assume` / `admit` /
+`external_body`. It models one file of the landing fold (ADR-0023): content is
+an opaque int, the structural driver is uninterpreted, and a queue holds its
+head, each landed change's landed content, and each change's authoring base.
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **E1** re-landing unchanged content keeps the head, with no conflict | `e1_unchanged_reland_is_a_no_op` | fully proven |
+| **E2** re-landing an edit onto an untouched head yields the edit cleanly | `e2_reland_applies_the_edit` | fully proven |
+| **E3** the trivial step's result is the head or the change | `e3_trivial_result_is_a_side` | fully proven |
+| **E4** a landed change bases on its landing; a landing records the next base and leaves others | `e4_landed_change_bases_on_its_landing`, `e4_unlanded_change_bases_on_its_authoring`, `e4_landing_records_the_next_base`, `e4_landing_leaves_other_bases` | fully proven |
+| **E5** land v1 then v2 ends at v2 cleanly; the old rule sends the re-land to the driver | `e5_edit_then_reland_ends_at_the_edit`, `e5_old_rule_sends_the_reland_to_the_driver` | fully proven |
+
+The shipping code (`crates/omoplata-work/src/relanding.rs`) is guarded by unit
+tests and proptests of E1-E3, and by CLI tests in
+`crates/omoplata-cli/tests/reland.rs`.
+
 ## Running the proofs
 
 ```bash

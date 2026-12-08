@@ -51,6 +51,7 @@ mod landing;
 mod oplog;
 mod provenance;
 mod queue;
+mod relanding;
 mod remote;
 mod revset;
 mod stack;
@@ -77,6 +78,7 @@ pub use queue::{
     ApprovalShortfall, BatchGates, LandResult, QueueGates, QueuePolicy, QueueRegistry,
     WHOLE_FILE_SUPPORT,
 };
+pub use relanding::{change_base, trivial_merge, trivial_three_way, ChangeBase, TrivialMerge};
 pub use remote::{copy_closure, Remote, RemoteRegistry};
 pub use revset::{eval, parse, query, MapContext, RevExpr, RevsetContext};
 pub use stack::{absorb, Stack};

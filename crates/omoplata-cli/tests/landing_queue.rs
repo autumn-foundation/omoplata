@@ -306,11 +306,11 @@ fn unsnapshotted_edits_are_landed_not_treated_as_recovered() {
     let first = revset(root, "landed()");
     std::fs::write(root.join("wc-a").join("a.txt"), "alpha two\n").unwrap();
     queue(root, &["enqueue", "sub-a"]).success();
-    // Exit 3 matches a direct `omo land` of the same re-edit: the change
-    // reconciles against the trunk it was authored on, where its own first
-    // landing is a competing add of `a.txt`.
+    // Clean, like a direct `omo land` of the same re-edit: the change diffs
+    // from its own landed tip, so only the edit is new (ADR-0023). Before that
+    // its first landing read as a competing add of `a.txt` and this exited 3.
     queue(root, &["run"])
-        .code(3)
+        .code(0)
         .stdout(predicate::str::contains("already landed").not())
         .stdout(predicate::str::contains("sub-a  landed"));
     let second = revset(root, "landed()");
