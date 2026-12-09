@@ -100,13 +100,23 @@ pub(crate) fn cmd_pending(
 fn describe(p: &ProcessedEntry) -> String {
     let e = &p.entry;
     match &p.outcome {
-        EntryOutcome::Landed { message, carried } if *carried > 0 => format!(
-            "{}  {}  {}  landed: {message} (queue head carries {carried} conflict value(s))",
-            e.seq, e.queue, e.submission
-        ),
-        EntryOutcome::Landed { message, .. } => {
+        EntryOutcome::Landed {
+            message,
+            carried,
+            batch,
+        } => {
+            let how = if *batch > 1 {
+                format!("landed in a batch of {batch}")
+            } else {
+                "landed".to_owned()
+            };
+            let tail = if *carried > 0 {
+                format!(" (queue head carries {carried} conflict value(s))")
+            } else {
+                String::new()
+            };
             format!(
-                "{}  {}  {}  landed: {message}",
+                "{}  {}  {}  {how}: {message}{tail}",
                 e.seq, e.queue, e.submission
             )
         }
@@ -129,6 +139,9 @@ pub(crate) struct RunOptions {
     pub(crate) interval: Duration,
     /// Print each outcome as one JSON line.
     pub(crate) json: bool,
+    /// Land up to this many contiguous same-queue entries in one landing
+    /// (ADR-0025). 1 lands one entry at a time.
+    pub(crate) batch: usize,
 }
 
 /// `omo queue run` — become the repository's single landing runner and land
@@ -161,36 +174,43 @@ pub(crate) fn cmd_run(repo: Option<PathBuf>, opts: &RunOptions) -> anyhow::Resul
     let mut refused = false;
     let mut carried = false;
     loop {
-        let head = LandingQueue::load(LandingQueue::path_in(&repo))?
-            .head(filter)
-            .cloned();
-        let Some(entry) = head else {
+        let entries: Vec<PendingEntry> = LandingQueue::load(LandingQueue::path_in(&repo))?
+            .batch(filter, opts.batch)
+            .into_iter()
+            .cloned()
+            .collect();
+        if entries.is_empty() {
             if opts.watch {
                 std::thread::sleep(opts.interval);
                 continue;
             }
             break;
-        };
-        let outcome = run_entry(&repo, &entry)?;
-        match &outcome {
-            EntryOutcome::Refused { .. } => refused = true,
-            EntryOutcome::Landed { carried: n, .. } => carried |= *n > 0,
         }
-        let processed = ProcessedEntry {
-            entry: entry.clone(),
-            outcome: outcome.clone(),
-        };
-        let recorded = LandingQueue::mutate_locked(&repo, |q| Ok(q.complete(entry.seq, outcome)))?;
-        if !recorded {
-            eprintln!(
-                "landing runner: {} was withdrawn while it was being landed; its outcome is not recorded",
-                entry.seq
-            );
+        let done = run_batch(&repo, &entries)?;
+        for p in &done {
+            match &p.outcome {
+                EntryOutcome::Refused { .. } => refused = true,
+                EntryOutcome::Landed { carried: n, .. } => carried |= *n > 0,
+            }
         }
-        if opts.json {
-            report::print_json(&processed)?;
-        } else {
-            println!("{}", describe(&processed));
+        let recorded = LandingQueue::mutate_locked(&repo, |q| {
+            Ok(done
+                .iter()
+                .map(|p| q.complete(p.entry.seq, p.outcome.clone()))
+                .collect::<Vec<bool>>())
+        })?;
+        for (p, recorded) in done.iter().zip(recorded) {
+            if !recorded {
+                eprintln!(
+                    "landing runner: {} was withdrawn while it was being landed; its outcome is not recorded",
+                    p.entry.seq
+                );
+            }
+            if opts.json {
+                report::print_json(p)?;
+            } else {
+                println!("{}", describe(p));
+            }
         }
     }
     if refused {
@@ -200,6 +220,87 @@ pub(crate) fn cmd_run(repo: Option<PathBuf>, opts: &RunOptions) -> anyhow::Resul
     } else {
         Ok(exit::OK)
     }
+}
+
+/// Land a non-empty prefix of `entries` (a [`LandingQueue::batch`]) and
+/// return its outcomes in order (ADR-0025).
+///
+/// The batch is first trimmed to the entries that can share one landing:
+/// it stops before an entry whose submission does not load, that is already
+/// landed at its tip (crash recovery handles that one on its own turn), or
+/// that shares a change with an earlier entry. Two or more entries go to
+/// [`land_core`] together, the same call `omo land a b c` makes, so the batch
+/// passes every gate a direct batch landing does. If the queue refuses the
+/// batch, the runner retries its first half, and so on down to the head
+/// alone (D6): an entry is only ever refused by an attempt that held it
+/// alone, and what a refused batch leaves pending is batched again next.
+fn run_batch(repo: &Repository, entries: &[PendingEntry]) -> anyhow::Result<Vec<ProcessedEntry>> {
+    let mut n = batchable_prefix(repo, entries)?;
+    while n > 1 {
+        let ids: Vec<String> = entries[..n]
+            .iter()
+            .map(|e| e.submission.to_string())
+            .collect();
+        match land_core(repo, &ids, &entries[0].queue) {
+            Ok(report) => {
+                let landed = entries[..n]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, entry)| ProcessedEntry {
+                        entry: entry.clone(),
+                        outcome: EntryOutcome::Landed {
+                            message: report
+                                .landed
+                                .get(i)
+                                .map(|(_, m)| m.clone())
+                                .unwrap_or_default(),
+                            carried: report.rec.carried,
+                            batch: n,
+                        },
+                    })
+                    .collect();
+                return Ok(landed);
+            }
+            Err(e) => {
+                let half = n / 2;
+                eprintln!(
+                    "landing runner: {} refused a batch of {n} ({e:#}); retrying the first {half}",
+                    entries[0].queue
+                );
+                n = half;
+            }
+        }
+    }
+    let head = &entries[0];
+    Ok(vec![ProcessedEntry {
+        entry: head.clone(),
+        outcome: run_entry(repo, head)?,
+    }])
+}
+
+/// How many leading entries of `entries` may land in one `land_core` call:
+/// stop before one whose submission does not load, that is already landed at
+/// its tip, or that shares a change with an earlier entry. Each of those
+/// takes the one-entry path on its own turn.
+fn batchable_prefix(repo: &Repository, entries: &[PendingEntry]) -> anyhow::Result<usize> {
+    if entries.len() < 2 {
+        return Ok(entries.len());
+    }
+    let refs = OpLog::load(oplog_path(repo))?.refs_now();
+    let queues = QueueRegistry::load(QueueRegistry::path_in(repo))?;
+    let mut seen = std::collections::BTreeSet::new();
+    for (i, entry) in entries.iter().enumerate() {
+        let Ok(sub) = load_submission(repo, &entry.submission) else {
+            return Ok(i);
+        };
+        if is_landed_at_tip(&refs, &sub, &entry.queue, |q| queues.get(q).is_some())
+            || sub.changes.iter().any(|c| seen.contains(c))
+        {
+            return Ok(i);
+        }
+        seen.extend(sub.changes.iter().cloned());
+    }
+    Ok(entries.len())
 }
 
 /// Land one entry, turning a refusal into an outcome. Only failures of the
@@ -229,6 +330,7 @@ fn run_entry(repo: &Repository, entry: &PendingEntry) -> anyhow::Result<EntryOut
                 sub.id, entry.queue
             ),
             carried: crate::resolve::carried_in_queue(repo, &entry.queue)?,
+            batch: 1,
         });
     }
     Ok(
@@ -240,6 +342,7 @@ fn run_entry(repo: &Repository, entry: &PendingEntry) -> anyhow::Result<EntryOut
                     .map(|(_, m)| m.clone())
                     .unwrap_or_default(),
                 carried: report.rec.carried,
+                batch: 1,
             },
             Err(e) => EntryOutcome::Refused {
                 reason: format!("{e:#}"),

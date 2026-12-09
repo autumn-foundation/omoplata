@@ -374,3 +374,150 @@ fn deleted_workspace_does_not_block_recovery() {
         ))
         .stdout(predicate::str::contains("sub-b  landed"));
 }
+
+/// How many times the op log advanced `reconciled/<queue>`: one per landing.
+fn landings(root: &Path, queue: &str) -> usize {
+    let out = omo()
+        .args(["op", "log", "--repo"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let needle = format!("reconciled/{queue}");
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .filter(|l| l.contains(&needle))
+        .count()
+}
+
+/// ADR-0025: `--batch N` lands contiguous same-queue entries in one landing,
+/// with the same per-entry outcomes and the same landed state as one by one.
+#[test]
+fn batched_runner_lands_disjoint_entries_in_one_landing() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init(root);
+    submit(root, "a", "a.txt", "alpha\n", "sub-a");
+    submit(root, "b", "b.txt", "beta\n", "sub-b");
+    submit(root, "c", "c.txt", "gamma\n", "sub-c");
+    queue(root, &["enqueue", "sub-a", "sub-b", "sub-c"]).success();
+    let waiting = revset(root, "queued()");
+
+    queue(root, &["run", "--batch", "8"]).code(0).stdout(
+        predicate::str::is_match(
+            r"(?s)#0  trunk  sub-a  landed in a batch of 3.*#1  trunk  sub-b  landed in a batch of 3.*#2  trunk  sub-c  landed in a batch of 3",
+        )
+        .unwrap(),
+    );
+    assert_eq!(landings(root, "trunk"), 1, "one landing for the batch");
+    assert!(revset(root, "queued()").is_empty());
+    assert_eq!(revset(root, "landed()"), waiting);
+    queue(root, &["pending", "--history", "--json"])
+        .success()
+        .stdout(predicate::str::contains(r#""batch":3"#));
+}
+
+/// ADR-0025 D6: a batch the queue refuses is bisected down to its head, so a
+/// bad entry is refused alone and the entries around it still land, exactly
+/// the outcomes of the one-by-one runner.
+#[test]
+fn refused_batch_is_bisected_and_only_the_bad_entry_is_refused() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init(root);
+    queue(root, &["add", "strict-q"]).success();
+    submit(root, "base", "shared.rs", FOO, "sub0");
+    omo()
+        .args(["land", "sub0", "--queue", "strict-q", "--repo"])
+        .arg(root)
+        .assert()
+        .success();
+    submit(root, "a", "shared.rs", FOO_A, "sub-a");
+    submit(root, "b", "shared.rs", FOO_B, "sub-b");
+    submit(root, "c", "other.txt", "independent\n", "sub-c");
+    submit(root, "d", "more.txt", "more\n", "sub-d");
+
+    queue(
+        root,
+        &[
+            "enqueue", "sub-a", "sub-b", "sub-c", "sub-d", "--queue", "strict-q",
+        ],
+    )
+    .success();
+    queue(root, &["run", "--queue", "strict-q", "--batch", "4"])
+        .code(1)
+        .stdout(predicate::str::contains("sub-a  landed"))
+        .stdout(predicate::str::contains(
+            "sub-b  refused: queue strict-q refuses carried",
+        ))
+        .stdout(predicate::str::contains("sub-c  landed in a batch of 2"))
+        .stdout(predicate::str::contains("sub-d  landed in a batch of 2"));
+    assert!(revset(root, "queued(strict-q)").is_empty());
+    let landed = revset(root, "landed(strict-q)");
+    assert!(!landed.contains(revset(root, "ws/b").trim()));
+    for ws in ["ws/a", "ws/c", "ws/d"] {
+        assert!(landed.contains(revset(root, ws).trim()), "{ws} landed");
+    }
+}
+
+/// ADR-0025 D3: unfiltered, a batch never spans queues, so a younger trunk
+/// entry does not land before an older entry of another queue.
+#[test]
+fn batch_stops_at_an_entry_of_another_queue() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init(root);
+    queue(root, &["add", "side", "--allow-carried"]).success();
+    submit(root, "a", "a.txt", "alpha\n", "sub-a");
+    submit(root, "b", "b.txt", "beta\n", "sub-b");
+    submit(root, "c", "c.txt", "gamma\n", "sub-c");
+    submit(root, "d", "d.txt", "delta\n", "sub-d");
+    queue(root, &["enqueue", "sub-a", "sub-b"]).success();
+    queue(root, &["enqueue", "sub-c", "--queue", "side"]).success();
+    queue(root, &["enqueue", "sub-d"]).success();
+    queue(root, &["run", "--batch", "8"]).code(0).stdout(
+        predicate::str::is_match(
+            r"(?s)#0  trunk  sub-a  landed in a batch of 2.*#1  trunk  sub-b  landed in a batch of 2.*#2  side  sub-c  landed: .*#3  trunk  sub-d  landed: ",
+        )
+        .unwrap(),
+    );
+    assert_eq!(landings(root, "trunk"), 2);
+}
+
+/// ADR-0025: an entry already landed at its tip (a crashed runner) is not
+/// put in a batch; it is recovered on its own turn and the rest still batch.
+#[test]
+fn batch_stops_before_an_already_landed_entry() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init(root);
+    submit(root, "a", "a.txt", "alpha\n", "sub-a");
+    submit(root, "b", "b.txt", "beta\n", "sub-b");
+    submit(root, "c", "c.txt", "gamma\n", "sub-c");
+    submit(root, "d", "d.txt", "delta\n", "sub-d");
+    queue(root, &["enqueue", "sub-a", "sub-b", "sub-c", "sub-d"]).success();
+    omo()
+        .args(["land", "sub-b", "--repo"])
+        .arg(root)
+        .assert()
+        .success();
+    queue(root, &["run", "--batch", "8"])
+        .code(0)
+        .stdout(predicate::str::contains("sub-a  landed: "))
+        .stdout(predicate::str::contains(
+            "sub-b  landed: Submission sub-b was already landed",
+        ))
+        .stdout(predicate::str::contains("sub-c  landed in a batch of 2"))
+        .stdout(predicate::str::contains("sub-d  landed in a batch of 2"));
+}
+
+#[test]
+fn batch_of_zero_is_rejected() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init(root);
+    queue(root, &["run", "--batch", "0"])
+        .code(2)
+        .stderr(predicate::str::contains("--batch"));
+}

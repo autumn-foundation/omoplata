@@ -10,7 +10,50 @@ fn landed(message: &str) -> EntryOutcome {
     EntryOutcome::Landed {
         message: message.to_owned(),
         carried: 0,
+        batch: 1,
     }
+}
+
+fn subs_of(batch: &[&PendingEntry]) -> Vec<String> {
+    batch.iter().map(|e| e.submission.to_string()).collect()
+}
+
+#[test]
+fn batch_is_the_head_and_the_same_queue_entries_right_behind_it() {
+    let mut q = LandingQueue::new();
+    for (s, queue) in [
+        ("a", "trunk"),
+        ("b", "trunk"),
+        ("c", "trunk"),
+        ("d", "release"),
+        ("e", "trunk"),
+    ] {
+        q.enqueue(sid(s), queue).unwrap();
+    }
+    // Unfiltered: the run stops at the first entry of another queue (D3), so
+    // `e` never lands ahead of the older `d`.
+    assert_eq!(subs_of(&q.batch(None, 8)), ["a", "b", "c"]);
+    // At most `max` entries (D4); `max` 0 still lands the head alone.
+    assert_eq!(subs_of(&q.batch(None, 2)), ["a", "b"]);
+    assert_eq!(subs_of(&q.batch(None, 1)), ["a"]);
+    assert_eq!(subs_of(&q.batch(None, 0)), ["a"]);
+    // Filtered: entries of other queues are not in the filtered order, so
+    // the trunk run continues past `d` (D2 is about the filtered order).
+    assert_eq!(subs_of(&q.batch(Some("trunk"), 8)), ["a", "b", "c", "e"]);
+    assert_eq!(subs_of(&q.batch(Some("release"), 8)), ["d"]);
+    assert!(q.batch(Some("nope"), 8).is_empty());
+    assert!(LandingQueue::new().batch(None, 8).is_empty());
+}
+
+#[test]
+fn landed_outcome_without_batch_field_reads_as_landed_alone() {
+    // Queue files written before ADR-0025 have no `batch` field.
+    let old = r#"{"outcome":"landed","message":"m","carried":0}"#;
+    let parsed: EntryOutcome = serde_json::from_str(old).unwrap();
+    assert_eq!(parsed, landed("m"));
+    // And a lone landing is written without it, as before.
+    let json = serde_json::to_string(&landed("m")).unwrap();
+    assert!(!json.contains("batch"), "{json}");
 }
 
 #[test]
@@ -224,6 +267,7 @@ enum Op {
     Enqueue(u8, bool),
     Dequeue(u8, bool),
     CompleteHead(Option<bool>),
+    CompleteBatch(Option<bool>, usize, usize),
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -231,6 +275,8 @@ fn op() -> impl Strategy<Value = Op> {
         (0u8..6, any::<bool>()).prop_map(|(s, q)| Op::Enqueue(s, q)),
         (0u8..6, any::<bool>()).prop_map(|(s, q)| Op::Dequeue(s, q)),
         proptest::option::of(any::<bool>()).prop_map(Op::CompleteHead),
+        (proptest::option::of(any::<bool>()), 0usize..6, 0usize..6)
+            .prop_map(|(f, max, cut)| Op::CompleteBatch(f, max, cut)),
     ]
 }
 
@@ -271,6 +317,35 @@ proptest! {
                         prop_assert!(q.complete(head.seq, landed("ok")));
                         prop_assert_eq!(q.pending_in(filter).count(), before - 1);
                         done.insert(head.seq);
+                    }
+                }
+                Op::CompleteBatch(filter, max, cut) => {
+                    let filter = filter.map(qname);
+                    let order: Vec<PendingEntry> = q.pending_in(filter).cloned().collect();
+                    let batch: Vec<PendingEntry> = q.batch(filter, max).into_iter().cloned().collect();
+                    // D1: empty exactly when nothing matches; else starts at the head.
+                    prop_assert_eq!(batch.is_empty(), order.is_empty());
+                    if let Some(first) = batch.first() {
+                        prop_assert_eq!(Some(first), q.head(filter));
+                        // D2: a prefix of the filtered order. D3: one queue. D4: bounded.
+                        prop_assert_eq!(&batch[..], &order[..batch.len()]);
+                        prop_assert!(batch.iter().all(|e| e.queue == first.queue));
+                        prop_assert!(batch.len() <= max.max(1));
+                        // Maximal: stopped by the bound, the end, or another queue.
+                        if batch.len() < max.max(1) {
+                            if let Some(next) = order.get(batch.len()) {
+                                prop_assert_ne!(&next.queue, &first.queue);
+                            }
+                        }
+                        // D5: the runner completes a non-empty prefix of the
+                        // batch (bisection or trimming); that shrinks pending.
+                        let keep = 1 + cut % batch.len();
+                        let before = q.pending().len();
+                        for e in &batch[..keep] {
+                            prop_assert!(q.complete(e.seq, landed("ok")));
+                            done.insert(e.seq);
+                        }
+                        prop_assert_eq!(q.pending().len(), before - keep);
                     }
                 }
             }

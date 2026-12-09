@@ -106,7 +106,7 @@ directory); `init`/`status` take a positional path.
 | `omo queue add <name>` | Register a landing queue with its policy: `--validate CMD` (P9 validator, `{}` = content dir), `--allow-carried`, `--no-approval`, `--min-approvals N`, `--reviewer NAME` (repeatable), `--exclude-author`, `--attested` (count only approvals signed by a trusted key, ADR-0018), `--description`. Registered queues default strict (carried values refused); the implicit `trunk` is permissive. | `omo queue add release-1.2 --validate './regression.sh {}'` |
 | `omo queue list` | List queues (including the implicit `trunk`) with their policies. | `omo queue list` |
 | `omo queue enqueue <id...> [--queue Q]` / `dequeue <id>` / `pending [--history] [--json]` | Put submissions in line to land, withdraw one, or list what is waiting (and, with `--history`, what the runner recently landed or refused). Gates run when the runner reaches an entry (ADR-0020). | `omo queue enqueue sub-101 --queue release-1.2` |
-| `omo queue run [--queue Q] [--watch] [--interval-ms N] [--json]` | The repository's single landing runner: land waiting entries oldest first through each queue's policy, record a refusal and move on. Drains and exits 0 / 3 (carried) / 1 (something refused); `--watch` keeps landing new entries until interrupted. A second runner exits 2 (ADR-0020). | `omo queue run --watch` |
+| `omo queue run [--queue Q] [--watch] [--interval-ms N] [--batch N] [--json]` | The repository's single landing runner: land waiting entries oldest first through each queue's policy, record a refusal and move on. `--batch N` lands up to N contiguous entries of one queue in one landing and bisects a refused batch down to its head (ADR-0025). Drains and exits 0 / 3 (carried) / 1 (something refused); `--watch` keeps landing new entries until interrupted. A second runner exits 2 (ADR-0020). | `omo queue run --watch --batch 8` |
 
 ### Remotes and distribution (ADR-0010, Phase 1)
 
@@ -289,8 +289,9 @@ shipped** — recorded here so the reductions stay honest:
 - **The landing queue is a file plus one polling runner, not a socket daemon.**
   `omo queue enqueue` gives standing membership, `queued()` sees it, and
   `omo queue run [--watch]` is the single runner that lands entries in arrival
-  order through each queue's policy (ADR-0020, Q1-Q6 Verus-checked). The
-  runner lands one entry at a time (no Tier-0 batching through the queue),
+  order through each queue's policy (ADR-0020, Q1-Q6 Verus-checked);
+  `--batch N` lands contiguous entries of one queue together and bisects a
+  refused batch so refusals stay individual (ADR-0025, D1-D6). The runner
   polls for new entries, and `omo push`/`omo serve` still land synchronously;
   the IPC daemon of ADR-0008 Option C remains future work.
 - **Approvals are attested only where a queue asks.** Queues can require N
