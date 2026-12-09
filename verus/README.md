@@ -322,3 +322,21 @@ Dropping `q != p` from `retire_pre`, or searching with `<=` for `<`, each makes
 verification fail. The shipping code (`crates/omoplata-store/src/{pack,repack,lib}.rs`)
 is guarded by unit tests, the op-sequence proptest and the concurrent
 repack-while-reading test in `crates/omoplata-store/tests/packs.rs`.
+
+`omoplata_push_queue_model.rs` — verified as **`7 verified, 0 errors`**, with no `assume` / `admit` /
+`external_body`. It models queued pushes on the landing authority (ADR-0026): the authority's change
+refs, stored submission records and landing queue, and `admit_push` plus the locked transaction that
+stores, moves refs and enqueues as one step.
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **W1** no push moves a change of a submission waiting in any queue | `w1_pending_tips_frozen` | fully proven |
+| **W2** a refused push and an identical retry change nothing | `w2_not_enqueued_is_noop` | fully proven |
+| **W3** an admitted push moves only the pushed changes' refs | `w3_only_pushed_refs_move` | fully proven |
+| **W4** the queue stays well formed (Q1, Q2) and every waiting submission has a record | `w4_step_preserves_wf` | fully proven |
+| **W5** an admitted push waits in its queue at its pushed tips under its pushed record | `w5_admitted_push_is_queued` | fully proven |
+| **W6** no push changes a waiting submission's stored record | `w6_pending_records_stable` | fully proven |
+
+Dropping the frozen-tip check from `decide` makes W1 and W5 fail. The shipping code
+(`crates/omoplata-work/src/push_admission.rs`, `enqueue_pushed` in `crates/omoplata-cli/src/lib.rs`) is
+guarded by unit tests and `crates/omoplata-cli/tests/push_enqueue.rs`, over a path and over HTTP.

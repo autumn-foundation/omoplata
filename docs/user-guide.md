@@ -667,6 +667,44 @@ remote registered with `--attested` (ADR-0018): there an approval counts only
 if it is signed over the pushed content by a key in the *remote's* reviewer
 keyring. Other queues honour the recorded approval as given.
 
+#### Queueing a push on the remote (ADR-0026)
+
+A synchronous push holds your connection through the whole landing, validator
+included. When the authority runs a landing runner (`omo queue run --watch
+[--batch N]`, see "The landing queue" above), push with `--enqueue` instead:
+the remote checks approval at once, records the submission and its tips, and
+queues it. Its runner applies the rest of the queue's policy at the entry's
+turn.
+
+```console
+$ omo push origin sub-7 --enqueue
+pushed sub-7 to origin (queue trunk): queued in trunk as #12 (position 3)
+$ omo queue pending --remote origin --history
+#10  trunk  sub-5
+#11  trunk  sub-6
+#12  trunk  sub-7
+#9  trunk  sub-4  landed: Submission sub-4 landed in queue trunk
+```
+
+Pushing the same submission again, unchanged, is safe: the remote answers
+`already queued in trunk as #12`. While an entry waits, **its changes are
+frozen**: no push (queued or not, yours or anyone's) may move their tips or
+replace the submission's record, so the runner lands exactly what was queued.
+To change waiting work, withdraw it and push again:
+
+```console
+$ omo push origin sub-7 --enqueue
+error: push refused: change ws/agent-7 belongs to submission sub-7, waiting in "trunk" as entry #12; …
+$ omo queue dequeue sub-7 --remote origin
+withdrew sub-7 (#12) from trunk on origin
+$ omo push origin sub-7 --enqueue
+pushed sub-7 to origin (queue trunk): queued in trunk as #13 (position 3)
+```
+
+Over HTTP these are `POST /enqueue`, `GET /queue` and `POST /dequeue`. A
+server older than ADR-0026 answers 404 and `omo push --enqueue` says so; it
+never falls back to landing.
+
 When two developers change the **same file**, git makes the second one rebase or
 rejects the push as a non-fast-forward. omoplata **merges** — and it does so
 *automatically as part of landing*. `omo land` (and `omo push`) fold the landing
@@ -819,7 +857,7 @@ the remaining two are deliberate omissions, not pending work:
 | `git reflog` | `omo op log` | Bi-temporal op log, newest first (§6). |
 | *(no clean analog)* | `omo op undo` | True inverse of the last op; not just a pointer you read. |
 | `git rev-list` / set ops | `omo revset '<expr>'` | `a & b`, `a \| b`, `~a`, `all()`, `heads()`, `draft()`, `public()`, `landed(q)`, `queued(q)`. |
-| *(GitHub merge queue)* | `omo queue enqueue <id>` + `omo queue run --watch [--batch N]` | Ordered landing by one runner through the queue's policy; refusals are recorded and skipped (ADR-0020); `--batch` lands contiguous entries together and bisects a refused batch (ADR-0025). |
+| *(GitHub merge queue)* | `omo queue enqueue <id>` (or `omo push <remote> <id> --enqueue`) + `omo queue run --watch [--batch N]` | Ordered landing by one runner through the queue's policy; refusals are recorded and skipped (ADR-0020); `--batch` lands contiguous entries together and bisects a refused batch (ADR-0025); a queued push is frozen until it lands or is withdrawn (ADR-0026). |
 | `git rebase` | `omo rebase <base> <mine> <onto>` | Never fails; overlaps carried as conflict values. |
 | *(rebase-as-recorded-value)* | `omo autorebase <base> <mine> <onto>` | Records the move on both time axes + change graph. |
 | `git fsck` (round-trip sense) | `omo git verify <git-dir>` | Runs the I9 round-trip gate over every object. |
@@ -1452,8 +1490,8 @@ what is not yet the real thing:
   `omo queue enqueue` + `omo queue run [--watch]` give standing membership,
   arrival-order landing, one runner at a time and the `queued()` revset
   (ADR-0020), and `--batch N` lands contiguous entries together (ADR-0025),
-  but the runner polls rather than being notified, and `omo push` /
-  `omo serve` still land synchronously on the authority. `omo land` also still
+  and `omo push --enqueue` hands pushed work to the authority's queue
+  (ADR-0026), but the runner polls rather than being notified. `omo land` also still
   lands immediately, without waiting its turn. Approvals are counted per distinct reviewer
   (ADR-0015) and are attested only on `--attested` queues (ADR-0018); elsewhere
   a reviewer is a name the client asserts. Signing keys are plain files. Backport carries

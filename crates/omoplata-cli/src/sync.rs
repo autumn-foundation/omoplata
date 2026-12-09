@@ -18,6 +18,14 @@
 //! * `POST /push` → a [`PushPayload`] JSON; the server writes the objects,
 //!   records the change tips, and lands the submission through *its* policy,
 //!   returning a [`PushResult`].
+//! * `POST /enqueue` → a [`PushPayload`] JSON; the server writes the objects,
+//!   records the change tips and the submission, and puts it in *its* landing
+//!   queue for its runner (ADR-0026), returning a [`PushResult`]. An older
+//!   server answers 404, so a client never mistakes a landing for an enqueue.
+//! * `GET /queue` → JSON `{ "pending": [...], "processed": [...] }`, the
+//!   server's landing queue (ADR-0020) as `omo queue pending --json` prints it.
+//! * `POST /dequeue` → a [`DequeuePayload`] JSON; withdraws a waiting entry,
+//!   returning a [`PushResult`].
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -135,7 +143,16 @@ pub struct PushPayload {
     pub objects: Vec<(String, String)>,
 }
 
-/// The result of a `POST /push`.
+/// The body of a `POST /dequeue`: withdraw a waiting submission (ADR-0026).
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DequeuePayload {
+    /// The submission to withdraw.
+    pub submission: String,
+    /// The queue it waits in.
+    pub queue: String,
+}
+
+/// The result of a `POST /push`, `/enqueue` or `/dequeue`.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PushResult {
     pub ok: bool,
@@ -167,18 +184,65 @@ pub fn fetch_object(base: &str, id: &str, token: Option<&str>) -> anyhow::Result
 
 /// Push a payload; returns the server's result (its land message, or an error).
 pub fn push(base: &str, payload: &PushPayload, token: Option<&str>) -> anyhow::Result<PushResult> {
+    post_json(base, "/push", payload, token)
+}
+
+/// Push a payload for the server to queue rather than land (ADR-0026);
+/// returns the server's result (where it queued it, or an error).
+pub fn enqueue(
+    base: &str,
+    payload: &PushPayload,
+    token: Option<&str>,
+) -> anyhow::Result<PushResult> {
+    post_json(base, "/enqueue", payload, token)
+}
+
+/// Withdraw a waiting submission from the server's landing queue.
+pub fn dequeue(
+    base: &str,
+    payload: &DequeuePayload,
+    token: Option<&str>,
+) -> anyhow::Result<PushResult> {
+    post_json(base, "/dequeue", payload, token)
+}
+
+/// Fetch the server's landing queue (`{pending, processed}`).
+pub fn fetch_queue(base: &str, token: Option<&str>) -> anyhow::Result<omoplata_work::LandingQueue> {
+    let resp = get(base, "/queue", token)?;
+    if resp.status == 404 {
+        anyhow::bail!("remote {base} does not serve its landing queue (it predates ADR-0026)");
+    }
+    if resp.status != 200 {
+        anyhow::bail!("remote {base}: GET /queue returned {}", resp.status);
+    }
+    serde_json::from_slice(&resp.body).context("decoding /queue response")
+}
+
+/// POST `payload` as JSON to `path` and decode the server's [`PushResult`].
+fn post_json<T: Serialize>(
+    base: &str,
+    path: &str,
+    payload: &T,
+    token: Option<&str>,
+) -> anyhow::Result<PushResult> {
     let body = serde_json::to_vec(payload)?;
-    let resp = post(base, "/push", &body, token)?;
+    let resp = post(base, path, &body, token)?;
     // The server encodes application-level refusals as `{ok:false}` with 200;
     // a non-200 is a transport/parse failure.
+    if resp.status == 404 && path != "/push" {
+        anyhow::bail!(
+            "remote {base} does not support POST {path}: it predates queued pushes \
+             (ADR-0026); upgrade it, or push without --enqueue to land synchronously"
+        );
+    }
     if resp.status != 200 {
         anyhow::bail!(
-            "remote {base}: POST /push returned {} ({})",
+            "remote {base}: POST {path} returned {} ({})",
             resp.status,
             String::from_utf8_lossy(&resp.body).trim()
         );
     }
-    serde_json::from_slice(&resp.body).context("decoding /push response")
+    serde_json::from_slice(&resp.body).with_context(|| format!("decoding {path} response"))
 }
 
 // --- server ------------------------------------------------------------------
@@ -300,23 +364,48 @@ pub fn respond(repo_path: &std::path::Path, method: &str, path: &str, body: &[u8
                 Err(e) => Reply::new(500, e.to_string().into_bytes()),
             }
         }
-        ("POST", "/push") => {
-            let result = match serde_json::from_slice::<PushPayload>(body)
+        ("POST", "/push") => push_reply(
+            serde_json::from_slice::<PushPayload>(body)
                 .context("decoding push payload")
-                .and_then(|payload| crate::accept_push(repo_path, payload))
-            {
-                Ok(message) => PushResult { ok: true, message },
-                Err(e) => PushResult {
-                    ok: false,
-                    message: e.to_string(),
-                },
-            };
-            match serde_json::to_vec(&result) {
-                Ok(body) => Reply::new(200, body),
-                Err(e) => Reply::new(500, e.to_string().into_bytes()),
-            }
-        }
+                .and_then(|payload| crate::accept_push(repo_path, payload)),
+        ),
+        ("POST", "/enqueue") => push_reply(
+            serde_json::from_slice::<PushPayload>(body)
+                .context("decoding enqueue payload")
+                .and_then(|payload| crate::accept_enqueue(repo_path, payload)),
+        ),
+        ("POST", "/dequeue") => push_reply(
+            serde_json::from_slice::<DequeuePayload>(body)
+                .context("decoding dequeue payload")
+                .and_then(|payload| crate::landq::withdraw(repo_path, &payload)),
+        ),
+        ("GET", "/queue") => match Repository::open(repo_path)
+            .map_err(anyhow::Error::from)
+            .and_then(|repo| {
+                omoplata_work::LandingQueue::load(omoplata_work::LandingQueue::path_in(&repo))
+                    .map_err(anyhow::Error::from)
+            })
+            .and_then(|lq| serde_json::to_vec(&lq).context("encoding queue"))
+        {
+            Ok(body) => Reply::new(200, body),
+            Err(e) => Reply::new(500, e.to_string().into_bytes()),
+        },
         _ => Reply::new(404, Vec::new()),
+    }
+}
+
+/// Encode an application-level outcome as a `200` [`PushResult`] reply.
+fn push_reply(outcome: anyhow::Result<String>) -> Reply {
+    let result = match outcome {
+        Ok(message) => PushResult { ok: true, message },
+        Err(e) => PushResult {
+            ok: false,
+            message: e.to_string(),
+        },
+    };
+    match serde_json::to_vec(&result) {
+        Ok(body) => Reply::new(200, body),
+        Err(e) => Reply::new(500, e.to_string().into_bytes()),
     }
 }
 

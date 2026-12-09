@@ -125,6 +125,40 @@ pub enum WorkError {
         seq: u64,
     },
 
+    /// A push would move the tip of a change that belongs to a submission
+    /// waiting in a landing queue (ADR-0026, W1). Withdraw the entry first.
+    #[error(
+        "push refused: change {change} belongs to submission {submission}, waiting in \
+         {queue:?} as entry #{seq}; its tip cannot move until it leaves the queue \
+         (withdraw it with `omo queue dequeue {submission} --queue {queue}`)"
+    )]
+    QueuedTipFrozen {
+        /// The change whose tip would move.
+        change: String,
+        /// The waiting submission it belongs to.
+        submission: String,
+        /// The queue that submission waits in.
+        queue: String,
+        /// That entry's sequence number.
+        seq: u64,
+    },
+
+    /// A push carried a different record for a submission that is waiting in
+    /// a landing queue (ADR-0026, W6). Withdraw the entry first.
+    #[error(
+        "push refused: submission {submission} is waiting in {queue:?} as entry #{seq} \
+         under a different record; withdraw it with \
+         `omo queue dequeue {submission} --queue {queue}` before pushing a new one"
+    )]
+    QueuedSubmissionChanged {
+        /// The submission.
+        submission: String,
+        /// The queue it waits in.
+        queue: String,
+        /// That entry's sequence number.
+        seq: u64,
+    },
+
     /// A submission was withdrawn from a landing queue it is not waiting in
     /// (ADR-0020).
     #[error("submission {submission} is not queued in {queue:?}")]
