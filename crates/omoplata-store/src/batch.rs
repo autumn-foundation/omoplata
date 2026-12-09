@@ -1,39 +1,42 @@
-//! Batched object writes with one durability barrier per batch (ADR-0012).
+//! Batched object writes with one durability barrier per batch (ADR-0012),
+//! published as one pack (ADR-0024).
 //!
 //! [`Repository::write_object`] is crash-atomic and durable *per object*: it
 //! stages to a temp file, `fsync`s it, `rename`s it into place, and `fsync`s the
-//! shard directory. That is two full flushes per object. On macOS, Rust's
-//! `sync_all` is `fcntl(F_FULLFSYNC)`, which flushes the drive's write cache and
-//! costs roughly 20 ms on Apple SSDs. Importing 8,436 git objects through that
-//! path spent about 340 s waiting on flushes and about 16 s computing (issue
-//! #31).
+//! shard directory. That is two full flushes and a file create per object. On
+//! macOS, Rust's `sync_all` is `fcntl(F_FULLFSYNC)`, which flushes the drive's
+//! write cache and costs roughly 20 ms on Apple SSDs. Importing 8,436 git
+//! objects through that path spent about 340 s waiting on flushes (issue #31).
 //!
-//! An [`ObjectBatch`] writes the same bytes to the same places, but moves the
-//! flushes to the end of the batch:
+//! An [`ObjectBatch`] streams every new object into **one pack file**
+//! (`crate::pack`), so a batch costs two files and two barriers whatever its
+//! size:
 //!
-//! 1. [`ObjectBatch::write`] stages each new object to a temp sibling of its
-//!    final path. **Nothing is published yet**: the object is not visible under
-//!    its content address, so no reader or later writer can see a partial one.
-//! 2. [`ObjectBatch::commit`] runs **one durability barrier** over every staged
-//!    file ([`barrier`]), then renames each temp file to its final name, then
-//!    runs a second barrier so the renames themselves are durable.
+//! 1. [`ObjectBatch::write`] appends each new object to a temporary pack.
+//!    **Nothing is published yet**: no index names the pack, so no reader or
+//!    later writer can see a partial object.
+//! 2. [`ObjectBatch::commit`] closes the pack, writes its index to a temp file,
+//!    runs **one durability barrier** over both, renames the index into place
+//!    (which publishes every object at once), then runs a second barrier so the
+//!    rename itself is durable.
 //!
 //! The invariant the per-object path guarantees still holds: **an object that
-//! is visible at its content address is complete and durable.** A crash before
-//! the first barrier leaves only temp files (which nothing reads). A crash
-//! between the barriers leaves some renames unpublished, and the next write of
-//! that object simply stages it again. The model of this state machine is
-//! machine-checked in `verus/omoplata_git_bridge_model.rs`.
+//! is visible at its content address is complete and durable** (B1, K3). A
+//! crash before the index rename leaves only an unindexed pack and temp files,
+//! which nothing reads. The models are machine-checked in
+//! `verus/omoplata_git_bridge_model.rs` (B1) and `verus/omoplata_pack_model.rs`
+//! (K1-K6).
 //!
 //! Dropping an uncommitted batch removes its temp files and publishes nothing.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::lock::temp_sibling;
-use crate::object::{Object, ObjectId};
+use crate::object::{HashAlg, Object, ObjectId};
+use crate::pack::{self, PackWriter};
 use crate::{io, Repository, StoreError};
 
 /// What a committed batch did. Returned by [`ObjectBatch::commit`].
@@ -54,23 +57,13 @@ pub struct BatchStats {
 #[derive(Debug)]
 pub struct ObjectBatch<'r> {
     repo: &'r Repository,
-    /// `(temp path, final path)` for every object staged and not yet published.
-    staged: Vec<(PathBuf, PathBuf)>,
-    /// Ids staged in this batch, so a repeated write is a no-op.
-    pending: HashSet<ObjectId>,
-    /// Shard directories that will receive a rename, synced by the second
-    /// barrier.
-    dirs: BTreeSet<PathBuf>,
+    /// The pack being written; created on the first new object.
+    writer: Option<PackWriter>,
 }
 
 impl<'r> ObjectBatch<'r> {
-    pub(crate) fn new(repo: &'r Repository) -> Self {
-        Self {
-            repo,
-            staged: Vec::new(),
-            pending: HashSet::new(),
-            dirs: BTreeSet::new(),
-        }
+    pub(crate) const fn new(repo: &'r Repository) -> Self {
+        Self { repo, writer: None }
     }
 
     /// Stage `object` and return its content address.
@@ -81,92 +74,157 @@ impl<'r> ObjectBatch<'r> {
     /// [`commit`](Self::commit) returns.
     ///
     /// # Errors
-    /// [`StoreError::Io`] if the shard directory or temp file cannot be written.
+    /// [`StoreError::Io`] if the pack cannot be written.
     pub fn write(&mut self, object: &Object) -> Result<ObjectId, StoreError> {
-        let id = object.id();
-        if self.pending.contains(&id) {
+        let bytes = object.serialize();
+        let id = ObjectId::of_serialized(HashAlg::Sha256, &bytes);
+        if self.writer.as_ref().is_some_and(|w| w.contains(&id)) {
             return Ok(id);
         }
-        let path = self.repo.object_path(&id);
-        if path.exists() {
+        if self.repo.contains_known(&id)? {
             return Ok(id);
         }
-        let dir = path
-            .parent()
-            .map_or_else(|| self.repo.control_dir(), Path::to_path_buf);
-        fs::create_dir_all(&dir).map_err(io(&dir))?;
-        let tmp = temp_sibling(&path);
-        let mut file = File::create(&tmp).map_err(io(&tmp))?;
-        file.write_all(&object.serialize()).map_err(io(&tmp))?;
-        drop(file);
-        self.staged.push((tmp, path));
-        self.pending.insert(id.clone());
-        self.dirs.insert(dir);
+        let writer = match &mut self.writer {
+            Some(w) => w,
+            slot @ None => slot.insert(PackWriter::new(&self.repo.pack_dir(), HashAlg::Sha256)?),
+        };
+        writer.add(&id, &bytes)?;
         Ok(id)
+    }
+
+    /// Whether `id` is staged in this batch or already in the store.
+    ///
+    /// # Errors
+    /// [`StoreError::CorruptPack`] or [`StoreError::Io`] if the store's packs
+    /// cannot be read.
+    pub fn contains(&self, id: &ObjectId) -> Result<bool, StoreError> {
+        if self.writer.as_ref().is_some_and(|w| w.contains(id)) {
+            return Ok(true);
+        }
+        self.repo.contains_known(id)
     }
 
     /// How many objects are staged and waiting for [`commit`](Self::commit).
     #[must_use]
-    pub const fn len(&self) -> usize {
-        self.staged.len()
+    pub fn len(&self) -> usize {
+        self.writer.as_ref().map_or(0, PackWriter::len)
     }
 
     /// Whether nothing is staged.
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.staged.is_empty()
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
-    /// Make every staged object durable, then publish it at its content address.
+    /// Make every staged object durable, then publish them all at once.
     ///
     /// Runs at most two durability barriers regardless of how many objects were
-    /// staged: one over the staged file contents before any rename, one over the
-    /// shard directories after the renames.
+    /// staged: one over the pack and its index before the index is renamed into
+    /// place, one over the pack directory after.
     ///
     /// # Errors
-    /// [`StoreError::Io`] if a barrier or a rename fails. Objects renamed before
-    /// the failure are complete (the first barrier already covered their data);
-    /// the rest stay unpublished and their temp files are removed.
+    /// [`StoreError::Io`] if writing, a barrier, or the publishing rename fails.
+    /// Nothing is published unless the index rename succeeded.
     pub fn commit(mut self) -> Result<BatchStats, StoreError> {
-        let staged = std::mem::take(&mut self.staged);
-        let dirs = std::mem::take(&mut self.dirs);
-        if staged.is_empty() {
+        let Some(writer) = self.writer.take() else {
+            return Ok(BatchStats::default());
+        };
+        if writer.len() == 0 {
             return Ok(BatchStats::default());
         }
-        let files: Vec<&Path> = staged.iter().map(|(tmp, _)| tmp.as_path()).collect();
-        barrier(&files)?;
-        let mut published = 0usize;
-        let mut rest = staged.iter();
-        for (tmp, path) in rest.by_ref() {
-            if let Err(source) = fs::rename(tmp, path) {
-                // Clean up the temp files that will now never be published.
-                let _ = fs::remove_file(tmp);
-                for (left, _) in rest {
-                    let _ = fs::remove_file(left);
-                }
-                return Err(StoreError::Io {
-                    path: path.clone(),
-                    source,
-                });
+        let done = writer.finish()?;
+        let barriers = match pack::publish(&done) {
+            Ok(n) => n,
+            Err(e) => {
+                pack::discard(&done);
+                return Err(e);
             }
-            published += 1;
-        }
-        let dirs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
-        barrier(&dirs)?;
+        };
+        self.repo.adopt_pack(&done.idx)?;
+        self.repo.maybe_roll_up();
         Ok(BatchStats {
-            published,
-            barriers: 2,
+            published: done.count,
+            barriers,
         })
     }
 }
 
-impl Drop for ObjectBatch<'_> {
-    fn drop(&mut self) {
-        // An uncommitted batch publishes nothing: remove its temp files.
-        for (tmp, _) in &self.staged {
+/// Write `objects` as loose files with two barriers in total: stage every temp
+/// file, one barrier, rename each into place, one barrier over the shard
+/// directories. Used by [`Repository::unpack`]. `objects` is consumed one at a
+/// time, so only staging paths are held in memory, never object bytes.
+pub(crate) fn write_loose_batch(
+    repo: &Repository,
+    objects: impl IntoIterator<Item = Result<(ObjectId, Vec<u8>), StoreError>>,
+) -> Result<usize, StoreError> {
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut dirs = std::collections::BTreeSet::new();
+    let mut seen = HashSet::new();
+    let cleanup = |staged: &[(PathBuf, PathBuf)]| {
+        for (tmp, _) in staged {
             let _ = fs::remove_file(tmp);
         }
+    };
+    for next in objects {
+        let (id, bytes) = match next {
+            Ok(x) => x,
+            Err(e) => {
+                cleanup(&staged);
+                return Err(e);
+            }
+        };
+        let path = repo.object_path(&id);
+        if !seen.insert(id) || path.exists() {
+            continue;
+        }
+        let dir = path
+            .parent()
+            .map_or_else(|| repo.control_dir(), Path::to_path_buf);
+        let staged_one = (|| {
+            fs::create_dir_all(&dir).map_err(io(&dir))?;
+            let tmp = temp_sibling(&path);
+            let mut file = File::create(&tmp).map_err(io(&tmp))?;
+            file.write_all(&bytes).map_err(io(&tmp))?;
+            Ok::<_, StoreError>(tmp)
+        })();
+        match staged_one {
+            Ok(tmp) => staged.push((tmp, path)),
+            Err(e) => {
+                cleanup(&staged);
+                return Err(e);
+            }
+        }
+        // The shard and every ancestor up to `objects/` may be new: sync them
+        // all, so the new entries survive a crash before packs are retired.
+        let mut d = Some(dir.as_path());
+        while let Some(p) = d {
+            dirs.insert(p.to_path_buf());
+            if p == repo.objects_dir() {
+                break;
+            }
+            d = p.parent();
+        }
     }
+    if staged.is_empty() {
+        return Ok(0);
+    }
+    let files: Vec<&Path> = staged.iter().map(|(tmp, _)| tmp.as_path()).collect();
+    if let Err(e) = barrier(&files) {
+        cleanup(&staged);
+        return Err(e);
+    }
+    for (i, (tmp, path)) in staged.iter().enumerate() {
+        if let Err(source) = fs::rename(tmp, path) {
+            cleanup(&staged[i..]);
+            return Err(StoreError::Io {
+                path: path.clone(),
+                source,
+            });
+        }
+    }
+    let dirs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+    barrier(&dirs)?;
+    Ok(staged.len())
 }
 
 /// One durability barrier over `paths` (files or directories on one volume).

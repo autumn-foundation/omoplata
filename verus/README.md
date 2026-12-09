@@ -296,3 +296,23 @@ vargo build --release                  # ~6 min; ends "vstd ... verified, 0 erro
 On a normal CI runner (with unrestricted internet), the Z3 GitHub-release 403 is
 not a factor; the `verus-verification` job in `.github/workflows/ci.yml` uses the
 same PyPI-Z3 path anyway for reproducibility.
+
+`omoplata_pack_model.rs` — verified as **`32 verified, 0 errors`**, with no `assume` / `admit` /
+`external_body`. It models the packed object store (ADR-0024): an index is a
+sequence of `(key, offset, len)` entries with keys abstracted as `u64`, and the
+store is loose objects plus packs whose contents are immutable, some durable,
+some published.
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **K1** the executable index check accepts exactly the indexes with strictly ascending keys and in-bounds ranges | `validate_index` (verified exec) | fully proven |
+| **K2** binary search finds a key iff the index lists it | `search` (verified exec), `k2_valid_index_keys_sorted` | fully proven |
+| **K3** only durable packs are published, so every visible packed object is durable, including after a crash | `k3_*`, `k3_visible_packed_is_durable` | fully proven |
+| **K4** no store step loses a visible object; repack and unpack order meet every retirement's precondition | `k4_*`, `k4_repack_may_retire`, `k4_unpack_may_retire` | fully proven |
+| **K5** a lookup round that saw an unchanged pack set cannot miss a visible object | `k5_unchanged_round_cannot_miss`, `k5_miss_is_true` | fully proven |
+| **K6** staging changes no visibility; commit publishes every staged object | `k6_staging_is_invisible`, `k6_commit_publishes_all` | fully proven |
+
+Dropping `q != p` from `retire_pre`, or searching with `<=` for `<`, each makes
+verification fail. The shipping code (`crates/omoplata-store/src/{pack,repack,lib}.rs`)
+is guarded by unit tests, the op-sequence proptest and the concurrent
+repack-while-reading test in `crates/omoplata-store/tests/packs.rs`.

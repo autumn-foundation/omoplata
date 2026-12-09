@@ -25,9 +25,32 @@ impl HashAlg {
         }
     }
 
-    fn digest_len(self) -> usize {
+    pub(crate) fn digest_len(self) -> usize {
         match self {
             HashAlg::Sha256 => 32,
+        }
+    }
+
+    /// Stable one-byte code used in pack indexes (ADR-0024).
+    pub(crate) fn code(self) -> u8 {
+        match self {
+            HashAlg::Sha256 => 1,
+        }
+    }
+
+    /// Inverse of [`code`](Self::code).
+    pub(crate) fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(HashAlg::Sha256),
+            _ => None,
+        }
+    }
+
+    /// Digest of `bytes` (an object's canonical serialization) under this
+    /// algorithm.
+    pub(crate) fn digest(self, bytes: &[u8]) -> Vec<u8> {
+        match self {
+            HashAlg::Sha256 => Sha256::digest(bytes).to_vec(),
         }
     }
 }
@@ -68,6 +91,21 @@ impl ObjectId {
     #[must_use]
     pub fn digest(&self) -> &[u8] {
         &self.digest
+    }
+
+    /// Build an id from its parts. The caller guarantees `digest` has the
+    /// algorithm's length.
+    pub(crate) fn from_parts(alg: HashAlg, digest: Vec<u8>) -> Self {
+        debug_assert_eq!(digest.len(), alg.digest_len());
+        Self { alg, digest }
+    }
+
+    /// The id of an object whose canonical serialization is `bytes`.
+    pub(crate) fn of_serialized(alg: HashAlg, bytes: &[u8]) -> Self {
+        Self {
+            alg,
+            digest: alg.digest(bytes),
+        }
     }
 
     /// Lowercase hex of the digest (no algorithm prefix).
@@ -336,15 +374,7 @@ impl Object {
     /// Content address under `alg`.
     #[must_use]
     pub fn id_with(&self, alg: HashAlg) -> ObjectId {
-        let bytes = self.serialize();
-        let digest = match alg {
-            HashAlg::Sha256 => {
-                let mut hasher = Sha256::new();
-                hasher.update(&bytes);
-                hasher.finalize().to_vec()
-            }
-        };
-        ObjectId { alg, digest }
+        ObjectId::of_serialized(alg, &self.serialize())
     }
 }
 
@@ -393,7 +423,7 @@ pub enum ObjectError {
     Corrupt(&'static str),
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {

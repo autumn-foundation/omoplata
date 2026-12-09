@@ -178,19 +178,22 @@ pub fn copy_closure(
     to: &Repository,
     root: &ObjectId,
 ) -> Result<usize, WorkError> {
-    let mut copied = 0;
     let mut stack = vec![root.clone()];
+    let mut seen = std::collections::HashSet::new();
+    // One pack for the whole closure (ADR-0024): it becomes visible in `to`
+    // all at once, after every object in it is durable.
+    let mut batch = to.batch();
     while let Some(id) = stack.pop() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
         let object = from.read_object(&id)?;
         if let Object::Tree(tree) = &object {
             for entry in tree.entries() {
                 stack.push(entry.id.clone());
             }
         }
-        if !to.has_object(&id) {
-            to.write_object(&object)?;
-            copied += 1;
-        }
+        batch.write(&object)?;
     }
-    Ok(copied)
+    Ok(batch.commit()?.published)
 }

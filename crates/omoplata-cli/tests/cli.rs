@@ -2353,3 +2353,53 @@ fn authed_serve_accepts_correct_token() {
     let _ = server.kill();
     let _ = server.wait();
 }
+
+/// ADR-0024: `omo repack` migrates loose objects into one pack, `--loose`
+/// reverses it, and objects read the same through every layout.
+#[test]
+fn repack_migrates_and_unpacks_without_changing_content() {
+    let dir = tempdir().unwrap();
+    omo().arg("init").arg(dir.path()).assert().success();
+    let file = dir.path().join("hello.txt");
+    std::fs::write(&file, b"packed or not\n").unwrap();
+    let out = omo()
+        .args(["hash", "--repo"])
+        .arg(dir.path())
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let id = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+    let cat = |expect: &str| {
+        omo()
+            .args(["cat", "--repo"])
+            .arg(dir.path())
+            .arg(&id)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(expect.to_owned()));
+    };
+
+    omo()
+        .args(["repack", "--repo"])
+        .arg(dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("packed 1 object(s)"));
+    cat("packed or not");
+    omo()
+        .args(["repack", "--repo"])
+        .arg(dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("already packed"));
+    omo()
+        .args(["repack", "--loose", "--repo"])
+        .arg(dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "unpacked 1 object(s) from 1 pack(s)",
+        ));
+    cat("packed or not");
+}

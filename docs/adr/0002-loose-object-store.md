@@ -1,6 +1,7 @@
 # ADR-0002: v1 object store is a git-style loose-object directory
 
-- Status: Accepted
+- Status: Accepted; amended by ADR-0024 (batches are written as packs, loose
+  objects stay readable and remain the format of single writes)
 - Date: 2026-07-22
 
 ## Context
