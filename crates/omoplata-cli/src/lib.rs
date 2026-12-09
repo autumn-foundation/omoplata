@@ -3520,12 +3520,22 @@ fn land_pushed(
         );
     }
 
-    save_submission(repo, submission)?;
-    let result = OpLog::mutate_locked(repo, |op_log| {
-        let landed = land_submission_in_queue(submission, &policy, &gates, &mut cg, op_log)?;
-        write_reconciled_head(op_log, &policy.name, &rec.tip);
-        Ok(landed)
-    })?;
+    // The lock was released for validation and reconciliation, so a queued
+    // push may have arrived meanwhile: admit again, and store the record and
+    // land, under one hold of the lock (ADR-0026, W1/W6).
+    let result = {
+        let _guard = repo.lock()?;
+        let log_path = oplog_path(repo);
+        let mut op_log = OpLog::load(&log_path)?;
+        let now = op_log.refs_now();
+        admit_pushed(repo, &now, &policy.name, submission, tips)?;
+        attest::require_unmoved(&now, tips)?;
+        save_submission(repo, submission)?;
+        let landed = land_submission_in_queue(submission, &policy, &gates, &mut cg, &mut op_log)?;
+        write_reconciled_head(&mut op_log, &policy.name, &rec.tip);
+        op_log.save(&log_path)?;
+        landed
+    };
     Ok(format!(
         "{} (reconciled/{} advanced to {})",
         result.message, policy.name, rec.tip
