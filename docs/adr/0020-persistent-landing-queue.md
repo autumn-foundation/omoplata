@@ -166,7 +166,8 @@ idle.
   reports that its outcome could not be recorded. The window is one
   landing.
 - The queue lands **one entry at a time**. Tier-0 batching of contiguous
-  disjoint entries (ADR-0016) through the runner is future work.
+  entries through the runner shipped as `--batch N` in
+  [ADR-0025](0025-batched-queue-runner.md).
 - Polling, not notification: a `--watch` runner notices new entries within
   `--interval-ms`. Good enough at CLI scale.
 - `omo push` and `omo serve` still land synchronously on the authority;

@@ -202,7 +202,7 @@ whatever order the stack is drained in. The shipping code is tested against
 them in `crates/omoplata-git/tests/push.rs`, which runs `git fsck --full
 --strict` on every remote it pushes to.
 
-`omoplata_landing_queue_model.rs` — verified as **`13 verified, 0 errors`**,
+`omoplata_landing_queue_model.rs` — verified as **`24 verified, 0 errors`**,
 with no `assume` / `admit` / `external_body`. It models the persistent landing
 queue (`LandingQueue`, ADR-0020): a monotonic seq counter, the pending entries,
 and the seqs that have left the queue (completed by the runner or withdrawn).
@@ -216,9 +216,15 @@ Submissions and queue names are opaque ints.
 | **Q4** a retired seq is never pending again after any later operation | `q4_retired_never_pending` | fully proven |
 | **Q5** a matching entry implies a head, and completing it shrinks the queue (a drain terminates) | `q5_head_exists`, `q5_complete_shrinks` | fully proven |
 | **Q6** the executable head computes exactly the spec head | `head_exec` (exec) | fully proven |
+| **D1** a batch is empty exactly when nothing matches, and starts at the head (ADR-0025) | `batch_exec` (exec), `d1_batch_starts_at_head` | fully proven |
+| **D2** a batch is a prefix of the filtered order: no older matching entry is skipped | `batch_exec` (via `fifo_batch`), `d2_no_overtaking` | fully proven |
+| **D3** every batch member targets the head's queue | `batch_exec` (via `fifo_batch`) | fully proven |
+| **D4** at most max(1, N) members, and maximal (ended at the queue's end or another queue's entry) | `batch_exec` (exec) | fully proven |
+| **D5** every non-empty prefix of a batch is a batch; completing one keeps `wf` and strictly shrinks the queue | `d5_prefix_is_fifo_batch`, `d5_complete_all_preserves_wf`, `d5_complete_prefix_shrinks` | fully proven |
+| **D6** bisection ends in an admitted batch of 2..=n or the head alone, the only attempt that can refuse | `d6_bisection` | fully proven |
 
 The shipping code is guarded by unit tests and a proptest that replays
-arbitrary enqueue/dequeue/complete sequences against Q1-Q5 in
+arbitrary enqueue/dequeue/complete/batch sequences against Q1-Q5 and D1-D5 in
 `crates/omoplata-work/src/landing_tests.rs`, and by CLI tests (including an
 exclusive `--watch` runner) in `crates/omoplata-cli/tests/landing_queue.rs`.
 

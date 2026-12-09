@@ -919,6 +919,13 @@ enum QueueCommand {
         /// Poll interval for `--watch`, in milliseconds.
         #[arg(long, default_value_t = 1000, value_name = "MS")]
         interval_ms: u64,
+        /// Land up to N contiguous entries of one queue in a single landing
+        /// (ADR-0025). A batch the queue refuses is halved down to its head,
+        /// so each entry gets the verdict it would get alone. 1 (the
+        /// default) lands one entry at a time.
+        #[arg(long, default_value_t = 1, value_name = "N",
+              value_parser = clap::value_parser!(u16).range(1..))]
+        batch: u16,
         /// Print each outcome as one JSON line.
         #[arg(long)]
         json: bool,
@@ -1136,6 +1143,7 @@ fn run() -> anyhow::Result<i32> {
                 queue,
                 watch,
                 interval_ms,
+                batch,
                 json,
                 repo,
             } => landq::cmd_run(
@@ -1145,6 +1153,7 @@ fn run() -> anyhow::Result<i32> {
                     watch,
                     interval: std::time::Duration::from_millis(interval_ms),
                     json,
+                    batch: usize::from(batch),
                 },
             ),
         },

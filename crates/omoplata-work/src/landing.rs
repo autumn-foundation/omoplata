@@ -22,6 +22,11 @@
 //!   because new seqs are always larger than every seq already handed out.
 //! * **Q5 (the runner drains)** — completing the head strictly shrinks the
 //!   pending set the runner is draining, so a drain terminates.
+//! * **D1-D6 (batched draining, ADR-0025)** — [`LandingQueue::batch`] is the
+//!   head plus the same-queue entries right behind it, a prefix of the
+//!   filtered landing order; any non-empty prefix of a batch is a batch, so
+//!   the runner may trim or bisect one, and an entry is refused only by an
+//!   attempt that held it alone.
 //!
 //! The runner itself (gate, reconcile, land) is the CLI's `land_core`; this
 //! module owns only membership and outcomes, the same driver-proposes /
@@ -73,12 +78,27 @@ pub enum EntryOutcome {
         message: String,
         /// Conflict values the queue's reconciled head carries after it.
         carried: usize,
+        /// How many entries landed together in the one landing that took
+        /// this entry (ADR-0025); 1 when it landed alone. Files written
+        /// before batching have no field and read as 1.
+        #[serde(default = "one", skip_serializing_if = "is_one")]
+        batch: usize,
     },
     /// The queue's policy (or the landing itself) refused it. Nothing landed.
     Refused {
         /// Why, as the landing reported it.
         reason: String,
     },
+}
+
+#[allow(clippy::missing_const_for_fn)] // serde's `default` needs a plain fn.
+fn one() -> usize {
+    1
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference.
+fn is_one(n: &usize) -> bool {
+    *n == 1
 }
 
 impl EntryOutcome {
@@ -214,6 +234,34 @@ impl LandingQueue {
         self.pending
             .iter()
             .find(|e| queue.is_none_or(|q| e.queue == q))
+    }
+
+    /// The entries the runner may land **together** next (ADR-0025): the
+    /// head, then the entries right behind it in the filtered landing order,
+    /// for as long as they target the head's queue, at most `max` in all
+    /// (`max` 0 counts as 1). Empty exactly when [`head`](Self::head) is
+    /// `None`.
+    ///
+    /// The result is always a prefix of [`pending_in`](Self::pending_in)
+    /// (D2), so no entry lands ahead of an older entry the runner is
+    /// draining, and it never mixes queues (D3). Every non-empty prefix of
+    /// it has the same properties, which is what lets the runner trim or
+    /// bisect a batch without breaking FIFO (D5).
+    #[must_use]
+    pub fn batch<'a>(&'a self, queue: Option<&'a str>, max: usize) -> Vec<&'a PendingEntry> {
+        let mut order = self.pending_in(queue);
+        let Some(head) = order.next() else {
+            return Vec::new();
+        };
+        let max = max.max(1);
+        let mut out = vec![head];
+        for e in order {
+            if out.len() >= max || e.queue != head.queue {
+                break;
+            }
+            out.push(e);
+        }
+        out
     }
 
     /// Record the runner's verdict for the entry with `seq`, moving it from

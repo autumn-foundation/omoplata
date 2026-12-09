@@ -507,6 +507,44 @@ for trunk. If a runner dies after landing an entry but before recording it,
 the next run sees the entry already landed at its tip and records it without
 landing it twice.
 
+#### Batched draining (ADR-0025)
+
+When many entries wait, `omo queue run --batch N` lands up to `N` of them in
+**one** landing: the head and the entries right behind it, as long as they
+target the same queue. That is the transaction `omo land a b c` makes: one
+approval pass, one validator run over the whole batch, one reconciliation, one
+op-log commit.
+
+```console
+$ omo queue run --batch 8
+#0  trunk  sub-a  landed in a batch of 3: Submission sub-a landed in queue trunk
+#1  trunk  sub-b  landed in a batch of 3: Submission sub-b landed in queue trunk
+#2  trunk  sub-c  landed in a batch of 3: Submission sub-c landed in queue trunk
+```
+
+A batch never overtakes: it is always a prefix of the landing order, and
+without `--queue` it stops at the first entry of another queue. It also stops
+before an entry already landed at its tip (crash recovery), one whose
+submission no longer loads, or one sharing a change with an earlier entry;
+those take their own turn. If the queue refuses a batch, the runner retries
+its first half, then the first quarter, down to the head alone, so a bad entry
+is refused **alone** and its neighbours still land:
+
+```console
+$ omo queue run --queue strict-q --batch 4
+#2  strict-q  sub-a  landed: Submission sub-a landed in queue strict-q
+#3  strict-q  sub-b  refused: queue strict-q refuses carried conflict values (1 after reconciling the landing); …
+#4  strict-q  sub-c  landed in a batch of 2: Submission sub-c landed in queue strict-q
+#5  strict-q  sub-d  landed in a batch of 2: Submission sub-d landed in queue strict-q
+```
+
+A refused batch costs extra attempts (and validator runs), so keep `--batch`
+small for a queue that refuses often. The validator of a batched landing sees
+every submission's content at once, as it does for `omo land a b c`. The
+default is `--batch 1`, one entry at a time. D1-D6 in
+`verus/omoplata_landing_queue_model.rs` machine-check the batch selection,
+its prefixes and the bisection.
+
 
 ### "Branching" today
 
@@ -781,7 +819,7 @@ the remaining two are deliberate omissions, not pending work:
 | `git reflog` | `omo op log` | Bi-temporal op log, newest first (§6). |
 | *(no clean analog)* | `omo op undo` | True inverse of the last op; not just a pointer you read. |
 | `git rev-list` / set ops | `omo revset '<expr>'` | `a & b`, `a \| b`, `~a`, `all()`, `heads()`, `draft()`, `public()`, `landed(q)`, `queued(q)`. |
-| *(GitHub merge queue)* | `omo queue enqueue <id>` + `omo queue run --watch` | Ordered landing by one runner through the queue's policy; refusals are recorded and skipped (ADR-0020). |
+| *(GitHub merge queue)* | `omo queue enqueue <id>` + `omo queue run --watch [--batch N]` | Ordered landing by one runner through the queue's policy; refusals are recorded and skipped (ADR-0020); `--batch` lands contiguous entries together and bisects a refused batch (ADR-0025). |
 | `git rebase` | `omo rebase <base> <mine> <onto>` | Never fails; overlaps carried as conflict values. |
 | *(rebase-as-recorded-value)* | `omo autorebase <base> <mine> <onto>` | Records the move on both time axes + change graph. |
 | `git fsck` (round-trip sense) | `omo git verify <git-dir>` | Runs the I9 round-trip gate over every object. |
@@ -1413,8 +1451,8 @@ what is not yet the real thing:
 - **The landing queue is a file and a polling runner, not a socket daemon.**
   `omo queue enqueue` + `omo queue run [--watch]` give standing membership,
   arrival-order landing, one runner at a time and the `queued()` revset
-  (ADR-0020), but the runner lands one entry at a time (no Tier-0 batching
-  through the queue yet), polls rather than being notified, and `omo push` /
+  (ADR-0020), and `--batch N` lands contiguous entries together (ADR-0025),
+  but the runner polls rather than being notified, and `omo push` /
   `omo serve` still land synchronously on the authority. `omo land` also still
   lands immediately, without waiting its turn. Approvals are counted per distinct reviewer
   (ADR-0015) and are attested only on `--attested` queues (ADR-0018); elsewhere
