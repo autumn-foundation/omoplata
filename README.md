@@ -105,7 +105,7 @@ directory); `init`/`status` take a positional path.
 | `omo backport <id> --to <queue>` | Land an already-landed submission into a second queue, carrying its approval forward with a certificate — *identity* (content byte-identical to the reviewed tip) or *commutation* (moved, but every changed definition matches the source queue's landed history, so nothing reviewed was altered); an invented, unreviewed definition demands re-review. Target queue gates still apply. | `omo backport sub-101 --to release-1.2` |
 | `omo queue add <name>` | Register a landing queue with its policy: `--validate CMD` (P9 validator, `{}` = content dir), `--allow-carried`, `--no-approval`, `--min-approvals N`, `--reviewer NAME` (repeatable), `--exclude-author`, `--attested` (count only approvals signed by a trusted key, ADR-0018), `--description`. Registered queues default strict (carried values refused); the implicit `trunk` is permissive. | `omo queue add release-1.2 --validate './regression.sh {}'` |
 | `omo queue list` | List queues (including the implicit `trunk`) with their policies. | `omo queue list` |
-| `omo queue enqueue <id...> [--queue Q]` / `dequeue <id>` / `pending [--history] [--json]` | Put submissions in line to land, withdraw one, or list what is waiting (and, with `--history`, what the runner recently landed or refused). Gates run when the runner reaches an entry (ADR-0020). | `omo queue enqueue sub-101 --queue release-1.2` |
+| `omo queue enqueue <id...> [--queue Q]` / `dequeue <id> [--remote R]` / `pending [--history] [--json] [--remote R]` | Put submissions in line to land, withdraw one, or list what is waiting (and, with `--history`, what the runner recently landed or refused). Gates run when the runner reaches an entry (ADR-0020). `--remote` withdraws from or lists a remote's queue (ADR-0026). | `omo queue enqueue sub-101 --queue release-1.2` |
 | `omo queue run [--queue Q] [--watch] [--interval-ms N] [--batch N] [--json]` | The repository's single landing runner: land waiting entries oldest first through each queue's policy, record a refusal and move on. `--batch N` lands up to N contiguous entries of one queue in one landing and bisects a refused batch down to its head (ADR-0025). Drains and exits 0 / 3 (carried) / 1 (something refused); `--watch` keeps landing new entries until interrupted. A second runner exits 2 (ADR-0020). | `omo queue run --watch --batch 8` |
 
 ### Remotes and distribution (ADR-0010, Phase 1)
@@ -116,7 +116,7 @@ directory); `init`/`status` take a positional path.
 | `omo remote list` / `omo remote remove <name>` | List or drop registered remotes. | `omo remote list` |
 | `omo serve [--addr A] [--token T]` | Serve a repository as a networked **landing authority** over HTTP (ADR-0010): clients `fetch`/`push` against `http://<addr>`. `--token` (or `OMO_TOKEN`) requires `Authorization: Bearer <T>` on every request; without it the server is open (loopback / trusted network). TLS is terminated at a fronting proxy/tunnel, not built in. `--addr 127.0.0.1:0` picks a free port. | `omo serve --addr 127.0.0.1:9000 --token T` |
 | `omo fetch <remote>` | Replicate a remote's landed (`public/*`) state (over a path or `http://`): copy the object closure into the local store and record each tip under `remotes/<name>/*` via the op log. Idempotent (content-addressed); private `ws/*` refs are not fetched. Then `omo switch <name>/<change>` drops onto a teammate's remote-landed work — no git round-trip. | `omo fetch origin` |
-| `omo push <remote> <id> [--queue Q]` | Land a local submission on a remote through *its* landing policy (the remote is the authority, ADR-0010): replicate the submission's content (over a path or `http://` to an `omo serve` daemon), then run the remote's approval/carried/validator/disjointness gates against the remote's landed state and land under its lock — or refuse with the reason. Content is re-validated by the remote, not trusted. | `omo push origin sub-101 --queue release-1.2` |
+| `omo push <remote> <id> [--queue Q] [--enqueue]` | Land a local submission on a remote through *its* landing policy (the remote is the authority, ADR-0010): replicate the submission's content (over a path or `http://` to an `omo serve` daemon), then run the remote's approval/carried/validator/disjointness gates against the remote's landed state and land under its lock — or refuse with the reason. Content is re-validated by the remote, not trusted. `--enqueue` puts it in the remote's landing queue for its runner instead, approval checked at once; a waiting entry's changes cannot be moved by any push until it leaves the queue (ADR-0026). | `omo push origin sub-101 --queue release-1.2` |
 | `omo reconcile <id...> [--queue Q]` | Reconcile *without* landing: fold submissions into one merged tree against **the trunk each change was authored on** (recovered from the op log — correct even for a change built on an older trunk), carrying same-definition conflicts as **values** (§5.4) instead of refusing, and write the `reconciled/<queue>` head you can `omo switch` onto (ADR-0010 Phase 3). `omo land`/`omo push` do this automatically. Exit 0 clean, 3 carrying values, 2 error; `--json` for scripts. A strict queue refuses to keep them. | `omo reconcile sub-a sub-b` |
 | `omo queue remove <name>` | Remove a queue from the registry (landed refs are kept). | `omo queue remove release-1.2` |
 
@@ -291,9 +291,11 @@ shipped** — recorded here so the reductions stay honest:
   `omo queue run [--watch]` is the single runner that lands entries in arrival
   order through each queue's policy (ADR-0020, Q1-Q6 Verus-checked);
   `--batch N` lands contiguous entries of one queue together and bisects a
-  refused batch so refusals stay individual (ADR-0025, D1-D6). The runner
-  polls for new entries, and `omo push`/`omo serve` still land synchronously;
-  the IPC daemon of ADR-0008 Option C remains future work.
+  refused batch so refusals stay individual (ADR-0025, D1-D6).
+  `omo push --enqueue` queues a pushed submission on the authority for its
+  runner, with waiting work frozen against later pushes (ADR-0026, W1-W6).
+  The runner polls for new entries; the IPC daemon of ADR-0008 Option C
+  remains future work.
 - **Approvals are attested only where a queue asks.** Queues can require N
   distinct approvals, named reviewers, and exclude the author's own approval
   (ADR-0015). A queue registered with `--attested` (ADR-0018) counts only

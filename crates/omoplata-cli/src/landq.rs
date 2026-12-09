@@ -6,7 +6,7 @@
 //! landing passes exactly the gates a direct one does.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -17,7 +17,7 @@ use omoplata_work::{
     ProcessedEntry, QueueRegistry, WorkspaceRegistry,
 };
 
-use crate::{exit, land_core, load_submission, oplog_path, report, resolve};
+use crate::{exit, land_core, load_submission, oplog_path, report, resolve, resolve_remote, sync};
 
 /// `omo queue enqueue <id...> [--queue Q]` — add submissions to the back of a
 /// queue. The queue must exist and each submission must be recorded; the
@@ -51,24 +51,85 @@ pub(crate) fn cmd_enqueue(
     Ok(())
 }
 
-/// `omo queue dequeue <id> [--queue Q]` — withdraw a waiting submission.
-pub(crate) fn cmd_dequeue(repo: Option<PathBuf>, id: &str, queue: &str) -> anyhow::Result<()> {
-    let repo = Repository::open(resolve(repo)?)?;
-    let entry = LandingQueue::mutate_locked(&repo, |q| q.dequeue(&SubmissionId::new(id), queue))?;
-    println!("withdrew {id} ({}) from {queue}", entry.seq);
+/// `omo queue dequeue <id> [--queue Q] [--remote R]` — withdraw a waiting
+/// submission, here or (ADR-0026) from a remote's queue.
+pub(crate) fn cmd_dequeue(
+    repo: Option<PathBuf>,
+    id: &str,
+    queue: &str,
+    remote: Option<&str>,
+) -> anyhow::Result<()> {
+    let payload = sync::DequeuePayload {
+        submission: id.to_owned(),
+        queue: queue.to_owned(),
+    };
+    let message = match remote {
+        None => withdraw(&resolve(repo)?, &payload)?,
+        Some(remote) => {
+            let local = Repository::open(resolve(repo)?)?;
+            let r = resolve_remote(&local, remote)?;
+            match sync::remote_base(&r.target) {
+                Some(base) => {
+                    let result = sync::dequeue(&base, &payload, r.token.as_deref())?;
+                    if !result.ok {
+                        anyhow::bail!("{}", result.message);
+                    }
+                    format!("{} on {}", result.message, r.name)
+                }
+                None => format!(
+                    "{} on {}",
+                    withdraw(Path::new(&r.target), &payload)?,
+                    r.name
+                ),
+            }
+        }
+    };
+    println!("{message}");
     Ok(())
 }
 
-/// `omo queue pending [--queue Q] [--history] [--json]` — what is waiting
-/// (and, with `--history`, what the runner recently did).
+/// Withdraw `payload.submission` from `payload.queue` in the repository at
+/// `repo_path`; the shared body of `omo queue dequeue` and `POST /dequeue`.
+pub(crate) fn withdraw(repo_path: &Path, payload: &sync::DequeuePayload) -> anyhow::Result<String> {
+    let repo = Repository::open(repo_path)?;
+    let entry = LandingQueue::mutate_locked(&repo, |q| {
+        q.dequeue(&SubmissionId::new(&payload.submission), &payload.queue)
+    })?;
+    Ok(format!(
+        "withdrew {} ({}) from {}",
+        payload.submission, entry.seq, payload.queue
+    ))
+}
+
+/// `omo queue pending [--queue Q] [--history] [--json] [--remote R]` — what is
+/// waiting (and, with `--history`, what the runner recently did), here or
+/// (ADR-0026) on a remote.
 pub(crate) fn cmd_pending(
     repo: Option<PathBuf>,
     queue: Option<&str>,
     history: bool,
     json: bool,
+    remote: Option<&str>,
 ) -> anyhow::Result<()> {
-    let repo = Repository::open(resolve(repo)?)?;
-    let lq = LandingQueue::load(LandingQueue::path_in(&repo))?;
+    let lq = match remote {
+        None => {
+            let repo = Repository::open(resolve(repo)?)?;
+            LandingQueue::load(LandingQueue::path_in(&repo))?
+        }
+        Some(remote) => {
+            let local = Repository::open(resolve(repo)?)?;
+            let r = resolve_remote(&local, remote)?;
+            match sync::remote_base(&r.target) {
+                Some(base) => sync::fetch_queue(&base, r.token.as_deref())?,
+                None => {
+                    let there = Repository::open(&r.target).with_context(|| {
+                        format!("cannot open remote {:?} at {}", r.name, r.target)
+                    })?;
+                    LandingQueue::load(LandingQueue::path_in(&there))?
+                }
+            }
+        }
+    };
     let pending: Vec<&PendingEntry> = lq.pending_in(queue).collect();
     let processed: Vec<&ProcessedEntry> = if history {
         lq.processed()

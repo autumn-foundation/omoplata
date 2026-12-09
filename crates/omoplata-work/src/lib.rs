@@ -50,6 +50,7 @@ mod landed_ref;
 mod landing;
 mod oplog;
 mod provenance;
+mod push_admission;
 mod queue;
 mod relanding;
 mod remote;
@@ -73,6 +74,7 @@ pub use oplog::{OpKind, OpLog, Operation};
 pub use provenance::{
     load_provenance, provenance_dir, save_provenance, value_key, ConflictProvenance,
 };
+pub use push_admission::{admit_push, PushAdmission};
 pub use queue::{
     land_batch_in_queue, land_submission, land_submission_in_queue, line_edit, rust_support,
     ApprovalShortfall, BatchGates, LandResult, QueueGates, QueuePolicy, QueueRegistry,

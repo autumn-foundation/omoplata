@@ -33,8 +33,8 @@ use omoplata_sem::{
 };
 use omoplata_store::{EntryKind, Object, ObjectId, Repository};
 use omoplata_work::{
-    absorb, auto_snapshot, land_submission_in_queue, BatchGates, MapContext, OpKind, OpLog,
-    QueueGates, QueuePolicy, QueueRegistry, RebaseEngine, RemoteRegistry, Stack, Workspace,
+    absorb, auto_snapshot, land_submission_in_queue, BatchGates, LandingQueue, MapContext, OpKind,
+    OpLog, QueueGates, QueuePolicy, QueueRegistry, RebaseEngine, RemoteRegistry, Stack, Workspace,
     WorkspaceRegistry,
 };
 
@@ -505,6 +505,13 @@ enum Command {
         /// Target queue on the remote (defaults to `trunk`).
         #[arg(long, default_value = "trunk")]
         queue: String,
+        /// Put the submission in the remote's landing queue for its runner
+        /// (`omo queue run` there) instead of landing it now (ADR-0026). The
+        /// remote checks approval at once; its runner applies the rest of the
+        /// queue's gates when it reaches the entry. Watch it with
+        /// `omo queue pending --remote <remote> --history`.
+        #[arg(long)]
+        enqueue: bool,
         /// Repository directory (defaults to current directory).
         #[arg(long)]
         repo: Option<PathBuf>,
@@ -882,6 +889,10 @@ enum QueueCommand {
         /// Queue it waits in (defaults to `trunk`).
         #[arg(long, default_value = "trunk")]
         queue: String,
+        /// Withdraw it from this remote's queue instead (ADR-0026): a
+        /// registered name, a path, or an http(s) URL.
+        #[arg(long)]
+        remote: Option<String>,
         /// Repository directory (defaults to the current directory).
         #[arg(long)]
         repo: Option<PathBuf>,
@@ -891,6 +902,10 @@ enum QueueCommand {
         /// Only this queue (defaults to every queue).
         #[arg(long)]
         queue: Option<String>,
+        /// Show this remote's queue instead (ADR-0026): a registered name, a
+        /// path, or an http(s) URL.
+        #[arg(long)]
+        remote: Option<String>,
         /// Also show what the runner recently landed or refused.
         #[arg(long)]
         history: bool,
@@ -1130,15 +1145,20 @@ fn run() -> anyhow::Result<i32> {
             QueueCommand::Enqueue { ids, queue, repo } => {
                 landq::cmd_enqueue(repo, &ids, &queue).map(|()| 0)
             }
-            QueueCommand::Dequeue { id, queue, repo } => {
-                landq::cmd_dequeue(repo, &id, &queue).map(|()| 0)
-            }
+            QueueCommand::Dequeue {
+                id,
+                queue,
+                remote,
+                repo,
+            } => landq::cmd_dequeue(repo, &id, &queue, remote.as_deref()).map(|()| 0),
             QueueCommand::Pending {
                 queue,
+                remote,
                 history,
                 json,
                 repo,
-            } => landq::cmd_pending(repo, queue.as_deref(), history, json).map(|()| 0),
+            } => landq::cmd_pending(repo, queue.as_deref(), history, json, remote.as_deref())
+                .map(|()| 0),
             QueueCommand::Run {
                 queue,
                 watch,
@@ -1172,8 +1192,9 @@ fn run() -> anyhow::Result<i32> {
             remote,
             id,
             queue,
+            enqueue,
             repo,
-        } => cmd_push(repo, remote, id, queue).map(|()| 0),
+        } => cmd_push(repo, remote, id, queue, enqueue).map(|()| 0),
         Command::Serve { addr, token, repo } => cmd_serve(repo, addr, token).map(|()| 0),
 
         Command::Ref { action } => match action {
@@ -3195,19 +3216,14 @@ fn cmd_push(
     remote: String,
     id: String,
     queue: String,
+    enqueue: bool,
 ) -> anyhow::Result<()> {
     let local = Repository::open(resolve(repo)?)?;
-
-    // Resolve the remote (a registered name wins; otherwise a bare target).
-    let registry = RemoteRegistry::load(RemoteRegistry::path_in(&local))?;
-    let (name, target, token) = match registry.get(&remote) {
-        Some(r) => (
-            r.name.clone(),
-            r.path.to_string_lossy().into_owned(),
-            resolve_token(r.token.as_deref()),
-        ),
-        None => (remote.clone(), remote.clone(), resolve_token(None)),
-    };
+    let ResolvedRemote {
+        name,
+        target,
+        token,
+    } = resolve_remote(&local, &remote)?;
 
     let sub = load_submission(&local, &SubmissionId::new(&id))?;
 
@@ -3242,7 +3258,11 @@ fn cmd_push(
                 .collect(),
             objects,
         };
-        let result = sync::push(&authority, &payload, token.as_deref())?;
+        let result = if enqueue {
+            sync::enqueue(&authority, &payload, token.as_deref())?
+        } else {
+            sync::push(&authority, &payload, token.as_deref())?
+        };
         if !result.ok {
             anyhow::bail!("{}", result.message);
         }
@@ -3268,9 +3288,133 @@ fn cmd_push(
             .map_err(|_| anyhow::anyhow!("change tip {tip} is not a valid object id"))?;
         omoplata_work::copy_closure(&local, &remote_repo, &oid)?;
     }
-    let message = land_pushed(&remote_repo, &queue, &sub, &tips)?;
+    let message = if enqueue {
+        enqueue_pushed(&remote_repo, &queue, &sub, &tips)?
+    } else {
+        land_pushed(&remote_repo, &queue, &sub, &tips)?
+    };
     println!("pushed {} to {name} (queue {queue}): {message}", sub.id);
     Ok(())
+}
+
+/// A remote resolved for a client command: its display name, where it is (a
+/// path or URL), and the bearer token to present.
+pub(crate) struct ResolvedRemote {
+    pub(crate) name: String,
+    pub(crate) target: String,
+    pub(crate) token: Option<String>,
+}
+
+/// Resolve `remote` against `local`'s registry: a registered name wins;
+/// otherwise it is a bare path or URL, with `OMO_TOKEN` as its token.
+pub(crate) fn resolve_remote(local: &Repository, remote: &str) -> anyhow::Result<ResolvedRemote> {
+    let registry = RemoteRegistry::load(RemoteRegistry::path_in(local))?;
+    Ok(match registry.get(remote) {
+        Some(r) => ResolvedRemote {
+            name: r.name.clone(),
+            target: r.path.to_string_lossy().into_owned(),
+            token: resolve_token(r.token.as_deref()),
+        },
+        None => ResolvedRemote {
+            name: remote.to_owned(),
+            target: remote.to_owned(),
+            token: resolve_token(None),
+        },
+    })
+}
+
+/// The ADR-0026 admission check, run while the caller holds `repo`'s lock:
+/// refuse a push that would move a waiting submission's change or replace
+/// its record, and report an identical re-push of one waiting in `queue`.
+fn admit_pushed(
+    repo: &Repository,
+    refs: &std::collections::BTreeMap<String, CommitId>,
+    queue: &str,
+    submission: &Submission,
+    tips: &[(ChangeId, CommitId)],
+) -> anyhow::Result<omoplata_work::PushAdmission> {
+    let lq = LandingQueue::load(LandingQueue::path_in(repo))?;
+    Ok(omoplata_work::admit_push(
+        &lq,
+        refs,
+        |id| load_submission(repo, id).ok(),
+        submission,
+        queue,
+        tips,
+    )?)
+}
+
+/// Queue a pushed submission on `repo` for its runner (ADR-0026) — the
+/// server side of `omo push --enqueue`, for both transports.
+///
+/// The approval gate runs now, against `repo`'s keyring and the pushed tips,
+/// so a push the queue would refuse for want of review fails at the door.
+/// Everything else (carried values, validation, reconciliation) is the
+/// runner's, at the entry's turn. Under one hold of the lock it then admits
+/// the push ([`omoplata_work::admit_push`]), stores the submission, moves the
+/// pushed changes' refs, and enqueues. A crash after the refs move and
+/// before the enqueue leaves the push unqueued; pushing again completes it.
+/// Returns the human message naming the entry.
+fn enqueue_pushed(
+    repo: &Repository,
+    queue: &str,
+    submission: &Submission,
+    tips: &[(ChangeId, CommitId)],
+) -> anyhow::Result<String> {
+    attest::require_own_refs(submission, tips)?;
+    let registry = QueueRegistry::load(QueueRegistry::path_in(repo))?;
+    let policy = registry.resolve(queue)?;
+    approval_gate(
+        &policy,
+        submission,
+        &attest::evidence(repo, &policy, submission, tips)?,
+    )?;
+
+    let _guard = repo.lock()?;
+    let log_path = oplog_path(repo);
+    let mut log = OpLog::load(&log_path)?;
+    let refs = log.refs_now();
+    match admit_pushed(repo, &refs, &policy.name, submission, tips)? {
+        omoplata_work::PushAdmission::AlreadyQueued(seq) => {
+            let lq = LandingQueue::load(LandingQueue::path_in(repo))?;
+            let position = queue_position(&lq, &policy.name, seq);
+            Ok(format!(
+                "already queued in {} as {seq} (position {position})",
+                policy.name
+            ))
+        }
+        omoplata_work::PushAdmission::Admit => {
+            save_submission(repo, submission)?;
+            let moved = tips
+                .iter()
+                .filter(|(cid, tip)| refs.get(cid.as_str()) != Some(tip))
+                .count();
+            if moved > 0 {
+                for (cid, tip) in tips {
+                    if refs.get(cid.as_str()) != Some(tip) {
+                        log.set_ref(cid.to_string(), Some(tip.clone()), None);
+                    }
+                }
+                log.save(&log_path)?;
+            }
+            let lq_path = LandingQueue::path_in(repo);
+            let mut lq = LandingQueue::load(&lq_path)?;
+            let seq = lq.enqueue(submission.id.clone(), policy.name.clone())?;
+            lq.save(&lq_path)?;
+            let position = queue_position(&lq, &policy.name, seq);
+            Ok(format!(
+                "queued in {} as {seq} (position {position})",
+                policy.name
+            ))
+        }
+    }
+}
+
+/// 1-based position of entry `seq` among `queue`'s waiting entries.
+fn queue_position(lq: &LandingQueue, queue: &str, seq: omoplata_work::EntrySeq) -> usize {
+    lq.pending_in(Some(queue))
+        .position(|e| e.seq == seq)
+        .map_or(0, |i| i + 1)
 }
 
 /// Land a pushed submission on `repo` through *its* queue policy — the shared
@@ -3305,15 +3449,27 @@ fn land_pushed(
     // Record each change's tip so refs_now (used by the reconciliation and the
     // land) resolves the pushed content — otherwise a freshly pushed change is
     // invisible to the reconcile step.
-    OpLog::mutate_locked(repo, |log| {
+    //
+    // A synchronous push obeys the same freeze as a queued one (ADR-0026): it
+    // may not move a change of a submission waiting in the queue.
+    {
+        let _guard = repo.lock()?;
+        let log_path = oplog_path(repo);
+        let mut log = OpLog::load(&log_path)?;
         let current = log.refs_now();
-        for (cid, tip) in tips {
-            if current.get(cid.as_str()) != Some(tip) {
-                log.set_ref(cid.to_string(), Some(tip.clone()), None);
+        admit_pushed(repo, &current, &policy.name, submission, tips)?;
+        if tips
+            .iter()
+            .any(|(cid, tip)| current.get(cid.as_str()) != Some(tip))
+        {
+            for (cid, tip) in tips {
+                if current.get(cid.as_str()) != Some(tip) {
+                    log.set_ref(cid.to_string(), Some(tip.clone()), None);
+                }
             }
+            log.save(&log_path)?;
         }
-        Ok(())
-    })?;
+    }
 
     let mut cg = ChangeGraph::new();
     let mut oid_tips: Vec<ObjectId> = Vec::new();
@@ -3395,6 +3551,26 @@ pub(crate) fn accept_push(repo_path: &Path, payload: sync::PushPayload) -> anyho
         .map(|(c, t)| (ChangeId::new(c.clone()), CommitId::new(t.clone())))
         .collect();
     land_pushed(&repo, &payload.queue, &payload.submission, &tips)
+}
+
+/// Server entry for `POST /enqueue` (ADR-0026): write the pushed object
+/// closure into the repo, then queue the submission for the repo's runner.
+pub(crate) fn accept_enqueue(
+    repo_path: &Path,
+    payload: sync::PushPayload,
+) -> anyhow::Result<String> {
+    let repo = Repository::open(repo_path)?;
+    let mut batch = repo.batch();
+    for (_id, hex) in &payload.objects {
+        batch.write(&sync::object_from_hex(hex)?)?;
+    }
+    batch.commit()?;
+    let tips: Vec<(ChangeId, CommitId)> = payload
+        .tips
+        .iter()
+        .map(|(c, t)| (ChangeId::new(c.clone()), CommitId::new(t.clone())))
+        .collect();
+    enqueue_pushed(&repo, &payload.queue, &payload.submission, &tips)
 }
 
 /// Walk the object closure rooted at `root`, appending `(id, hex)` for each
