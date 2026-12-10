@@ -661,7 +661,16 @@ pub(crate) fn publish(done: &FinishedPack) -> Result<usize, StoreError> {
         let _ = fs::remove_file(&done.idx_tmp);
         return Err(e);
     }
-    install(&done.idx_tmp, &done.idx)?;
+    if is_v1_index(&done.idx) {
+        // Migration of a pack whose bytes did not change (nothing in it
+        // deflates, ADR-0027): the pack name is the same, so `install` would
+        // keep the old version-1 index and the migration would never finish.
+        // Both indexes describe the same durable pack bytes and the new one is
+        // already durable, so an atomic replace leaves a valid index either way.
+        fs::rename(&done.idx_tmp, &done.idx).map_err(io(&done.idx))?;
+    } else {
+        install(&done.idx_tmp, &done.idx)?;
+    }
     // The pack directory may itself be new (a legacy repository's first pack),
     // so its entry in `objects/` is synced too before anything can be retired.
     let mut dirs = vec![dir.as_path()];
@@ -670,6 +679,15 @@ pub(crate) fn publish(done: &FinishedPack) -> Result<usize, StoreError> {
     }
     crate::barrier(&dirs)?;
     Ok(2)
+}
+
+/// Whether `idx` exists and is a version-1 index.
+fn is_v1_index(idx: &Path) -> bool {
+    use std::io::Read as _;
+    let mut magic = [0u8; 8];
+    File::open(idx)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok_and(|()| &magic == IDX_MAGIC_V1)
 }
 
 /// Move `tmp` to `dest` **without ever replacing** an existing `dest`.

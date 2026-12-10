@@ -233,12 +233,15 @@ impl Repository {
             pack::discard(&done);
             return Err(e);
         }
-        self.adopt_pack(&done.idx)?;
         let new_stem = done
             .idx
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
+        // A migrated pack can keep its name with a new index; drop the cached
+        // handle so the new index is the one this handle sees.
+        self.packs.remove(std::slice::from_ref(&new_stem));
+        self.adopt_pack(&done.idx)?;
 
         // Step 3: the new pack is durable and visible; retire the sources.
         let retired: Vec<String> = packs

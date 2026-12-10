@@ -348,6 +348,27 @@ fn version_one_packs_read_and_repack_compressed() {
     }
 }
 
+/// Codex P2 on PR 59: a version-1 pack whose bytes do not change when
+/// rewritten (nothing deflates) keeps its name, and its index must still be
+/// upgraded, or every repack would redo the migration forever.
+#[test]
+fn version_one_pack_with_nothing_to_deflate_is_upgraded_once() {
+    let dir = tempdir().unwrap();
+    let repo = Repository::init(dir.path()).unwrap();
+    let ids = write_v1_pack(&repo, &[b"tiny".to_vec()]);
+    let repo = Repository::open(dir.path()).unwrap();
+    let stats = repo.repack().unwrap();
+    assert!(stats.pack.is_some());
+    let idx = files_with_ext(&pack_dir(&repo), "idx");
+    assert_eq!(idx.len(), 1);
+    assert_eq!(&fs::read(&idx[0]).unwrap()[..8], b"OMOIDX02");
+    assert_eq!(files_with_ext(&pack_dir(&repo), "pack").len(), 1);
+    assert_eq!(repo.repack().unwrap().pack, None, "migration repeated");
+    let fresh = Repository::open(dir.path()).unwrap();
+    assert_eq!(fresh.repack().unwrap().pack, None);
+    assert_blob(&fresh, &ids[0], b"tiny");
+}
+
 /// K8/K9: damage inside a deflated entry is an error, never wrong bytes, and
 /// a repack refuses to copy it.
 #[test]
