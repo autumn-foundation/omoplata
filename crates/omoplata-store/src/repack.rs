@@ -20,8 +20,9 @@ use std::time::{Duration, SystemTime};
 use crate::batch::write_loose_batch;
 use crate::lock::RepoLock;
 use crate::object::{HashAlg, ObjectId};
-use crate::pack::{self, Pack, PackWriter};
+use crate::pack::{self, Pack, PackWriter, BATCH_LEVEL, REPACK_LEVEL};
 use crate::{io, Repository, StoreError};
+use flate2::Compression;
 
 /// Above this many packs, a committed batch rolls up its smallest packs.
 pub const ROLL_UP_THRESHOLD: usize = 8;
@@ -42,6 +43,11 @@ pub struct ObjectCounts {
     pub packs: usize,
     /// Entries across all packs (an object in two packs counts twice).
     pub packed: usize,
+    /// Bytes those entries take in their packs (deflated where that was
+    /// smaller, ADR-0027).
+    pub packed_bytes: u64,
+    /// Bytes those entries decode to: their envelopes' total length.
+    pub packed_raw_bytes: u64,
 }
 
 /// What a repack did. Returned by [`Repository::repack`] and
@@ -102,6 +108,8 @@ impl Repository {
             loose: self.loose_objects()?.len(),
             packs: packs.len(),
             packed: packs.iter().map(|p| p.index.len()).sum(),
+            packed_bytes: packs.iter().map(|p| p.index.sizes().0).sum(),
+            packed_raw_bytes: packs.iter().map(|p| p.index.sizes().1).sum(),
         })
     }
 
@@ -118,8 +126,9 @@ impl Repository {
 
     /// Fold every loose object and every pack into **one** pack, then remove
     /// the loose files and old packs. This is also the migration for a
-    /// repository written before packs existed. Blocks while another repack
-    /// runs.
+    /// repository written before packs existed, and for packs written before
+    /// compression (ADR-0027): a lone version-1 pack is rewritten too. Blocks
+    /// while another repack runs.
     ///
     /// Safe to run while other `omo` commands read and write: objects are
     /// removed from their old place only after the new pack holding them is
@@ -135,10 +144,11 @@ impl Repository {
         self.packs.rescan(&dir, true)?;
         let packs = self.packs.packs(&dir)?;
         let loose = self.loose_objects()?;
-        let stats = if packs.len() <= 1 && loose.is_empty() {
+        let current = packs.iter().all(|p| p.index.is_current());
+        let stats = if packs.len() <= 1 && loose.is_empty() && current {
             RepackStats::default()
         } else {
-            self.fold(&packs, &loose)?
+            self.fold(&packs, &loose, REPACK_LEVEL)?
         };
         self.remove_stale_leftovers();
         Ok(stats)
@@ -171,28 +181,26 @@ impl Repository {
         if take < 2 {
             return Ok(None);
         }
-        self.fold(&packs[..take], &[]).map(Some)
+        self.fold(&packs[..take], &[], BATCH_LEVEL).map(Some)
     }
 
-    /// Copy `packs` and `loose` into one new pack, publish it, then retire the
-    /// sources (K4).
+    /// Copy `packs` and `loose` into one new pack, deflating at `level`,
+    /// publish it, then retire the sources (K4).
     fn fold(
         &self,
         packs: &[Arc<Pack>],
         loose: &[(ObjectId, PathBuf)],
+        level: Compression,
     ) -> Result<RepackStats, StoreError> {
         let dir = self.pack_dir();
-        let mut writer = PackWriter::new(&dir, HashAlg::Sha256)?;
+        let mut writer = PackWriter::new(&dir, HashAlg::Sha256)?.with_level(level);
         for p in packs {
             for i in 0..p.index.len() {
                 let id = p.index.id(i);
                 if writer.contains(&id) {
                     continue;
                 }
-                let (off, len) = p.index.entry_range(i);
-                let bytes = p
-                    .read_range(off, len)
-                    .map_err(io(dir.join(format!("{}.pack", p.stem))))?;
+                let bytes = p.read_span(p.index.entry_range(i))?;
                 if ObjectId::of_serialized(id.alg(), &bytes) != id {
                     return Err(StoreError::Integrity(id));
                 }
@@ -225,12 +233,15 @@ impl Repository {
             pack::discard(&done);
             return Err(e);
         }
-        self.adopt_pack(&done.idx)?;
         let new_stem = done
             .idx
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
+        // A migrated pack can keep its name with a new index; drop the cached
+        // handle so the new index is the one this handle sees.
+        self.packs.remove(std::slice::from_ref(&new_stem));
+        self.adopt_pack(&done.idx)?;
 
         // Step 3: the new pack is durable and visible; retire the sources.
         let retired: Vec<String> = packs
@@ -274,13 +285,9 @@ impl Repository {
         // Streamed: each object is read, verified and staged before the next
         // is read, so memory does not grow with the repository.
         let objects = packs.iter().flat_map(|p| {
-            let dir = &dir;
             (0..p.index.len()).map(move |i| {
                 let id = p.index.id(i);
-                let (off, len) = p.index.entry_range(i);
-                let bytes = p
-                    .read_range(off, len)
-                    .map_err(io(dir.join(format!("{}.pack", p.stem))))?;
+                let bytes = p.read_span(p.index.entry_range(i))?;
                 if ObjectId::of_serialized(id.alg(), &bytes) != id {
                     return Err(StoreError::Integrity(id));
                 }

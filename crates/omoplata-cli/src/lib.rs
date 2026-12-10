@@ -75,10 +75,11 @@ enum Command {
         #[arg(long)]
         repo: Option<PathBuf>,
     },
-    /// Fold loose objects and packs into one pack (ADR-0024).
+    /// Fold loose objects and packs into one compressed pack (ADR-0024, ADR-0027).
     ///
-    /// Also the migration for repositories written before packs existed.
-    /// Safe while other commands run. `--loose` does the reverse: it writes
+    /// Also the migration for repositories written before packs or before
+    /// compressed packs existed. Prints the packs' stored and uncompressed
+    /// sizes. Safe while other commands run. `--loose` does the reverse: it writes
     /// every packed object back as a loose file, for an older `omo`.
     Repack {
         /// Write packed objects back out as loose files and remove the packs.
@@ -3827,7 +3828,8 @@ fn cmd_hash(repo: Option<PathBuf>, path: PathBuf) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `omo cat <id>` — print a stored blob's bytes or a tree's listing.
+/// `omo repack [--loose]` — fold loose objects and packs into one pack, or
+/// write every packed object back out as a loose file.
 fn cmd_repack(repo: Option<PathBuf>, loose: bool) -> anyhow::Result<()> {
     let repo = Repository::open(resolve(repo)?)?;
     if loose {
@@ -3850,7 +3852,41 @@ fn cmd_repack(repo: Option<PathBuf>, loose: bool) -> anyhow::Result<()> {
             before.packed, before.packs
         ),
     }
+    let after = repo.object_counts()?;
+    println!(
+        "{}",
+        pack_size_line(after.packed_bytes, after.packed_raw_bytes)
+    );
     Ok(())
+}
+
+/// `"<stored> stored, <raw> uncompressed (<pct>%)"` for `omo repack`.
+fn pack_size_line(stored: u64, raw: u64) -> String {
+    let pct = if raw == 0 {
+        100
+    } else {
+        stored.saturating_mul(100).div_ceil(raw)
+    };
+    format!(
+        "{} stored, {} uncompressed ({pct}%)",
+        human_bytes(stored),
+        human_bytes(raw)
+    )
+}
+
+/// Bytes in the largest binary unit that keeps the number at least 1.
+fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let mut value = n as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
 }
 
 fn cmd_cat(repo: Option<PathBuf>, id: String) -> anyhow::Result<()> {
@@ -4880,5 +4916,34 @@ mod switch_target_tests {
         // `public/release/x` is release's `x`, not trunk's `release/x`.
         let r = refs(&[("public/release/x", "c")]);
         assert!(resolve_switch_target(&r, &ws, &queues(&["release"]), "release/x").is_none());
+    }
+}
+
+#[cfg(test)]
+mod pack_size_tests {
+    use super::*;
+
+    #[test]
+    fn human_bytes_picks_a_unit() {
+        assert_eq!(human_bytes(0), "0 B");
+        assert_eq!(human_bytes(1023), "1023 B");
+        assert_eq!(human_bytes(1024), "1.0 KiB");
+        assert_eq!(human_bytes(1536), "1.5 KiB");
+        assert_eq!(human_bytes(5 * 1024 * 1024), "5.0 MiB");
+        assert_eq!(human_bytes(u64::MAX), "16777216.0 TiB");
+    }
+
+    #[test]
+    fn pack_size_line_reports_the_ratio() {
+        assert_eq!(
+            pack_size_line(250, 1000),
+            "250 B stored, 1000 B uncompressed (25%)"
+        );
+        assert_eq!(pack_size_line(0, 0), "0 B stored, 0 B uncompressed (100%)");
+        // Rounded up, so a nearly incompressible store never reads as smaller.
+        assert_eq!(
+            pack_size_line(999, 1000),
+            "999 B stored, 1000 B uncompressed (100%)"
+        );
     }
 }

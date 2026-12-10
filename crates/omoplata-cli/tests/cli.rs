@@ -2385,7 +2385,9 @@ fn repack_migrates_and_unpacks_without_changing_content() {
         .arg(dir.path())
         .assert()
         .success()
-        .stdout(predicate::str::contains("packed 1 object(s)"));
+        .stdout(predicate::str::contains("packed 1 object(s)"))
+        .stdout(predicate::str::contains("stored,"))
+        .stdout(predicate::str::contains("uncompressed ("));
     cat("packed or not");
     omo()
         .args(["repack", "--repo"])

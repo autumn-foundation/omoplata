@@ -1,5 +1,6 @@
 //! Packed object store behaviour (ADR-0024): compatibility with loose-object
-//! repositories, repack/unpack, roll-up, concurrent readers, and corruption.
+//! repositories, repack/unpack, roll-up, concurrent readers, and corruption;
+//! compressed entries and version-1 index compatibility (ADR-0027).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -243,6 +244,159 @@ fn corrupt_index_is_reported_not_ignored() {
     assert!(!fresh.has_object(&id));
 }
 
+/// Source-like bytes that deflate well.
+fn source_text(n: usize) -> Vec<u8> {
+    (0..n)
+        .flat_map(|i| format!("pub fn item_{i}() -> u32 {{ {i} }}\n").into_bytes())
+        .collect()
+}
+
+#[test]
+fn batches_store_compressible_objects_deflated() {
+    let dir = tempdir().unwrap();
+    let repo = Repository::init(dir.path()).unwrap();
+    let texts: Vec<Vec<u8>> = (1..40).map(|k| source_text(k * 10)).collect();
+    let mut batch = repo.batch();
+    let ids: Vec<_> = texts
+        .iter()
+        .map(|t| batch.write(&blob(t)).unwrap())
+        .collect();
+    batch.commit().unwrap();
+    let counts = repo.object_counts().unwrap();
+    assert_eq!(counts.packed, texts.len());
+    assert!(
+        counts.packed_bytes * 3 < counts.packed_raw_bytes,
+        "{counts:?}"
+    );
+    let pack = files_with_ext(&pack_dir(&repo), "pack").remove(0);
+    assert!(fs::metadata(&pack).unwrap().len() < counts.packed_raw_bytes / 3);
+    let fresh = Repository::open(dir.path()).unwrap();
+    for (id, t) in ids.iter().zip(&texts) {
+        assert_blob(&fresh, id, t);
+    }
+}
+
+/// Write a pack exactly as ADR-0024 did: envelopes stored as is, behind a
+/// version-1 index. Returns the ids written.
+fn write_v1_pack(repo: &Repository, payloads: &[Vec<u8>]) -> Vec<ObjectId> {
+    use sha2::{Digest as _, Sha256};
+    let mut pack = b"OMOPACK1".to_vec();
+    let mut entries = Vec::new();
+    for p in payloads {
+        let o = blob(p);
+        let env = o.serialize();
+        entries.push((o.id(), pack.len() as u64, env.len() as u64));
+        pack.extend_from_slice(&env);
+    }
+    let sum = Sha256::digest(&pack);
+    pack.extend_from_slice(&sum);
+    entries.sort_by(|a, b| a.0.digest().cmp(b.0.digest()));
+    entries.dedup_by(|a, b| a.0 == b.0);
+    let mut idx = b"OMOIDX01".to_vec();
+    idx.push(1); // sha256
+    idx.push(32);
+    idx.extend_from_slice(&[0; 6]);
+    idx.extend_from_slice(&(entries.len() as u64).to_be_bytes());
+    idx.extend_from_slice(&(pack.len() as u64).to_be_bytes());
+    idx.extend_from_slice(&sum);
+    for (id, off, len) in &entries {
+        idx.extend_from_slice(id.digest());
+        idx.extend_from_slice(&off.to_be_bytes());
+        idx.extend_from_slice(&len.to_be_bytes());
+    }
+    let idx_sum = Sha256::digest(&idx);
+    idx.extend_from_slice(&idx_sum);
+    let hex: String = sum.iter().map(|b| format!("{b:02x}")).collect();
+    let dir = pack_dir(repo);
+    fs::write(dir.join(format!("pack-{hex}.pack")), &pack).unwrap();
+    fs::write(dir.join(format!("pack-{hex}.idx")), &idx).unwrap();
+    entries.into_iter().map(|(id, _, _)| id).collect()
+}
+
+/// Compatibility: packs written before ADR-0027 (version-1 index, nothing
+/// deflated) read as before, and `repack` rewrites them compressed.
+#[test]
+fn version_one_packs_read_and_repack_compressed() {
+    let dir = tempdir().unwrap();
+    let repo = Repository::init(dir.path()).unwrap();
+    let texts: Vec<Vec<u8>> = (1..20).map(|k| source_text(k * 20)).collect();
+    write_v1_pack(&repo, &texts);
+    let repo = Repository::open(dir.path()).unwrap();
+    for t in &texts {
+        assert_blob(&repo, &blob(t).id(), t);
+    }
+    let before = repo.object_counts().unwrap();
+    assert_eq!(before.packed_bytes, before.packed_raw_bytes);
+
+    repo.repack().unwrap();
+    let after = repo.object_counts().unwrap();
+    assert_eq!(after.packed, texts.len());
+    assert_eq!(after.packed_raw_bytes, before.packed_raw_bytes);
+    assert!(after.packed_bytes * 3 < before.packed_bytes, "{after:?}");
+    let idx = files_with_ext(&pack_dir(&repo), "idx").remove(0);
+    assert_eq!(&fs::read(&idx).unwrap()[..8], b"OMOIDX02");
+    let fresh = Repository::open(dir.path()).unwrap();
+    for t in &texts {
+        assert_blob(&fresh, &blob(t).id(), t);
+    }
+    // And the downgrade path still writes plain loose files.
+    fresh.unpack().unwrap();
+    let loose = Repository::open(dir.path()).unwrap();
+    assert_eq!(loose.object_counts().unwrap().packs, 0);
+    for t in &texts {
+        assert_blob(&loose, &blob(t).id(), t);
+    }
+}
+
+/// Codex P2 on PR 59: a version-1 pack whose bytes do not change when
+/// rewritten (nothing deflates) keeps its name, and its index must still be
+/// upgraded, or every repack would redo the migration forever.
+#[test]
+fn version_one_pack_with_nothing_to_deflate_is_upgraded_once() {
+    let dir = tempdir().unwrap();
+    let repo = Repository::init(dir.path()).unwrap();
+    let ids = write_v1_pack(&repo, &[b"tiny".to_vec()]);
+    let repo = Repository::open(dir.path()).unwrap();
+    let stats = repo.repack().unwrap();
+    assert!(stats.pack.is_some());
+    let idx = files_with_ext(&pack_dir(&repo), "idx");
+    assert_eq!(idx.len(), 1);
+    assert_eq!(&fs::read(&idx[0]).unwrap()[..8], b"OMOIDX02");
+    assert_eq!(files_with_ext(&pack_dir(&repo), "pack").len(), 1);
+    assert_eq!(repo.repack().unwrap().pack, None, "migration repeated");
+    let fresh = Repository::open(dir.path()).unwrap();
+    assert_eq!(fresh.repack().unwrap().pack, None);
+    assert_blob(&fresh, &ids[0], b"tiny");
+}
+
+/// K8/K9: damage inside a deflated entry is an error, never wrong bytes, and
+/// a repack refuses to copy it.
+#[test]
+fn tampered_deflated_entry_fails_and_blocks_repack() {
+    let dir = tempdir().unwrap();
+    let repo = Repository::init(dir.path()).unwrap();
+    let text = source_text(200);
+    let mut batch = repo.batch();
+    let id = batch.write(&blob(&text)).unwrap();
+    batch.commit().unwrap();
+    let pack = files_with_ext(&pack_dir(&repo), "pack").remove(0);
+    let mut bytes = fs::read(&pack).unwrap();
+    let at = 8 + (bytes.len() - 8 - 32) / 2;
+    bytes[at] ^= 0x20;
+    fs::write(&pack, &bytes).unwrap();
+    let fresh = Repository::open(dir.path()).unwrap();
+    assert!(matches!(
+        fresh.read_object(&id),
+        Err(StoreError::CorruptPack { .. } | StoreError::Integrity(_))
+    ));
+    fresh.write_blob(b"another".to_vec()).unwrap();
+    assert!(matches!(
+        fresh.repack(),
+        Err(StoreError::CorruptPack { .. } | StoreError::Integrity(_))
+    ));
+    assert!(pack.exists());
+}
+
 /// A crash after the pack was written but before its index was published
 /// leaves an unindexed pack and a temp index. Neither is read, and the
 /// objects in them are simply absent.
@@ -285,7 +439,13 @@ enum Op {
 }
 
 fn op() -> impl Strategy<Value = Op> {
-    let bytes = prop::collection::vec(any::<u8>(), 0..24);
+    // Short arbitrary bytes (stored as is) and repeated ones long enough to
+    // deflate (ADR-0027), so both entry forms are in every mix.
+    let bytes = prop_oneof![
+        2 => prop::collection::vec(any::<u8>(), 0..24),
+        1 => (prop::collection::vec(any::<u8>(), 1..16), 4usize..64)
+            .prop_map(|(b, n)| b.repeat(n)),
+    ];
     prop_oneof![
         3 => bytes.clone().prop_map(Op::Loose),
         4 => prop::collection::vec(bytes, 0..6).prop_map(Op::Batch),
