@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 thiserror = { workspace = true }
 sha2 = "0.10"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 fs4 = { workspace = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))'.dependencies]

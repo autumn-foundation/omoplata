@@ -1,6 +1,7 @@
 # ADR-0024: A packed object store
 
-**Status:** accepted. Amends ADR-0002 (loose objects stay readable and remain
+**Status:** accepted; entries are compressed since
+[ADR-0027](0027-compressed-packs.md) (version-2 index). Amends ADR-0002 (loose objects stay readable and remain
 the format of single writes) and ADR-0012 (`ObjectBatch` now publishes one
 pack instead of many loose files).
 

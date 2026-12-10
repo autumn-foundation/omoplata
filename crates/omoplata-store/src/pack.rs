@@ -1,4 +1,4 @@
-//! Packed object storage (ADR-0024).
+//! Packed object storage (ADR-0024; compressed entries, ADR-0027).
 //!
 //! A **pack** is one file holding many objects back to back, plus a sorted
 //! **index** that maps each object's digest to its byte range in the pack. A
@@ -10,21 +10,29 @@
 //!
 //! ```text
 //! pack-<hex>.pack   "OMOPACK1" | envelope | envelope | ... | sha256(all before)
-//! pack-<hex>.idx    "OMOIDX01" | alg u8 | digest_len u8 | 6 zero bytes
+//! pack-<hex>.idx    "OMOIDX02" | alg u8 | digest_len u8 | 6 zero bytes
 //!                   | count u64 | pack_len u64 | pack checksum (32)
-//!                   | count x (digest | offset u64 | len u64), digests strictly ascending
+//!                   | count x (digest | offset u64 | len u64 | raw u64),
+//!                     digests strictly ascending
 //!                   | sha256(all before)
 //! ```
 //!
 //! Integers are big-endian. `<hex>` is the pack checksum. Each envelope is an
 //! object's canonical serialization (`"{kind} {len}\0{payload}"`), exactly the
-//! bytes a loose file holds, so a read verifies the digest the same way.
+//! bytes a loose file holds. An entry stores `len` bytes in the pack and
+//! decodes to a `raw`-byte envelope: `len == raw` means stored as is,
+//! `len < raw` means raw-deflated (ADR-0027). The digest is checked on the
+//! decoded envelope, so a read verifies exactly as a loose read does.
+//! Version-1 indexes (`OMOIDX01`, ADR-0024) have no `raw` column; every entry
+//! is stored as is, and they stay readable.
 //!
 //! **Publication rule (K3):** a pack is visible only once its `.idx` exists, and
 //! the `.idx` is renamed into place only after the pack and index bytes are
 //! durable. The writer is [`PackWriter`]; [`crate::ObjectBatch`] uses it. The
 //! index checks ([`validate_index`]) and the lookup ([`search`]) mirror the
-//! machine-checked model in `verus/omoplata_pack_model.rs`.
+//! machine-checked model in `verus/omoplata_pack_model.rs`; the codec bound,
+//! [`inflate_exact`] and the writer's choice of form mirror
+//! `verus/omoplata_pack_codec_model.rs` (K7-K10).
 
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -33,6 +41,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
+use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 use sha2::{Digest, Sha256};
 
 use crate::lock::temp_sibling;
@@ -41,8 +50,26 @@ use crate::{io, StoreError};
 
 /// Magic bytes that open a pack file.
 pub(crate) const PACK_MAGIC: &[u8; 8] = b"OMOPACK1";
-/// Magic bytes that open a pack index.
-pub(crate) const IDX_MAGIC: &[u8; 8] = b"OMOIDX01";
+/// Magic bytes that open a version-1 pack index (ADR-0024: no `raw` column).
+pub(crate) const IDX_MAGIC_V1: &[u8; 8] = b"OMOIDX01";
+/// Magic bytes that open a version-2 pack index (ADR-0027), the one written.
+pub(crate) const IDX_MAGIC: &[u8; 8] = b"OMOIDX02";
+/// Deflate's worst-case expansion ratio: no deflate stream decodes to more
+/// than this many bytes per stored byte (plus [`CODEC_SLACK`]). K7 refuses
+/// any entry claiming more, which bounds every decode buffer by a fixed
+/// multiple of the pack's size.
+pub(crate) const MAX_RATIO: u64 = 1032;
+/// Allowance for a stream too short for [`MAX_RATIO`] to dominate.
+pub(crate) const CODEC_SLACK: u64 = 64;
+/// Deflate level for packs written on the hot path (batches and their
+/// roll-ups): fastest, since every snapshot, import and fetch pays it.
+pub(crate) const BATCH_LEVEL: Compression = Compression::new(1);
+/// Deflate level for an explicit `omo repack`, which a user runs as
+/// maintenance and waits for: zlib's default trade-off.
+pub(crate) const REPACK_LEVEL: Compression = Compression::new(6);
+/// Envelopes shorter than this are never deflated: a raw deflate stream has a
+/// few bytes of fixed cost, so they would not shrink.
+const MIN_DEFLATE: usize = 32;
 /// Length of the SHA-256 checksums that close packs and indexes.
 const SUM_LEN: usize = 32;
 /// Index header: magic, alg, `digest_len`, padding, count, `pack_len`, pack sum.
@@ -75,6 +102,12 @@ pub enum PackError {
     /// The pack file's length differs from the length its index records.
     #[error("pack length differs from its index")]
     PackLength,
+    /// An entry's stored and decoded lengths break the codec bound (K7).
+    #[error("index entry's decoded length is out of the codec's bounds")]
+    Codec,
+    /// A deflated entry did not inflate to exactly its recorded length (K8).
+    #[error("pack entry does not inflate to its recorded length")]
+    Inflate,
 }
 
 fn be_u64(bytes: &[u8]) -> u64 {
@@ -87,6 +120,8 @@ fn be_u64(bytes: &[u8]) -> u64 {
 #[derive(Debug)]
 pub(crate) struct PackIndex {
     alg: HashAlg,
+    /// 1 (`OMOIDX01`) or 2 (`OMOIDX02`).
+    version: u8,
     digest_len: usize,
     count: usize,
     pack_len: u64,
@@ -96,7 +131,7 @@ pub(crate) struct PackIndex {
 
 impl PackIndex {
     const fn entry_len(&self) -> usize {
-        self.digest_len + 16
+        entry_len(self.version, self.digest_len)
     }
 
     fn entry(&self, i: usize) -> &[u8] {
@@ -108,12 +143,24 @@ impl PackIndex {
         &self.entry(i)[..self.digest_len]
     }
 
-    fn range(&self, i: usize) -> (u64, u64) {
+    fn range(&self, i: usize) -> Span {
         let e = self.entry(i);
-        (
-            be_u64(&e[self.digest_len..]),
-            be_u64(&e[self.digest_len + 8..]),
-        )
+        let len = be_u64(&e[self.digest_len + 8..]);
+        Span {
+            off: be_u64(&e[self.digest_len..]),
+            len,
+            raw: if self.version == 1 {
+                len
+            } else {
+                be_u64(&e[self.digest_len + 16..])
+            },
+        }
+    }
+
+    /// Whether this index is the version this build writes (2): a version-1
+    /// pack is rewritten, compressed, by the next `omo repack`.
+    pub(crate) const fn is_current(&self) -> bool {
+        self.version == 2
     }
 
     /// Number of objects the index lists.
@@ -126,24 +173,37 @@ impl PackIndex {
         ObjectId::from_parts(self.alg, self.key(i).to_vec())
     }
 
-    /// `(offset, len)` of the object `id` in the pack, if listed (K2).
-    pub(crate) fn find(&self, id: &ObjectId) -> Option<(u64, u64)> {
+    /// Where the object `id` lies in the pack, if listed (K2).
+    pub(crate) fn find(&self, id: &ObjectId) -> Option<Span> {
         if id.alg() != self.alg {
             return None;
         }
         search(self.count, |i| self.key(i).cmp(id.digest())).map(|i| self.range(i))
     }
 
-    /// `(offset, len)` of entry `i`.
-    pub(crate) fn entry_range(&self, i: usize) -> (u64, u64) {
+    /// Where entry `i` lies in the pack.
+    pub(crate) fn entry_range(&self, i: usize) -> Span {
         self.range(i)
+    }
+
+    /// Bytes the entries take in the pack, and bytes they decode to.
+    pub(crate) fn sizes(&self) -> (u64, u64) {
+        (0..self.count).fold((0, 0), |(stored, raw), i| {
+            let span = self.range(i);
+            (stored + span.len, raw + span.raw)
+        })
     }
 
     /// Parse and validate index `bytes` (K1). Does not look at the pack.
     pub(crate) fn parse(bytes: Vec<u8>) -> Result<Self, PackError> {
-        if bytes.len() < IDX_HEADER + SUM_LEN || &bytes[..8] != IDX_MAGIC {
+        if bytes.len() < IDX_HEADER + SUM_LEN {
             return Err(PackError::Magic);
         }
+        let version = match &bytes[..8] {
+            m if m == IDX_MAGIC => 2,
+            m if m == IDX_MAGIC_V1 => 1,
+            _ => return Err(PackError::Magic),
+        };
         let alg = HashAlg::from_code(bytes[8]).ok_or(PackError::UnknownAlg(bytes[8]))?;
         let digest_len = usize::from(bytes[9]);
         if digest_len != alg.digest_len() || bytes[10..16].iter().any(|&b| b != 0) {
@@ -152,7 +212,7 @@ impl PackIndex {
         let count = usize::try_from(be_u64(&bytes[16..])).map_err(|_| PackError::Length)?;
         let pack_len = be_u64(&bytes[24..]);
         let expected = count
-            .checked_mul(digest_len + 16)
+            .checked_mul(entry_len(version, digest_len))
             .and_then(|n| n.checked_add(IDX_HEADER + SUM_LEN));
         if expected != Some(bytes.len()) {
             return Err(PackError::Length);
@@ -163,6 +223,7 @@ impl PackIndex {
         }
         let index = Self {
             alg,
+            version,
             digest_len,
             count,
             pack_len,
@@ -183,15 +244,49 @@ impl PackIndex {
     }
 }
 
-/// K1: entry keys strictly ascending, and every entry's byte range inside the
-/// pack's object region `[PACK_MAGIC.len(), pack_len - SUM_LEN)`.
+/// Bytes one index entry takes: digest, offset, stored length, and (version 2)
+/// decoded length.
+const fn entry_len(version: u8, digest_len: usize) -> usize {
+    if version == 1 {
+        digest_len + 16
+    } else {
+        digest_len + 24
+    }
+}
+
+/// Where an entry lies in its pack: `len` bytes at `off`, decoding to a
+/// `raw`-byte envelope (`len == raw`: stored as is; `len < raw`: deflated).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Span {
+    pub(crate) off: u64,
+    pub(crate) len: u64,
+    pub(crate) raw: u64,
+}
+
+impl Span {
+    /// Whether the entry is stored deflated.
+    pub(crate) const fn deflated(self) -> bool {
+        self.len < self.raw
+    }
+}
+
+/// K7's codec bound: `len <= raw <= len * MAX_RATIO + CODEC_SLACK`
+/// (saturating). Mirrors `check_codec` in `verus/omoplata_pack_codec_model.rs`.
+pub(crate) const fn codec_bound(len: u64, raw: u64) -> bool {
+    raw >= len && raw <= len.saturating_mul(MAX_RATIO).saturating_add(CODEC_SLACK)
+}
+
+/// K1 + K7: entry keys strictly ascending, every entry's byte range inside the
+/// pack's object region `[PACK_MAGIC.len(), pack_len - SUM_LEN)`, and every
+/// entry within the codec bound.
 ///
-/// Mirrors `valid_index` in `verus/omoplata_pack_model.rs`; `validate_index`
-/// there is the verified loop this one follows.
+/// Mirrors `valid_index` in `verus/omoplata_pack_model.rs` and
+/// `valid_index_v2` in `verus/omoplata_pack_codec_model.rs`;
+/// `validate_index_v2` there is the verified loop this one follows.
 pub(crate) fn validate_index<'a>(
     count: usize,
     key: impl Fn(usize) -> &'a [u8],
-    range: impl Fn(usize) -> (u64, u64),
+    range: impl Fn(usize) -> Span,
     pack_len: u64,
 ) -> Result<(), PackError> {
     let lo = PACK_MAGIC.len() as u64;
@@ -202,13 +297,64 @@ pub(crate) fn validate_index<'a>(
         if i > 0 && key(i - 1) >= key(i) {
             return Err(PackError::Unsorted);
         }
-        let (off, len) = range(i);
+        let Span { off, len, raw } = range(i);
         match off.checked_add(len) {
             Some(end) if off >= lo && end <= hi => {}
             _ => return Err(PackError::Bounds),
         }
+        if !codec_bound(len, raw) {
+            return Err(PackError::Codec);
+        }
     }
     Ok(())
+}
+
+/// Raw-deflate `envelope`. Returns `None` when the result would not be
+/// strictly shorter or would break the codec bound: the writer then stores
+/// the envelope as is (K10, `choose_form` in the codec model).
+pub(crate) fn deflate_if_smaller(envelope: &[u8], level: Compression) -> Option<Vec<u8>> {
+    if envelope.len() < MIN_DEFLATE {
+        return None;
+    }
+    let mut c = Compress::new(level, false);
+    // Only a strictly shorter result is kept, so the buffer never needs to
+    // grow past the envelope's length: running out of room means "keep raw".
+    let mut out = Vec::with_capacity(envelope.len() - 1);
+    match c.compress_vec(envelope, &mut out, FlushCompress::Finish) {
+        Ok(Status::StreamEnd) => {}
+        _ => return None,
+    }
+    let shorter = out.len() < envelope.len() && c.total_in() == envelope.len() as u64;
+    (shorter && codec_bound(out.len() as u64, envelope.len() as u64)).then_some(out)
+}
+
+/// K8: inflate a raw-deflate `stored` into exactly `raw` bytes. The buffer is
+/// allocated at `raw` (bounded by K7) and never grown; the stream must end
+/// there and consume every stored byte. Anything else is `None`.
+pub(crate) fn inflate_exact(stored: &[u8], raw: u64) -> Option<Vec<u8>> {
+    let raw = usize::try_from(raw).ok()?;
+    let mut out = Vec::with_capacity(raw);
+    let mut d = Decompress::new(false);
+    let ended = matches!(
+        d.decompress_vec(stored, &mut out, FlushDecompress::Finish),
+        Ok(Status::StreamEnd)
+    );
+    // The buffer may fill exactly as the last block's data ends but before
+    // its end-of-block code is read; one more call with no room left must
+    // then end the stream without producing anything.
+    let ended = ended
+        || (out.len() == raw
+            && d.total_in() < stored.len() as u64
+            && matches!(
+                d.decompress_vec(
+                    &stored[usize::try_from(d.total_in()).ok()?..],
+                    &mut out,
+                    FlushDecompress::Finish
+                ),
+                Ok(Status::StreamEnd)
+            ));
+    let accepted = ended && d.total_in() == stored.len() as u64 && out.len() == raw;
+    accepted.then_some(out)
 }
 
 /// K2: binary search over `count` strictly ascending keys, where `cmp(i)`
@@ -235,6 +381,7 @@ pub(crate) struct Pack {
     pub(crate) stem: String,
     pub(crate) index: PackIndex,
     file: File,
+    path: PathBuf,
 }
 
 impl Pack {
@@ -278,23 +425,35 @@ impl Pack {
         if stem != format!("pack-{}", hex_encode(index.pack_sum())) {
             return Err(corrupt(PackError::Checksum));
         }
-        Ok(Some(Self { stem, index, file }))
+        Ok(Some(Self {
+            stem,
+            index,
+            file,
+            path: pack_path,
+        }))
     }
 
-    /// Read the raw envelope bytes at `(offset, len)`.
-    pub(crate) fn read_range(&self, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
-        let len = usize::try_from(len)
-            .map_err(|_| std::io::Error::other("pack entry larger than memory"))?;
+    /// The envelope an entry decodes to: its stored bytes, inflated if
+    /// deflated (K8). The caller still checks the digest (K9).
+    pub(crate) fn read_span(&self, span: Span) -> Result<Vec<u8>, StoreError> {
+        let len = usize::try_from(span.len).map_err(|_| StoreError::Io {
+            path: self.path.clone(),
+            source: std::io::Error::other("pack entry larger than memory"),
+        })?;
         let mut buf = vec![0u8; len];
-        read_exact_at(&self.file, &mut buf, offset)?;
-        Ok(buf)
+        read_exact_at(&self.file, &mut buf, span.off).map_err(io(&self.path))?;
+        if !span.deflated() {
+            return Ok(buf);
+        }
+        inflate_exact(&buf, span.raw).ok_or_else(|| StoreError::CorruptPack {
+            path: self.path.clone(),
+            reason: PackError::Inflate,
+        })
     }
 
-    /// Read the raw envelope bytes of `id`, if this pack holds it.
-    pub(crate) fn read(&self, id: &ObjectId) -> Option<std::io::Result<Vec<u8>>> {
-        self.index
-            .find(id)
-            .map(|(off, len)| self.read_range(off, len))
+    /// The envelope of `id`, if this pack holds it.
+    pub(crate) fn read(&self, id: &ObjectId) -> Option<Result<Vec<u8>, StoreError>> {
+        self.index.find(id).map(|span| self.read_span(span))
     }
 }
 
@@ -345,8 +504,9 @@ pub(crate) struct PackWriter {
     hasher: Sha256,
     offset: u64,
     alg: HashAlg,
-    /// `(digest, offset, len)` in write order.
-    entries: Vec<(Vec<u8>, u64, u64)>,
+    level: Compression,
+    /// `(digest, span)` in write order.
+    entries: Vec<(Vec<u8>, Span)>,
     keys: HashSet<Vec<u8>>,
 }
 
@@ -372,11 +532,18 @@ impl PackWriter {
             hasher: Sha256::new(),
             offset: 0,
             alg,
+            level: BATCH_LEVEL,
             entries: Vec::new(),
             keys: HashSet::new(),
         };
         writer.put(PACK_MAGIC)?;
         Ok(writer)
+    }
+
+    /// Deflate at `level` instead of [`BATCH_LEVEL`].
+    pub(crate) const fn with_level(mut self, level: Compression) -> Self {
+        self.level = level;
+        self
     }
 
     fn put(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
@@ -390,17 +557,26 @@ impl PackWriter {
         Ok(())
     }
 
-    /// Append one object's canonical bytes under `id`. A repeated id is
-    /// skipped. Returns whether it was appended.
+    /// Append one object's canonical bytes under `id`, deflated when that is
+    /// strictly shorter (K10). A repeated id is skipped. Returns whether it
+    /// was appended.
     pub(crate) fn add(&mut self, id: &ObjectId, envelope: &[u8]) -> Result<bool, StoreError> {
         debug_assert_eq!(id.alg(), self.alg);
         if !self.keys.insert(id.digest().to_vec()) {
             return Ok(false);
         }
-        let offset = self.offset;
-        self.put(envelope)?;
-        self.entries
-            .push((id.digest().to_vec(), offset, envelope.len() as u64));
+        let off = self.offset;
+        let deflated = deflate_if_smaller(envelope, self.level);
+        let stored = deflated.as_deref().unwrap_or(envelope);
+        self.put(stored)?;
+        self.entries.push((
+            id.digest().to_vec(),
+            Span {
+                off,
+                len: stored.len() as u64,
+                raw: envelope.len() as u64,
+            },
+        ));
         Ok(true)
     }
 
@@ -434,7 +610,7 @@ impl PackWriter {
         entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let digest_len = self.alg.digest_len();
         let mut bytes =
-            Vec::with_capacity(IDX_HEADER + entries.len() * (digest_len + 16) + SUM_LEN);
+            Vec::with_capacity(IDX_HEADER + entries.len() * entry_len(2, digest_len) + SUM_LEN);
         bytes.extend_from_slice(IDX_MAGIC);
         bytes.push(self.alg.code());
         bytes.push(u8::try_from(digest_len).map_err(|_| StoreError::Io {
@@ -445,10 +621,11 @@ impl PackWriter {
         bytes.extend_from_slice(&(entries.len() as u64).to_be_bytes());
         bytes.extend_from_slice(&pack_len.to_be_bytes());
         bytes.extend_from_slice(&sum);
-        for (digest, off, len) in &entries {
+        for (digest, span) in &entries {
             bytes.extend_from_slice(digest);
-            bytes.extend_from_slice(&off.to_be_bytes());
-            bytes.extend_from_slice(&len.to_be_bytes());
+            bytes.extend_from_slice(&span.off.to_be_bytes());
+            bytes.extend_from_slice(&span.len.to_be_bytes());
+            bytes.extend_from_slice(&span.raw.to_be_bytes());
         }
         let idx_sum = Sha256::digest(&bytes);
         bytes.extend_from_slice(&idx_sum);
@@ -673,6 +850,10 @@ mod tests {
     use crate::object::{Blob, Object};
     use tempfile::tempdir;
 
+    const fn span(off: u64, len: u64) -> Span {
+        Span { off, len, raw: len }
+    }
+
     fn obj(bytes: &[u8]) -> (ObjectId, Vec<u8>) {
         let o = Object::Blob(Blob::new(bytes.to_vec()));
         (o.id(), o.serialize())
@@ -794,32 +975,208 @@ mod tests {
     fn validate_rejects_unsorted_and_out_of_bounds() {
         let keys: Vec<&[u8]> = vec![b"b", b"a"];
         assert_eq!(
-            validate_index(2, |i| keys[i], |_| (8, 1), 100),
+            validate_index(2, |i| keys[i], |_| span(8, 1), 100),
             Err(PackError::Unsorted)
         );
         let keys: Vec<&[u8]> = vec![b"a", b"a"];
         assert_eq!(
-            validate_index(2, |i| keys[i], |_| (8, 1), 100),
+            validate_index(2, |i| keys[i], |_| span(8, 1), 100),
             Err(PackError::Unsorted)
         );
         let keys: Vec<&[u8]> = vec![b"a"];
         assert_eq!(
-            validate_index(1, |i| keys[i], |_| (7, 1), 100),
+            validate_index(1, |i| keys[i], |_| span(7, 1), 100),
             Err(PackError::Bounds)
         );
         assert_eq!(
-            validate_index(1, |i| keys[i], |_| (8, 61), 100),
+            validate_index(1, |i| keys[i], |_| span(8, 61), 100),
             Err(PackError::Bounds)
         );
         assert_eq!(
-            validate_index(1, |i| keys[i], |_| (u64::MAX, 2), 100),
+            validate_index(1, |i| keys[i], |_| span(u64::MAX, 2), 100),
             Err(PackError::Bounds)
         );
-        assert_eq!(validate_index(1, |i| keys[i], |_| (8, 60), 100), Ok(()));
+        assert_eq!(validate_index(1, |i| keys[i], |_| span(8, 60), 100), Ok(()));
         assert_eq!(
-            validate_index(0, |i| keys[i], |_| (0, 0), 10),
+            validate_index(0, |i| keys[i], |_| span(0, 0), 10),
             Err(PackError::Bounds)
         );
+    }
+
+    /// Bytes that deflate well: a source-like file repeated.
+    fn compressible() -> Vec<u8> {
+        b"fn main() { println!(\"hello, omoplata\"); }\n".repeat(200)
+    }
+
+    /// Bytes that do not deflate: a xorshift stream.
+    fn incompressible(n: usize) -> Vec<u8> {
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x.to_le_bytes()[0]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn compressible_objects_are_stored_deflated() {
+        let dir = tempdir().unwrap();
+        let big = compressible();
+        let done = write_pack(dir.path(), &[&big]);
+        let pack = Pack::open(&done.idx).unwrap().unwrap();
+        let (id, env) = obj(&big);
+        let span = pack.index.find(&id).unwrap();
+        assert!(span.deflated());
+        assert_eq!(span.raw, env.len() as u64);
+        assert!(span.len * 10 < span.raw, "{span:?}");
+        assert_eq!(pack.read(&id).unwrap().unwrap(), env);
+        assert!(fs::metadata(&done.pack).unwrap().len() < env.len() as u64 / 10);
+    }
+
+    #[test]
+    fn incompressible_and_tiny_objects_are_stored_as_is() {
+        let dir = tempdir().unwrap();
+        let noise = incompressible(4096);
+        let done = write_pack(dir.path(), &[&noise, b"x"]);
+        let pack = Pack::open(&done.idx).unwrap().unwrap();
+        for b in [&noise[..], b"x"] {
+            let (id, env) = obj(b);
+            let span = pack.index.find(&id).unwrap();
+            assert!(!span.deflated());
+            assert_eq!(span.len, env.len() as u64);
+            assert_eq!(pack.read(&id).unwrap().unwrap(), env);
+        }
+    }
+
+    /// Rewrite a v2 index whose entries are all stored as is into the v1
+    /// layout ADR-0024 wrote.
+    fn downgrade_index(idx: &Path) {
+        let bytes = fs::read(idx).unwrap();
+        let index = PackIndex::parse(bytes.clone()).unwrap();
+        let mut out = bytes[..IDX_HEADER].to_vec();
+        out[..8].copy_from_slice(IDX_MAGIC_V1);
+        for i in 0..index.len() {
+            let span = index.entry_range(i);
+            assert!(!span.deflated());
+            out.extend_from_slice(index.key(i));
+            out.extend_from_slice(&span.off.to_be_bytes());
+            out.extend_from_slice(&span.len.to_be_bytes());
+        }
+        let sum = Sha256::digest(&out);
+        out.extend_from_slice(&sum);
+        fs::write(idx, out).unwrap();
+    }
+
+    #[test]
+    fn version_one_indexes_stay_readable() {
+        let dir = tempdir().unwrap();
+        let done = write_pack(dir.path(), &[b"old", b"pack"]);
+        downgrade_index(&done.idx);
+        let pack = Pack::open(&done.idx).unwrap().unwrap();
+        assert_eq!(pack.index.version, 1);
+        for b in [&b"old"[..], b"pack"] {
+            let (id, env) = obj(b);
+            assert_eq!(pack.read(&id).unwrap().unwrap(), env);
+        }
+    }
+
+    #[test]
+    fn codec_bound_is_enforced_by_validation() {
+        let keys: Vec<&[u8]> = vec![b"a"];
+        let with_raw = |raw| {
+            move |_| Span {
+                off: 8,
+                len: 10,
+                raw,
+            }
+        };
+        assert_eq!(validate_index(1, |i| keys[i], with_raw(10), 100), Ok(()));
+        assert_eq!(
+            validate_index(1, |i| keys[i], with_raw(10 * MAX_RATIO + CODEC_SLACK), 100),
+            Ok(())
+        );
+        assert_eq!(
+            validate_index(
+                1,
+                |i| keys[i],
+                with_raw(10 * MAX_RATIO + CODEC_SLACK + 1),
+                100
+            ),
+            Err(PackError::Codec)
+        );
+        assert_eq!(
+            validate_index(1, |i| keys[i], with_raw(9), 100),
+            Err(PackError::Codec)
+        );
+        assert!(codec_bound(u64::MAX, u64::MAX));
+        assert!(!codec_bound(u64::MAX, u64::MAX - 1));
+    }
+
+    #[test]
+    fn inflate_refuses_wrong_lengths_and_trailing_bytes() {
+        let raw = compressible();
+        let z = deflate_if_smaller(&raw, Compression::fast()).unwrap();
+        let n = raw.len() as u64;
+        assert_eq!(inflate_exact(&z, n).as_deref(), Some(&raw[..]));
+        assert_eq!(inflate_exact(&z, n - 1), None);
+        assert_eq!(inflate_exact(&z, n + 1), None);
+        let mut trailing = z.clone();
+        trailing.push(0);
+        assert_eq!(inflate_exact(&trailing, n), None);
+        assert_eq!(inflate_exact(&z[..z.len() - 1], n), None);
+        assert_eq!(inflate_exact(b"not deflate at all", n), None);
+    }
+
+    #[test]
+    fn corrupt_deflated_entry_is_an_error_not_wrong_bytes() {
+        let dir = tempdir().unwrap();
+        let big = compressible();
+        let done = write_pack(dir.path(), &[&big]);
+        let (id, env) = obj(&big);
+        let span = Pack::open(&done.idx)
+            .unwrap()
+            .unwrap()
+            .index
+            .find(&id)
+            .unwrap();
+        let mut bytes = fs::read(&done.pack).unwrap();
+        for k in 0..span.len {
+            let at = usize::try_from(span.off + k).unwrap();
+            bytes[at] ^= 0x55;
+            fs::write(&done.pack, &bytes).unwrap();
+            let pack = Pack::open(&done.idx).unwrap().unwrap();
+            match pack.read(&id).unwrap() {
+                // K9: a decode that happens to succeed is still caught by the
+                // digest check in `read_object`.
+                Ok(got) => assert!(got == env || ObjectId::of_serialized(id.alg(), &got) != id),
+                Err(e) => assert!(matches!(
+                    e,
+                    StoreError::CorruptPack {
+                        reason: PackError::Inflate,
+                        ..
+                    }
+                )),
+            }
+            bytes[at] ^= 0x55;
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn deflate_then_inflate_is_identity(
+            raw in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..4096),
+            repeat in 1usize..8,
+        ) {
+            let raw = raw.repeat(repeat);
+            if let Some(z) = deflate_if_smaller(&raw, Compression::fast()) {
+                proptest::prop_assert!(z.len() < raw.len());
+                proptest::prop_assert!(codec_bound(z.len() as u64, raw.len() as u64));
+                proptest::prop_assert_eq!(inflate_exact(&z, raw.len() as u64), Some(raw));
+            }
+        }
     }
 
     #[test]

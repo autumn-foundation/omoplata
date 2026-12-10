@@ -40,6 +40,7 @@ models=(
   "$here/omoplata_reland_model.rs"      # E1-E5 re-landing an edited change (ADR-0023)
   "$here/omoplata_push_queue_model.rs"  # W1-W6 queued pushes on the landing authority (ADR-0026)
   "$here/omoplata_pack_model.rs"        # K1-K6 packed object store (ADR-0024)
+  "$here/omoplata_pack_codec_model.rs"  # K7-K10 compressed pack entries (ADR-0027)
 )
 echo "== verus $("$VERUS_BIN" --version 2>/dev/null | tr '\n' ' ')"
 echo "== z3   ${VERUS_Z3_PATH:-<bundled>}"
@@ -49,4 +50,4 @@ for model in "${models[@]}"; do
   # --verify-root: each model is a standalone file, not a crate.
   "$VERUS_BIN" "$model"
 done
-echo "verus: all theorems verified (I1b, I10; I5, I8; R1-R4; B1; G1-G5; T1-T3; M1-M2; C1-C5; A1-A13; L1-L6; P1-P5; Q1-Q6; D1-D6; N1-N7; E1-E5; K1-K6; W1-W6)"
+echo "verus: all theorems verified (I1b, I10; I5, I8; R1-R4; B1; G1-G5; T1-T3; M1-M2; C1-C5; A1-A13; L1-L6; P1-P5; Q1-Q6; D1-D6; N1-N7; E1-E5; K1-K10; W1-W6)"

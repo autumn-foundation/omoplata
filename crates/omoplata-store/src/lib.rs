@@ -316,17 +316,9 @@ impl Repository {
 
     /// The raw envelope bytes of `id`, if stored.
     fn read_raw(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, StoreError> {
-        let dir = self.pack_dir();
         self.lookup(
             id,
-            |p| {
-                p.read(id).map(|r| {
-                    r.map_err(|source| StoreError::Io {
-                        path: dir.join(format!("{}.pack", p.stem)),
-                        source,
-                    })
-                })
-            },
+            |p| p.read(id),
             |path| match fs::read(path) {
                 Ok(b) => Ok(Some(b)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),

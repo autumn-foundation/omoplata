@@ -323,6 +323,23 @@ verification fail. The shipping code (`crates/omoplata-store/src/{pack,repack,li
 is guarded by unit tests, the op-sequence proptest and the concurrent
 repack-while-reading test in `crates/omoplata-store/tests/packs.rs`.
 
+`omoplata_pack_codec_model.rs` — verified as **`22 verified, 0 errors`**, with no `assume` / `admit` /
+`external_body`. It models compressed pack entries (ADR-0027): a version-2 index entry is
+`(key, offset, len, raw)`, `len == raw` stored as is and `len < raw` raw-deflated; the hash and
+the codec (`encode`, `decode`) are uninterpreted, so nothing assumes deflate is correct.
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **K7** the executable v2 index check accepts exactly sorted, in-bounds indexes whose entries meet `len <= raw <= len * 1032 + 64`; v1 entries meet it; every decode buffer is bounded by the pack's size | `check_codec`, `validate_index_v2` (verified exec), `k7_*` | fully proven |
+| **K8** the decoder accepts only a stream that ends exactly at `raw` with all input consumed; no outcome yields more than `raw` bytes | `decode_accepts` (verified exec), `k8_*` | fully proven |
+| **K9** a read returns bytes only if they hash to the key, whatever the codec does; a round-tripping codec returns exactly what was written | `k9_read_is_sound`, `k9_round_trip` | fully proven |
+| **K10** the writer's choice of form always meets the codec bound; an entry is deflated iff it is shorter | `choose_form` (verified exec), `k10_*` | fully proven |
+
+Dropping the codec check from the validation loop makes verification fail. The shipping
+`codec_bound`, `inflate_exact` and `deflate_if_smaller` in `crates/omoplata-store/src/pack.rs` are
+guarded by the round-trip proptest, the wrong-length/trailing-byte and byte-flip tests there, and
+the compressible-object mix in the op-sequence proptest.
+
 `omoplata_push_queue_model.rs` — verified as **`7 verified, 0 errors`**, with no `assume` / `admit` /
 `external_body`. It models queued pushes on the landing authority (ADR-0026): the authority's change
 refs, stored submission records and landing queue, and `admit_push` plus the locked transaction that
