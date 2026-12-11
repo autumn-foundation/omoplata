@@ -7,8 +7,9 @@
 #
 #   https://github.com/autumn-foundation/omoplata/releases/download/edge/omo-<target>.tar.gz
 #
-# Pull requests that touch this file run the build matrix (and smoke test) but
-# never publish, so a change to the release pipeline is proven before it lands.
+# Pull requests that touch this file or xtask/ run the build matrix (and smoke
+# test) but never publish, so a change to the release pipeline is proven before
+# it lands.
 name: Edge release
 
 on:
@@ -17,6 +18,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/edge.yml
+      - xtask/**
   workflow_dispatch:
 
 permissions:
@@ -55,41 +57,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - name: Install musl tools
-        if: contains(matrix.target, 'musl')
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - name: Build omo
-        run: cargo build --release --locked -p omoplata-cli --bin omo --target ${{ matrix.target }}
-      # Every runner is native for its target, so the binary can be executed.
-      - name: Smoke test
-        shell: bash
-        run: |
-          set -euo pipefail
-          bin="target/${{ matrix.target }}/release/omo"
-          [[ "${{ matrix.target }}" == *windows* ]] && bin="$bin.exe"
-          "$bin" --version
-          work="$(mktemp -d)"
-          printf 'a\nb\nc\nd\n' > "$work/base.txt"
-          printf 'A\nb\nc\nd\n' > "$work/left.txt"
-          printf 'a\nb\nc\nD\n' > "$work/right.txt"
-          "$bin" merge-file "$work/base.txt" "$work/left.txt" "$work/right.txt"
-      - name: Package
-        id: package
-        shell: bash
-        run: |
-          set -euo pipefail
-          name="omo-${{ matrix.target }}"
-          stage="$RUNNER_TEMP/$name"
-          mkdir -p "$stage" dist
-          cp README.md LICENSE "$stage/"
-          if [[ "${{ matrix.target }}" == *windows* ]]; then
-            cp "target/${{ matrix.target }}/release/omo.exe" "$stage/"
-            (cd "$RUNNER_TEMP" && 7z a -tzip "$GITHUB_WORKSPACE/dist/$name.zip" "$name" > /dev/null)
-          else
-            cp "target/${{ matrix.target }}/release/omo" "$stage/"
-            tar -C "$RUNNER_TEMP" -czf "dist/$name.tar.gz" "$name"
-          fi
-          ls -l dist
+      # Build, smoke-test (every runner is native for its target, so the
+      # binary runs) and package into dist/. `--install-deps` apt-installs
+      # musl-tools for the musl targets.
+      - name: Build, smoke test and package omo
+        run: cargo xtask dist --install-deps --target ${{ matrix.target }}
       - uses: actions/upload-artifact@v4
         with:
           name: omo-${{ matrix.target }}
@@ -111,43 +83,14 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
       - name: Checksums
-        working-directory: dist
-        run: sha256sum omo-* | tee SHA256SUMS
-      - name: Move the edge tag to this commit
-        run: |
-          set -euo pipefail
-          git tag -f edge "$GITHUB_SHA"
-          git push -f origin refs/tags/edge
-      - name: Create or update the edge prerelease
+        run: cargo xtask edge checksums
+      - name: Move the edge tag and update the edge prerelease
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          short="${GITHUB_SHA::7}"
-          notes="$RUNNER_TEMP/notes.md"
-          {
-            echo "Rolling build of \`main\` at ${GITHUB_SHA} ($(date -u +%Y-%m-%dT%H:%MZ))."
-            echo
-            echo "This is an unstable prerelease rebuilt on every push to \`main\`; assets are replaced in place."
-            echo
-            echo "| Platform | Asset |"
-            echo "|---|---|"
-            echo "| Linux x86_64 (static) | \`omo-x86_64-unknown-linux-musl.tar.gz\` |"
-            echo "| Linux arm64 (static) | \`omo-aarch64-unknown-linux-musl.tar.gz\` |"
-            echo "| macOS Intel | \`omo-x86_64-apple-darwin.tar.gz\` |"
-            echo "| macOS Apple silicon | \`omo-aarch64-apple-darwin.tar.gz\` |"
-            echo "| Windows x86_64 | \`omo-x86_64-pc-windows-msvc.zip\` |"
-            echo
-            echo "Verify with \`sha256sum -c SHA256SUMS --ignore-missing\`."
-          } > "$notes"
-          if gh release view edge > /dev/null 2>&1; then
-            gh release edit edge --prerelease --title "edge ($short)" --notes-file "$notes"
-          else
-            gh release create edge --prerelease --verify-tag --title "edge ($short)" --notes-file "$notes"
-          fi
-          gh release upload edge dist/* --clobber
+        run: cargo xtask edge publish

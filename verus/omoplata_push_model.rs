@@ -1,6 +1,6 @@
 // Machine-checked model of `omo git push` over receive-pack (ADR-0005).
 //
-// This file is verified by the Verus binary (see `verus/verify.sh`), NOT by
+// This file is verified by the Verus binary (see `cargo xtask verus verify`), NOT by
 // plain `cargo`; like the other models it lives outside the cargo workspace.
 //
 // It models the two decisions `crates/omoplata-git/src/wire/push.rs` makes and

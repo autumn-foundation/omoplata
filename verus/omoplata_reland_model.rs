@@ -1,6 +1,6 @@
 // Machine-checked model of re-landing an edited change (ADR-0023).
 //
-// This file is verified by the Verus binary (see `verus/verify.sh`), NOT by
+// This file is verified by the Verus binary (see `cargo xtask verus verify`), NOT by
 // plain `cargo`; like the other models it lives outside the cargo workspace.
 //
 // Landing folds a change onto its queue's merged trunk as
