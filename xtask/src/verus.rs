@@ -330,7 +330,7 @@ mod tests {
     #[test]
     fn discovers_nothing_in_an_empty_dir() {
         let dir = fs::temp_dir().unwrap();
-        assert!(models(dir.path()).unwrap().is_empty());
+        assert_eq!(models(dir.path()).unwrap(), Vec::<PathBuf>::new());
     }
 
     #[test]
