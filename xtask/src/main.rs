@@ -1,0 +1,156 @@
+//! `cargo xtask`: every CI step for omoplata as a local command.
+//!
+//! Each GitHub Actions job is a thin wrapper around one task here, so a CI
+//! failure reproduces with the same command on a laptop. The scripting is
+//! written with [`smop`]. Run `cargo xtask --help` for the task list, and see
+//! `xtask/README.md` for which CI job calls which task.
+
+#![warn(clippy::pedantic, clippy::nursery)]
+
+mod check;
+mod dist;
+mod edge;
+mod mergiraf;
+mod validate;
+mod verus;
+mod ws;
+
+use std::path::PathBuf;
+
+use smop::prelude::*;
+
+/// Repository automation for omoplata.
+#[derive(Debug, Parser)]
+#[command(name = "cargo xtask", bin_name = "cargo xtask")]
+struct Cli {
+    #[command(subcommand)]
+    task: Task,
+}
+
+#[derive(Debug, Subcommand)]
+enum Task {
+    /// The `build` CI job: `fmt`, then `clippy`, then `test`.
+    Ci {
+        /// Lint without `--all-features` (the `fastembed` feature downloads
+        /// ONNX Runtime at build time, which some networks block).
+        #[arg(long)]
+        no_all_features: bool,
+    },
+    /// Check formatting (`cargo fmt --all -- --check`).
+    Fmt {
+        /// Rewrite files instead of only checking them.
+        #[arg(long)]
+        fix: bool,
+    },
+    /// Lint every target with warnings as errors.
+    Clippy {
+        /// Lint without `--all-features`.
+        #[arg(long)]
+        no_all_features: bool,
+    },
+    /// Run the whole test suite (`cargo test --all`).
+    Test,
+    /// Measure test coverage with cargo-llvm-cov.
+    Coverage {
+        /// Fail when line coverage is below this percentage.
+        #[arg(long)]
+        fail_under: Option<u8>,
+        /// Also write an LCOV report to this path.
+        #[arg(long)]
+        lcov: Option<PathBuf>,
+    },
+    /// P9 dynamic validation: both sides of `omo merge-file --validate`.
+    Validate,
+    /// Run the Mergiraf-guarded tests with the pinned Mergiraf on PATH.
+    Mergiraf {
+        /// Install the pinned Mergiraf with `cargo install` when it is missing
+        /// or the wrong version.
+        #[arg(long)]
+        install: bool,
+    },
+    /// Build Verus and machine-check the models in `verus/`.
+    Verus {
+        #[command(subcommand)]
+        step: verus::Step,
+    },
+    /// Build a release `omo` for one target, smoke-test it and package it.
+    Dist {
+        /// The target triple, such as `x86_64-unknown-linux-musl`.
+        #[arg(long)]
+        target: String,
+        /// The directory the archive is written to.
+        #[arg(long, default_value = "dist")]
+        out: PathBuf,
+        /// Install missing system build dependencies (musl-tools via
+        /// `sudo apt-get`) instead of failing.
+        #[arg(long)]
+        install_deps: bool,
+    },
+    /// Steps of the rolling `edge` prerelease (ADR-0019).
+    Edge {
+        #[command(subcommand)]
+        step: edge::Step,
+    },
+}
+
+fn main() {
+    script::main(|| {
+        let cli = Cli::parse();
+        ws::enter_root()?;
+        run(cli.task)
+    })
+}
+
+fn run(task: Task) -> Result<()> {
+    match task {
+        Task::Ci { no_all_features } => check::ci(!no_all_features),
+        Task::Fmt { fix } => check::fmt(fix),
+        Task::Clippy { no_all_features } => check::clippy(!no_all_features),
+        Task::Test => check::test(),
+        Task::Coverage { fail_under, lcov } => check::coverage(fail_under, lcov.as_deref()),
+        Task::Validate => validate::run(),
+        Task::Mergiraf { install } => mergiraf::run(install),
+        Task::Verus { step } => verus::run(step),
+        Task::Dist {
+            target,
+            out,
+            install_deps,
+        } => dist::run(&target, &out, install_deps),
+        Task::Edge { step } => edge::run(step),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_definition_is_consistent() {
+        use smop::prelude::clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn parses_every_ci_entry_point() {
+        // The exact command lines the workflows run must keep parsing.
+        for line in [
+            "cargo-xtask ci",
+            "cargo-xtask coverage --fail-under 80",
+            "cargo-xtask validate",
+            "cargo-xtask mergiraf --install",
+            "cargo-xtask verus all",
+            "cargo-xtask dist --target x86_64-pc-windows-msvc",
+            "cargo-xtask dist --install-deps --target x86_64-unknown-linux-musl",
+            "cargo-xtask edge checksums",
+            "cargo-xtask edge publish",
+        ] {
+            let args = line.split_whitespace();
+            assert!(Cli::try_parse_from(args).is_ok(), "{line} must parse");
+        }
+    }
+
+    #[test]
+    fn rejects_an_unknown_task() {
+        assert!(Cli::try_parse_from(["cargo-xtask", "deploy"]).is_err());
+    }
+}

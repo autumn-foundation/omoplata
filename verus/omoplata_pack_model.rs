@@ -1,6 +1,6 @@
 // Machine-checked model of the packed object store (ADR-0024).
 //
-// This file is verified by the Verus binary (see `verus/verify.sh`), NOT by
+// This file is verified by the Verus binary (see `cargo xtask verus verify`), NOT by
 // plain `cargo`; like the other models it lives outside the cargo workspace.
 //
 // A batch of objects is written as one pack file plus a sorted index

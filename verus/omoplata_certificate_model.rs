@@ -2,7 +2,7 @@
 // every driver merge passes before it reaches a document or a trunk
 // (`omoplata_algebra::certificate`, ADR-0013).
 //
-// Verified by the Verus binary via `verus/verify.sh`, NOT by plain `cargo`
+// Verified by the Verus binary via `cargo xtask verus verify`, NOT by plain `cargo`
 // (this directory is outside the cargo workspace on purpose; see README.md).
 //
 // WHAT THIS IS. A model of `unit_admissible`, the per-unit rule the kernel

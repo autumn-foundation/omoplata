@@ -1,3 +1,6 @@
+# Every job is a thin wrapper around one `cargo xtask <task>` (see
+# xtask/README.md), so any failure here reproduces locally with the same
+# command. Keep logic in xtask, not in this file.
 name: CI
 
 on:
@@ -13,9 +16,25 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --all-targets --all-features -- -D warnings
-      - run: cargo test --all
+      - run: cargo xtask ci
+
+  # Line coverage of the workspace tests (cargo-llvm-cov), gated at 85% (it
+  # measured 91.9% when the gate was added, ADR-0028) and kept as an LCOV
+  # artifact.
+  coverage:
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - run: cargo xtask coverage --fail-under 85 --lcov lcov.info
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lcov
+          path: lcov.info
 
   # P9 — Dynamic validation over static omniscience (design doc §3 / §4).
   # This job makes the repository's own CI a *dynamic validator*: it proves both
@@ -29,28 +48,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build -p omoplata-cli
-      - name: P9 — passing and failing (demotion) validation paths
-        run: |
-          set -euo pipefail
-          bin=target/debug/omo
-          work="$(mktemp -d)"
-          # A clean, disjoint (line-level) three-way merge the kernel admits.
-          printf 'a\nb\nc\nd\n' > "$work/base.txt"
-          printf 'A\nb\nc\nd\n' > "$work/left.txt"
-          printf 'a\nb\nc\nD\n' > "$work/right.txt"
-
-          echo "== passing validator (true) must accept: exit 0 =="
-          "$bin" merge-file "$work/base.txt" "$work/left.txt" "$work/right.txt" --validate 'true'
-
-          echo "== failing validator (false) must demote to a semantic conflict: non-zero =="
-          # `if` swallows the expected non-zero exit so it does not fail the job.
-          if "$bin" merge-file "$work/base.txt" "$work/left.txt" "$work/right.txt" --validate 'false'; then
-            echo "expected demotion to a non-zero exit, but the command succeeded"
-            exit 1
-          fi
-
-          echo "dynamic-validation: both P9 paths verified"
+      - run: cargo xtask validate
 
   # ADR-0013 — Mergiraf merge certificates. The guarded tests in
   # omoplata-drivers and omoplata-cli skip when `mergiraf` is not on PATH, so
@@ -69,15 +67,8 @@ jobs:
         with:
           path: ~/.cargo/bin/mergiraf
           key: mergiraf-0.18.0-${{ runner.os }}
-      - name: Install mergiraf 0.18.0
-        if: steps.mergiraf-cache.outputs.cache-hit != 'true'
-        run: cargo install mergiraf --locked --version 0.18.0
-      - run: mergiraf --version
-      - name: Drivers and CLI tests with mergiraf on PATH
-        run: |
-          set -euo pipefail
-          cargo test -p omoplata-drivers
-          cargo test -p omoplata-cli --test cli mergiraf
+      - name: Drivers and CLI tests with the pinned mergiraf (installs it on a cache miss)
+        run: cargo xtask mergiraf --install
 
   # R1b — Verus machine-checked algebra invariants (design doc §6).
   # This job builds the Verus toolchain from source and machine-checks the
@@ -104,35 +95,5 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Clone Verus (pinned fork)
-        run: git clone --depth 1 https://github.com/madmax983/verus "$RUNNER_TEMP/verus-src"
-      - name: Install the toolchain Verus pins
-        working-directory: ${{ runner.temp }}/verus-src
-        run: |
-          set -euo pipefail
-          TC=$(grep -o '1\.[0-9]*\.[0-9]*' rust-toolchain.toml | head -1)
-          rustup toolchain install "${TC}-x86_64-unknown-linux-gnu"
-          rustup component add rustc-dev rustfmt llvm-tools \
-            --toolchain "${TC}-x86_64-unknown-linux-gnu"
-      - name: Install pinned Z3 from PyPI
-        working-directory: ${{ runner.temp }}/verus-src
-        run: |
-          set -euo pipefail
-          ZV=$(grep -oE '4\.[0-9]+\.[0-9]+' source/tools/get-z3.sh | head -1)
-          python3 -m pip install --user "z3-solver==${ZV}"
-          z3 --version
-      - name: Build Verus (vargo build --release, ~6-10 min)
-        working-directory: ${{ runner.temp }}/verus-src/source
-        run: |
-          set -euo pipefail
-          unset CARGO_TARGET_DIR
-          export VERUS_Z3_PATH="$(command -v z3)"
-          source ../tools/activate
-          export PATH="$PWD/../tools/vargo/target/release:$PATH"
-          vargo build --release
-      - name: Machine-check the Verus models (I1b, I10; I5, I8; R1-R4; B1; G1-G5; C1-C5; A1-A13; L1-L6; P1-P5; Q1-Q6; D1-D6; N1-N7; E1-E5; K1-K10; W1-W6)
-        run: |
-          set -euo pipefail
-          VERUS_BIN="$RUNNER_TEMP/verus-src/source/target-verus/release/verus" \
-          VERUS_Z3_PATH="$(command -v z3)" \
-            ./verus/verify.sh
+      - name: Build Verus and machine-check the models (I1b, I10; I5, I8; R1-R4; B1; G1-G5; C1-C5; A1-A13; L1-L6; P1-P5; Q1-Q6; D1-D6; N1-N7; E1-E5; K1-K10; W1-W6)
+        run: cargo xtask verus all --src "$RUNNER_TEMP/verus-src"

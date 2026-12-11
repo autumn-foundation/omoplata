@@ -323,10 +323,15 @@ shipped** — recorded here so the reductions stay honest:
 
 ## Development
 
+Every CI step is a `cargo xtask` task, so CI reproduces locally (see
+[`xtask/README.md`](xtask/README.md) and ADR-0028):
+
 ```sh
-cargo test --all                              # run the full suite
-cargo fmt --all                               # format (rustfmt is canonical)
-cargo clippy --all-targets -- -D warnings     # lint, warnings are errors
+cargo xtask ci           # fmt check, clippy -D warnings, full test suite
+cargo xtask fmt --fix    # format (rustfmt is canonical)
+cargo xtask validate     # P9 dynamic validation
+cargo xtask verus all    # build Verus and machine-check every model
+cargo xtask --help       # every task
 ```
 
 ## Design and decisions

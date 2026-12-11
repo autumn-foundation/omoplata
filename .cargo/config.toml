@@ -1,0 +1,4 @@
+# `cargo xtask <task>` runs the repository's automation (CI, Verus, release
+# builds). See xtask/README.md or `cargo xtask --help`.
+[alias]
+xtask = "run --quiet --package xtask --"
