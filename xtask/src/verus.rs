@@ -57,7 +57,8 @@ pub enum Step {
 
 #[derive(Debug, Args)]
 pub struct Src {
-    /// Where the Verus checkout lives. Default: `VERUS_SRC`, else
+    /// Where the Verus checkout lives (relative to the workspace root).
+    /// Default: `VERUS_SRC`, else
     /// `~/.cache/omoplata/verus-src`. It must be outside this workspace, or
     /// cargo would treat Verus's crates as unlisted members of it.
     #[arg(long)]
@@ -65,11 +66,23 @@ pub struct Src {
 }
 
 impl Src {
+    /// The checkout as an absolute path (a relative one is taken from the
+    /// workspace root), since the build steps run from inside it.
     fn dir(&self) -> PathBuf {
-        self.src
+        let dir = self
+            .src
             .clone()
             .or_else(|| std::env::var_os("VERUS_SRC").map(PathBuf::from))
-            .unwrap_or_else(default_src)
+            .unwrap_or_else(default_src);
+        absolute_from(&ws::root(), dir)
+    }
+}
+
+fn absolute_from(base: &Path, dir: PathBuf) -> PathBuf {
+    if dir.is_absolute() {
+        dir
+    } else {
+        base.join(dir)
     }
 }
 
@@ -318,6 +331,16 @@ mod tests {
     fn discovers_nothing_in_an_empty_dir() {
         let dir = fs::temp_dir().unwrap();
         assert!(models(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn relative_src_is_made_absolute_from_the_root() {
+        let dir = Src {
+            src: Some(PathBuf::from("../verus-src")),
+        }
+        .dir();
+        assert!(dir.is_absolute());
+        assert_eq!(dir, ws::root().join("../verus-src"));
     }
 
     #[test]
