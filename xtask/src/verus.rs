@@ -350,7 +350,7 @@ mod tests {
             assert_eq!(Src { src: None }.dir(), default_src());
         }
         assert!(!default_src().starts_with(ws::root()));
-        let explicit = PathBuf::from("/opt/verus");
+        let explicit = ws::root().join("verus-elsewhere");
         assert_eq!(
             Src {
                 src: Some(explicit.clone())
