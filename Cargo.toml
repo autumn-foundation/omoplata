@@ -9,6 +9,7 @@ members = [
     "crates/omoplata-sem",
     "crates/omoplata-store",
     "crates/omoplata-work",
+    "xtask",
 ]
 
 # Release builds ship to users (and the edge release), so trade compile time for

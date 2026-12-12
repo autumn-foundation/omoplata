@@ -1,7 +1,7 @@
 // Machine-checked model of carried-conflict **resolution** (`omo resolve`,
 // issue #33, ADR-0011).
 //
-// Verified by the Verus binary via `verus/verify.sh`, NOT by plain `cargo`
+// Verified by the Verus binary via `cargo xtask verus verify`, NOT by plain `cargo`
 // (this directory is outside the cargo workspace on purpose; see README.md).
 //
 // WHAT THIS IS. A model of the splice that `omoplata_drivers::rust::

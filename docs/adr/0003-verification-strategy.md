@@ -42,7 +42,7 @@ verification results:: 7 verified, 0 errors
 
 No `assume`, `admit`, or `external_body` appears in the file — every theorem is
 fully discharged by Z3. The model is checked only by the Verus binary (via
-`verus/verify.sh` and the isolated `verus-verification` CI job); it sits outside
+`cargo xtask verus verify` and the isolated `verus-verification` CI job); it sits outside
 the cargo workspace `members` list, so `cargo build/test --all` never compiles
 it and the normal pipeline stays green without Verus.
 

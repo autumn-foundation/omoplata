@@ -1,6 +1,6 @@
 // Machine-checked model of compressed pack entries (ADR-0027).
 //
-// This file is verified by the Verus binary (see `verus/verify.sh`), NOT by
+// This file is verified by the Verus binary (see `cargo xtask verus verify`), NOT by
 // plain `cargo`; like the other models it lives outside the cargo workspace.
 //
 // ADR-0024 stored each object's envelope in a pack as is. ADR-0027 deflates

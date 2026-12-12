@@ -1,0 +1,28 @@
+# CLAUDE.md
+
+omoplata is a version control system (not git) with a Rust workspace under
+`crates/`, Verus models under `verus/`, and design records under `docs/adr/`.
+
+## Commands
+
+All CI steps run through `cargo xtask` (see `xtask/README.md`, ADR-0028).
+Run the same task locally that CI runs:
+
+- `cargo xtask ci` — fmt check, clippy (`--all-features`, `-D warnings`), tests.
+  Add `--no-all-features` where the `fastembed` ONNX download is blocked.
+- `cargo xtask fmt --fix` — format before committing.
+- `cargo xtask coverage` — line coverage (needs cargo-llvm-cov).
+- `cargo xtask validate` — P9 dynamic validation of `omo merge-file --validate`.
+- `cargo xtask mergiraf --install` — Mergiraf certificate tests (pinned 0.18.0).
+- `cargo xtask verus all` — build Verus (~10 min first time) and check models.
+- `cargo xtask dist --target <triple>` — release build, smoke test, archive.
+
+## Conventions
+
+- Keep CI logic in `xtask/` (scripted with `smop`), not in workflow YAML.
+  A new CI step is a new xtask task with unit tests plus one `run:` line.
+- New Verus models go in `verus/omoplata_<name>_model.rs`; xtask discovers them.
+- Significant decisions get an ADR in `docs/adr/` and a row in its README.
+  Check open PRs before picking an ADR number or Verus invariant letters.
+- No `unwrap()` in production code; `thiserror` in libraries, `anyhow` in
+  binaries; `cargo fmt` and clippy clean before every commit.

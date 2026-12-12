@@ -1,7 +1,7 @@
 // Machine-checked model of the **attested approval gate** (ADR-0018): the
 // queue gate of ADR-0015 with `require_attested`, and the evidence it counts.
 //
-// Verified by the Verus binary via `verus/verify.sh`, NOT by plain `cargo`
+// Verified by the Verus binary via `cargo xtask verus verify`, NOT by plain `cargo`
 // (this directory is outside the cargo workspace on purpose; see README.md).
 //
 // WHAT THIS IS. A model of `AttestedReviewers::verify` and

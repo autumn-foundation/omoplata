@@ -1,7 +1,7 @@
 // Machine-checked model of the queue **approval gate**: multi-approval
 // thresholds and named-reviewer policies (ADR-0015, ADR-0009 future work).
 //
-// Verified by the Verus binary via `verus/verify.sh`, NOT by plain `cargo`
+// Verified by the Verus binary via `cargo xtask verus verify`, NOT by plain `cargo`
 // (this directory is outside the cargo workspace on purpose; see README.md).
 //
 // WHAT THIS IS. A model of `Submission::approve` (which records a reviewer at

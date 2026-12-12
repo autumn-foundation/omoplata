@@ -1,6 +1,6 @@
 // Machine-checked model of general (length-changing) commutation: I5.
 //
-// This file is verified by the Verus binary (see `verus/verify.sh` and
+// This file is verified by the Verus binary (see `cargo xtask verus verify` and
 // `verus/README.md`), NOT by plain `cargo`. Like the other models it lives in
 // the top-level `verus/` directory, outside the cargo workspace.
 //

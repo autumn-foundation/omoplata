@@ -9,7 +9,7 @@ property tests.
 It is **outside the cargo workspace on purpose**: the root `Cargo.toml` uses an
 explicit `members` list that does not include `verus/`, so `cargo build`,
 `cargo test --all`, and `cargo clippy` never compile these files. They are
-checked only by the Verus binary via `verify.sh` (locally, or the isolated
+checked only by the Verus binary via `cargo xtask verus` (locally, or the isolated
 `verus-verification` CI job).
 
 ## What is proven
@@ -269,12 +269,15 @@ tests and proptests of E1-E3, and by CLI tests in
 ## Running the proofs
 
 ```bash
-# with a Verus binary and Z3 4.12.5 on hand:
-VERUS_BIN=/path/to/verus VERUS_Z3_PATH=/path/to/z3 ./verus/verify.sh
+cargo xtask verus all      # clone + build Verus if needed, then check every model
+cargo xtask verus setup    # only build; prints VERUS_BIN and VERUS_Z3_PATH
+cargo xtask verus verify   # only check, with an existing Verus
 ```
 
-`verify.sh` exits non-zero if any theorem fails. `VERUS_BIN` defaults to `verus`
-on `PATH`; `VERUS_Z3_PATH` defaults to the Z3 bundled next to the Verus binary.
+`verify` checks every `verus/omoplata_*_model.rs` (discovered, so a new model
+needs no registration) and exits non-zero if any theorem fails. It uses
+`--verus`, else `VERUS_BIN`, else the build under `--src`, else `verus` on
+`PATH`; and `--z3`, else `VERUS_Z3_PATH`, else the Z3 next to the Verus binary.
 
 ## Building Verus in this environment
 
@@ -283,21 +286,13 @@ here. The one host that returns 403 from this environment is the **Z3 GitHub
 releases** page; that is bypassed by installing the *identical* pinned Z3 binary
 from PyPI (`z3-solver`). `git clone` and `static.rust-lang.org` work.
 
-```bash
-git clone https://github.com/madmax983/verus verus-src
-cd verus-src
-TC=$(grep -o '1\.[0-9]*\.[0-9]*' rust-toolchain.toml | head -1)
-rustup component add rustc-dev rustfmt llvm-tools \
-  --toolchain ${TC}-x86_64-unknown-linux-gnu
-ZV=$(grep -oE '4\.[0-9]+\.[0-9]+' source/tools/get-z3.sh | head -1)   # 4.12.5
-pip install z3-solver==${ZV}          # ships the exact pinned z3 binary
-Z3BIN=$(which z3); "$Z3BIN" --version  # Z3 version 4.12.5
-cd source && unset CARGO_TARGET_DIR && export VERUS_Z3_PATH="$Z3BIN"
-source ../tools/activate               # run bare, not piped
-export PATH="$PWD/../tools/vargo/target/release:$PATH"
-vargo build --release                  # ~6 min; ends "vstd ... verified, 0 errors"
-# verus binary: source/target-verus/release/verus
-```
+`cargo xtask verus setup` does the whole build (~6-10 min). It clones
+`github.com/madmax983/verus` into `--src` (default `~/.cache/omoplata/verus-src`,
+or `VERUS_SRC`; it must be outside this workspace), installs the Rust toolchain
+pinned in its `rust-toolchain.toml` with `rustc-dev`, installs the Z3 version
+pinned in `source/tools/get-z3.sh` with `pip install --user z3-solver==<v>`,
+builds vargo, and runs `vargo build --release`. The binary lands at
+`<src>/source/target-verus/release/verus`.
 
 On a normal CI runner (with unrestricted internet), the Z3 GitHub-release 403 is
 not a factor; the `verus-verification` job in `.github/workflows/ci.yml` uses the

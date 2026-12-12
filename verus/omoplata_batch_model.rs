@@ -3,7 +3,7 @@
 // from "changed the same definition" to "changed the same definition on
 // overlapping lines".
 //
-// Verified by the Verus binary via `verus/verify.sh`, NOT by plain `cargo`
+// Verified by the Verus binary via `cargo xtask verus verify`, NOT by plain `cargo`
 // (this directory is outside the cargo workspace on purpose; see README.md).
 //
 // WHAT THIS IS. A model of `land_batch_in_queue`'s pairwise collision check in

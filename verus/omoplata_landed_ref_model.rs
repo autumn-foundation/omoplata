@@ -1,6 +1,6 @@
 // Machine-checked model of the landed-ref namespace (ADR-0022, issue #50).
 //
-// This file is verified by the Verus binary (see `verus/verify.sh`), NOT by
+// This file is verified by the Verus binary (see `cargo xtask verus verify`), NOT by
 // plain `cargo`; like the other models it lives outside the cargo workspace.
 //
 // A landing writes a `public/…` ref, and every reader (the `landed(q)` revset,

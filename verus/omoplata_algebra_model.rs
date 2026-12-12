@@ -1,6 +1,6 @@
 // Machine-checked model of the `omoplata-algebra` value layer.
 //
-// This file is verified by the Verus binary (see `verus/verify.sh` and
+// This file is verified by the Verus binary (see `cargo xtask verus verify` and
 // `verus/README.md`), NOT by plain `cargo`. It is a top-level `verus/`
 // directory deliberately outside the cargo workspace `members` list, so a
 // normal `cargo build/test --all` never sees it.

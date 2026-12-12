@@ -1,7 +1,7 @@
 // Machine-checked model of **enqueueing a pushed submission on the landing
 // authority** (ADR-0026): `omo push --enqueue`, `POST /enqueue`.
 //
-// Verified by the Verus binary via `verus/verify.sh`, NOT by plain `cargo`
+// Verified by the Verus binary via `cargo xtask verus verify`, NOT by plain `cargo`
 // (this directory is outside the cargo workspace on purpose; see README.md).
 //
 // WHAT THIS IS. A model of `admit_push` in

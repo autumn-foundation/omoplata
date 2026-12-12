@@ -2,7 +2,7 @@
 // ADR-0008 Option C): standing queue membership and the single runner that
 // drains it.
 //
-// Verified by the Verus binary via `verus/verify.sh`, NOT by plain `cargo`
+// Verified by the Verus binary via `cargo xtask verus verify`, NOT by plain `cargo`
 // (this directory is outside the cargo workspace on purpose; see README.md).
 //
 // WHAT THIS IS. A model of `LandingQueue` in
