@@ -99,7 +99,11 @@ no operation naming an object is recorded in between, and the repack lock, so
 no repack or roll-up runs alongside. Writers store objects *before* taking the
 lock to record them; the grace period is what protects those. A writer that
 dedupes against an existing loose file refreshes its mtime, so re-using an old
-object restarts its grace period.
+object restarts its grace period. Old unreachable loose files are not unlinked
+in place: each is renamed aside, its mtime read again, and put back if a writer
+refreshed it after the age check. A writer checks that the file still exists
+after refreshing it and writes the object again if not, so a reuse that races
+the sweep is either seen as a refresh or rewritten.
 
 ### Proofs (`verus/omoplata_gc_model.rs`)
 

@@ -53,6 +53,40 @@ fn age(path: &Path, now: SystemTime) -> Option<Duration> {
     Some(now.duration_since(modified).unwrap_or(Duration::ZERO))
 }
 
+/// What became of an old, unreachable loose file.
+enum Retired {
+    Removed,
+    /// A writer refreshed it after the sweep's age check: kept.
+    Refreshed,
+    /// Already gone.
+    Gone,
+}
+
+/// Remove an old loose file unless a writer reuses it meanwhile.
+///
+/// The file is first renamed aside, so a writer that has not yet refreshed it
+/// finds it missing and writes it again ([`Repository::contains_known`]
+/// checks the path still exists after refreshing). Then its mtime is read
+/// from the renamed file: a refresh that landed before the rename shows, and
+/// the file is put back.
+fn retire_loose(path: &Path, grace: Duration) -> Retired {
+    let Some(name) = path.file_name() else {
+        return Retired::Gone;
+    };
+    let aside = path.with_file_name(format!(".gc-{}", name.to_string_lossy()));
+    if fs::rename(path, &aside).is_err() {
+        return Retired::Gone;
+    }
+    let refreshed = age(&aside, SystemTime::now()).is_none_or(|a| a < grace);
+    if refreshed && fs::rename(&aside, path).is_ok() {
+        return Retired::Refreshed;
+    }
+    // A failed put-back leaves the object to the writer, which found it
+    // missing and wrote it again.
+    let _ = fs::remove_file(&aside);
+    Retired::Removed
+}
+
 impl Repository {
     /// Remove every object that is not in `live` and is older than `grace`
     /// (by its loose file's or its pack's modification time). With `dry_run`
@@ -130,11 +164,26 @@ impl Repository {
         if dry_run || (old_packs.is_empty() && old_loose.is_empty()) {
             return Ok(stats);
         }
-        let folded = self.fold(&old_packs, &old_loose, REPACK_LEVEL, &|id| {
+        // Old loose files are never handed to `fold`, which unlinks whatever
+        // it is given: a writer may reuse one after the age check above.
+        let folded = self.fold(&old_packs, &[], REPACK_LEVEL, &|id| {
             live.contains(id) || young.contains(id)
         })?;
         stats.packs_removed = folded.packs_removed;
-        stats.loose_removed = folded.loose_removed;
+        let mut not_removed = 0;
+        for (_, path) in &old_loose {
+            let size = fs::metadata(path).map_or(0, |m| m.len());
+            match retire_loose(path, grace) {
+                Retired::Removed => stats.loose_removed += 1,
+                Retired::Refreshed => {
+                    not_removed += 1;
+                    stats.young += 1;
+                    stats.removed_bytes = stats.removed_bytes.saturating_sub(size);
+                }
+                Retired::Gone => {}
+            }
+        }
+        stats.removed = stats.removed.saturating_sub(not_removed);
         stats.pack = folded.pack;
         Ok(stats)
     }
@@ -245,5 +294,42 @@ mod tests {
             fresh.read_object(&id).unwrap(),
             blob(b"collected elsewhere")
         );
+    }
+
+    fn set_age(path: &Path, ago: Duration) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - ago)
+            .unwrap();
+    }
+
+    #[test]
+    fn retiring_a_loose_file_keeps_one_refreshed_in_the_meantime() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old");
+        fs::write(&old, b"x").unwrap();
+        set_age(&old, Duration::from_secs(7200));
+        assert!(matches!(
+            retire_loose(&old, Duration::from_secs(3600)),
+            Retired::Removed
+        ));
+        assert!(!old.exists());
+        assert!(!dir.path().join(".gc-old").exists());
+
+        // A writer refreshed it after the sweep classified it as old.
+        let reused = dir.path().join("reused");
+        fs::write(&reused, b"y").unwrap();
+        assert!(matches!(
+            retire_loose(&reused, Duration::from_secs(3600)),
+            Retired::Refreshed
+        ));
+        assert_eq!(fs::read(&reused).unwrap(), b"y");
+
+        assert!(matches!(
+            retire_loose(&dir.path().join("missing"), Duration::ZERO),
+            Retired::Gone
+        ));
     }
 }

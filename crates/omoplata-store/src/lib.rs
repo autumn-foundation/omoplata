@@ -307,7 +307,9 @@ impl Repository {
         if let Ok(f) = fs::File::options().write(true).open(&path) {
             let _ = f.set_modified(std::time::SystemTime::now());
         }
-        Ok(true)
+        // A collection may have set the file aside before the refresh landed;
+        // then it is not ours to rely on, so write it again (ADR-0029).
+        Ok(path.exists())
     }
 
     /// Look `id` up the way every read does (K5): packs this handle knows,
