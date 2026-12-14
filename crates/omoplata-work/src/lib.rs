@@ -45,6 +45,7 @@
 
 mod autorebase;
 mod error;
+mod gc;
 mod keyring;
 mod landed_ref;
 mod landing;
@@ -60,6 +61,7 @@ mod workspace;
 
 pub use autorebase::{ChangeHistory, RebaseEngine, RebaseOutcome, RebaseRecord, StackItem};
 pub use error::WorkError;
+pub use gc::{collect_garbage, mark, roots, scan_ids, GcReport};
 pub use keyring::{AttestedReviewers, ReviewerKeyring};
 pub use landed_ref::{
     find_landing, is_valid_queue_name, landed_on, legacy_refs_captured_by, legacy_trunk_ref,
@@ -70,7 +72,7 @@ pub use landing::{
     is_landed_at_tip, queued_tips, EntryOutcome, EntrySeq, LandingQueue, PendingEntry,
     ProcessedEntry, HISTORY_LIMIT,
 };
-pub use oplog::{OpKind, OpLog, Operation};
+pub use oplog::{safe_horizon, AuthoredBase, Checkpoint, ExpireStats, OpKind, OpLog, Operation};
 pub use provenance::{
     load_provenance, provenance_dir, save_provenance, value_key, ConflictProvenance,
 };

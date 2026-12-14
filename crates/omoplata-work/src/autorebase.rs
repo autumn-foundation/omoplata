@@ -395,7 +395,9 @@ impl RebaseEngine {
     /// valid-time [`current_tip`](ChangeHistory::current_tip).
     #[must_use]
     pub fn tip_as_of(&self, change: &ChangeId, seq: u64) -> Option<CommitId> {
-        self.log.refs_at(seq).get(change.as_str()).cloned()
+        self.log
+            .refs_at(seq)
+            .and_then(|refs| refs.get(change.as_str()).cloned())
     }
 }
 

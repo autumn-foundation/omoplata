@@ -819,6 +819,42 @@ The undo (`#2`) removed the `feature` ref, and the log keeps *all three* entries
 history is a bi-temporal record you can query and invert, not a mutable pointer
 you rewrite. (More on the op log vs the reflog in §6.)
 
+### Expiring history and collecting garbage (ADR-0029)
+
+Every snapshot stays in the store as long as the op log names it, and the log
+names every snapshot it ever recorded. To let old history go, fold the oldest
+operations into a **checkpoint**, then collect:
+
+```console
+$ omo op expire --keep 2
+folded 5 operation(s) into the checkpoint: horizon #0 -> #5, kept the authoring base of 1 change(s)
+
+$ omo op log
+#6 set-ref reconciled/trunk ∅ -> sha256:fc2a933361fbf1d10c16b5fb6edb76bb2feab89adb67ed15cf2f559d7959a0f5
+#5 set-ref public/trunk/ws/w1 ∅ -> sha256:fc2a933361fbf1d10c16b5fb6edb76bb2feab89adb67ed15cf2f559d7959a0f5 [land change ws/w1 via submission s1]
+#4 checkpoint: 1 ref(s), 1 authoring base(s); operations before #5 expired
+
+$ omo gc --dry-run
+11 object(s), 2 reachable from 1 root id(s); would remove 0 (0 B), kept 9 younger than 1h
+
+$ omo gc --grace 0
+11 object(s), 2 reachable from 1 root id(s); removed 9 (503 B), kept 0 younger than 0s
+```
+
+The checkpoint keeps the refs as of the horizon and, for every change that
+still has a ref, the landed state it was authored against, so a change written
+before the horizon still lands three-way against its own base. The horizon is
+lowered until no kept undo names a folded operation, and never passes a git
+bridge's last exported state. Before the horizon `omo op undo` reports nothing
+to undo, and the log no longer answers "what were the refs then".
+
+`omo gc` treats every object id written anywhere under `.omoplata/` as a root
+and follows trees from there. It removes only objects that nothing reaches and
+that are older than `--grace` (default `1h`), because another `omo` process
+may have stored objects it has not yet recorded. `--dry-run` shows what would
+go. Without `omo op expire` first, gc only finds scratch objects nothing ever
+named.
+
 ### What workspaces (M2) landed — and the git verbs still missing
 
 The workspaces milestone **has landed**: `omo workspace add` registers per-agent
@@ -848,7 +884,8 @@ the remaining two are deliberate omissions, not pending work:
 | `git init` | `omo init [path]` | Creates a `.omoplata/` control dir. |
 | `git hash-object -w` | `omo hash <path>` | Prints a `sha256:` object id (`-` reads stdin). |
 | `git cat-file -p` | `omo cat <id>` | Blob bytes, or a tree listing. |
-| `git repack -a -d` / `git gc` (packing only) | `omo repack` | Folds loose objects and packs into one compressed pack (ADR-0024, ADR-0027) and prints its stored and uncompressed sizes; `--loose` reverses it for an older `omo`. Unreachable objects are kept. |
+| `git repack -a -d` | `omo repack` | Folds loose objects and packs into one compressed pack (ADR-0024, ADR-0027) and prints its stored and uncompressed sizes; `--loose` reverses it for an older `omo`. Unreachable objects are kept. |
+| `git reflog expire` + `git gc --prune` | `omo op expire --keep N` + `omo gc` | Fold old op-log history into a checkpoint, then remove objects nothing names that are older than `--grace` (ADR-0029). |
 | `git diff` | `omo diff <base> <target>` | Unified-ish line diff. |
 | `git merge` | `omo merge <base> <left> <right>` | Three-way line merge; conflicts become values, exit non-zero. |
 | `git merge-file` | `omo merge-file <base> <left> <right>` | Tier-2 structural merge by extension, then kernel-checked (§6). |
@@ -1524,7 +1561,9 @@ what is not yet the real thing:
 - **Packs are compressed, not deltified.** Batches (snapshots, imports,
   fetches, pushes) are stored as packs (ADR-0024), and each object in a pack is
   deflated when that makes it smaller (ADR-0027), but there are no deltas
-  between objects, and nothing collects unreachable objects. A repository
+  between objects. Unreachable objects go only when you ask: `omo op expire`
+  then `omo gc` (ADR-0029); nothing expires history automatically, and a log
+  with a checkpoint cannot be read by an older `omo`. A repository
   written by this `omo` needs `omo repack --loose` before an older `omo` (from
   before packs, or before compressed packs) can read it; the reverse needs
   nothing, since loose objects and uncompressed packs stay readable and the

@@ -9,6 +9,17 @@
 //! axes (valid time in the change graph, transaction time here) jointly
 //! queryable (Thesis claim 3, §5.6).
 //!
+//! # Expiry (ADR-0029)
+//!
+//! The one exception is [`OpLog::expire`], run only by `omo op expire`: it
+//! folds the oldest operations into a [`Checkpoint`] that records the refs at
+//! the horizon and the authoring base of every change still named by a ref.
+//! It never rewrites a kept entry, keeps every `seq`, and only moves the
+//! horizon to a point no kept `Undo` reaches across, so every answer the log
+//! still gives is the answer it gave before (H1-H3,
+//! `verus/omoplata_gc_model.rs`). What it forgets it reports as forgotten:
+//! [`OpLog::refs_at`] returns `None` before the horizon, and undo stops there.
+//!
 //! # Undo is an inverse operation, not erasure (§5.6)
 //!
 //! > *"Undo is an inverse operation, not history erasure; the log never lies
@@ -281,17 +292,99 @@ pub struct Operation {
 /// transaction-time query [`refs_at`](OpLog::refs_at).
 #[derive(Debug, Default, Clone)]
 pub struct OpLog {
+    /// What the operations folded away by [`expire`](OpLog::expire) still
+    /// answer (ADR-0029). `None` for a log that has never been expired.
+    checkpoint: Option<Checkpoint>,
+    /// The kept operations, oldest first. Their `seq`s are consecutive and
+    /// start at the checkpoint's [`next`](Checkpoint::next) (or 0).
     ops: Vec<Operation>,
+}
+
+/// The state that the operations below an op-log **horizon** leave behind
+/// once [`OpLog::expire`] folds them away (ADR-0029).
+///
+/// A checkpoint holds exactly what later operations and queries still need:
+/// the refs as of the horizon, and, for every change still named by a ref,
+/// the refs as of its first snapshot (its authoring base). Everything else
+/// those operations recorded (undoable steps, as-of views of other times) is
+/// gone, and queries that would need it say so instead of guessing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checkpoint {
+    /// The transaction time of the first kept operation: every operation with
+    /// a lower `seq` was folded into this checkpoint.
+    pub next: u64,
+    /// The refs as of transaction time `next - 1`.
+    pub refs: BTreeMap<String, CommitId>,
+    /// For each change whose first snapshot was folded: that snapshot's
+    /// transaction time.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub authored: BTreeMap<String, u64>,
+    /// The landed state as of the first snapshot of each change in `authored`
+    /// that still had a ref at the horizon: the
+    /// `public/…` and `reconciled/…` refs then, which is all a landing reads
+    /// from an authoring base. Other refs (change tips) are left out so a
+    /// view does not keep every old snapshot alive.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub views: BTreeMap<u64, BTreeMap<String, CommitId>>,
+}
+
+/// The first line of an expired log's file: `{"checkpoint": {...}}`.
+#[derive(Serialize, Deserialize)]
+struct CheckpointLine {
+    checkpoint: Checkpoint,
+}
+
+/// The refs a change was authored against: what [`OpLog::authored_refs`]
+/// returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthoredBase {
+    /// The refs as of the change's first snapshot.
+    At(BTreeMap<String, CommitId>),
+    /// The change has no snapshot in the log: it was set directly by a ref.
+    Unrecorded,
+    /// The change's first snapshot was folded into a checkpoint that kept no
+    /// view of that time.
+    Expired,
+}
+
+/// What [`OpLog::expire`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ExpireStats {
+    /// The horizon before the call: the first kept `seq` (0 if never expired).
+    pub from: u64,
+    /// The horizon after the call.
+    pub to: u64,
+    /// Operations folded into the checkpoint by this call.
+    pub folded: usize,
+    /// Changes whose authoring base the checkpoint keeps.
+    pub authored: usize,
 }
 
 impl OpLog {
     /// Create an empty operation log.
     #[must_use]
     pub fn new() -> Self {
-        Self { ops: Vec::new() }
+        Self::default()
     }
 
-    /// Borrow every operation ever appended, oldest first.
+    /// The checkpoint the kept operations start from, if the log was ever
+    /// expired (ADR-0029).
+    #[must_use]
+    pub fn checkpoint(&self) -> Option<&Checkpoint> {
+        self.checkpoint.as_ref()
+    }
+
+    /// The transaction time of the oldest kept operation: 0 for a log that was
+    /// never expired. [`refs_at`](Self::refs_at) answers every time from
+    /// `first_seq() - 1` on.
+    #[must_use]
+    pub fn first_seq(&self) -> u64 {
+        self.checkpoint.as_ref().map_or(0, |c| c.next)
+    }
+
+    /// Borrow every kept operation, oldest first: every operation ever
+    /// appended, unless [`expire`](Self::expire) folded the oldest into a
+    /// [`Checkpoint`].
     ///
     /// The slice includes undone operations and the `Undo` entries themselves —
     /// the log never lies about what was believed (§5.6).
@@ -303,7 +396,16 @@ impl OpLog {
     /// The transaction time that the next appended operation will receive.
     #[must_use]
     pub fn next_seq(&self) -> u64 {
-        self.ops.len() as u64
+        self.ops
+            .last()
+            .map_or_else(|| self.first_seq(), |op| op.seq.saturating_add(1))
+    }
+
+    /// The kept operation at transaction time `seq`, if any.
+    #[must_use]
+    pub fn get(&self, seq: u64) -> Option<&Operation> {
+        let idx = usize::try_from(seq.checked_sub(self.first_seq())?).ok()?;
+        self.ops.get(idx).filter(|op| op.seq == seq)
     }
 
     /// Append a mutation, assigning it the next transaction-time `seq`.
@@ -403,7 +505,13 @@ impl OpLog {
     /// ref map. Ties are resolved by transaction order (a later active operation
     /// overrides an earlier one).
     fn fold_refs(&self, limit: u64) -> BTreeMap<String, CommitId> {
-        let mut refs = BTreeMap::new();
+        // H1 (`verus/omoplata_gc_model.rs`): starting from the checkpoint and
+        // folding only the kept operations gives what the whole log gave.
+        let mut refs = self
+            .checkpoint
+            .as_ref()
+            .map(|c| c.refs.clone())
+            .unwrap_or_default();
         for op in &self.ops {
             if op.seq > limit {
                 break;
@@ -464,9 +572,116 @@ impl OpLog {
     /// Only operations with transaction time `<= seq` are considered, and the
     /// active/undone status of each is recomputed as of that point, so the
     /// result reflects what the repository believed *then*, not now.
+    ///
+    /// `None` when `seq` lies before an expired horizon (ADR-0029): the log
+    /// says it no longer knows rather than answering with a later state.
     #[must_use]
-    pub fn refs_at(&self, seq: u64) -> BTreeMap<String, CommitId> {
-        self.fold_refs(seq)
+    pub fn refs_at(&self, seq: u64) -> Option<BTreeMap<String, CommitId>> {
+        match &self.checkpoint {
+            Some(c) if seq.saturating_add(1) < c.next => None,
+            _ => Some(self.fold_refs(seq)),
+        }
+    }
+
+    /// The landed state a change was authored against: the `public/…` and
+    /// `reconciled/…` refs as of its first snapshot (`Commit` or `Resolve`),
+    /// which landing uses as the change's three-way base (ADR-0010,
+    /// ADR-0023). A checkpoint keeps this for every change that still had a
+    /// ref at its horizon.
+    #[must_use]
+    pub fn authored_refs(&self, change: &str) -> AuthoredBase {
+        if let Some(c) = &self.checkpoint {
+            if let Some(seq) = c.authored.get(change) {
+                return c
+                    .views
+                    .get(seq)
+                    .map_or(AuthoredBase::Expired, |v| AuthoredBase::At(v.clone()));
+            }
+        }
+        let first = self.ops.iter().find_map(|op| match &op.kind {
+            OpKind::Commit { change: c, .. } | OpKind::Resolve { change: c, .. }
+                if c.as_str() == change =>
+            {
+                Some(op.seq)
+            }
+            _ => None,
+        });
+        match first.and_then(|seq| self.refs_at(seq)) {
+            Some(refs) => AuthoredBase::At(landed_view(refs)),
+            None => AuthoredBase::Unrecorded,
+        }
+    }
+
+    /// Fold every operation below transaction time `before` into the log's
+    /// [`Checkpoint`], keeping the rest (ADR-0029, `omo op expire`).
+    ///
+    /// The horizon actually used is the highest one at or below `before` that
+    /// no kept `Undo` reaches across ([`safe_horizon`], H3), and never above
+    /// `floor`, which callers use for readers that still need older
+    /// operations (a git bridge, say). Afterwards [`refs_now`](Self::refs_now)
+    /// and every [`refs_at`](Self::refs_at) from the horizon on are unchanged
+    /// (H1), each change still named by a ref keeps its authoring base, and
+    /// [`undo`](Self::undo) stops at the horizon.
+    ///
+    /// A request at or below the current horizon changes nothing.
+    pub fn expire(&mut self, before: u64, floor: u64) -> ExpireStats {
+        let from = self.first_seq();
+        let requested = before.min(floor).min(self.next_seq());
+        let to = safe_horizon(&self.ops, requested.max(from)).max(from);
+        if to <= from {
+            return ExpireStats {
+                from,
+                to: from,
+                ..ExpireStats::default()
+            };
+        }
+        // `to - 1` is at or after the old horizon's `next - 1`, so it folds.
+        let refs = self.fold_refs(to - 1);
+        // Every change whose first snapshot is folded keeps that snapshot's
+        // seq, so a later snapshot is never mistaken for its first. Only
+        // changes with a ref at the horizon keep the view itself; any other
+        // reads as `Expired` if a kept operation brings it back.
+        let mut authored: BTreeMap<String, u64> = self
+            .checkpoint
+            .as_ref()
+            .map(|c| c.authored.clone())
+            .unwrap_or_default();
+        for op in self.ops.iter().take_while(|op| op.seq < to) {
+            if let OpKind::Commit { change, .. } | OpKind::Resolve { change, .. } = &op.kind {
+                authored.entry(change.to_string()).or_insert(op.seq);
+            }
+        }
+        let mut views = BTreeMap::new();
+        for (change, seq) in &authored {
+            if !refs.contains_key(change) || views.contains_key(seq) {
+                continue;
+            }
+            let kept = self.checkpoint.as_ref().and_then(|c| c.views.get(seq));
+            if let Some(view) = kept
+                .cloned()
+                .or_else(|| self.refs_at(*seq).map(landed_view))
+            {
+                views.insert(*seq, view);
+            }
+        }
+        let folded = self.ops.iter().take_while(|op| op.seq < to).count();
+        self.ops.drain(..folded);
+        let kept_authored = authored
+            .iter()
+            .filter(|(_, seq)| views.contains_key(*seq))
+            .count();
+        self.checkpoint = Some(Checkpoint {
+            next: to,
+            refs,
+            authored,
+            views,
+        });
+        ExpireStats {
+            from,
+            to,
+            folded,
+            authored: kept_authored,
+        }
     }
 
     /// The canonical op-log path within a repository: `.omoplata/oplog.jsonl`.
@@ -530,6 +745,14 @@ impl OpLog {
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), WorkError> {
         let path = path.as_ref();
         let mut buf = String::new();
+        if let Some(checkpoint) = &self.checkpoint {
+            let line = serde_json::to_string(&CheckpointLine {
+                checkpoint: checkpoint.clone(),
+            })
+            .map_err(|e| WorkError::Decode(e.to_string()))?;
+            buf.push_str(&line);
+            buf.push('\n');
+        }
         for op in &self.ops {
             let line = serde_json::to_string(op).map_err(|e| WorkError::Decode(e.to_string()))?;
             buf.push_str(&line);
@@ -564,16 +787,79 @@ impl OpLog {
             }
         };
         let mut ops = Vec::new();
-        for line in text.lines() {
-            if line.trim().is_empty() {
+        let mut checkpoint = None;
+        for (n, line) in text.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+            if n == 0 && line.trim_start().starts_with("{\"checkpoint\"") {
+                let head: CheckpointLine =
+                    serde_json::from_str(line).map_err(|e| WorkError::Decode(e.to_string()))?;
+                checkpoint = Some(head.checkpoint);
                 continue;
             }
             let op: Operation =
                 serde_json::from_str(line).map_err(|e| WorkError::Decode(e.to_string()))?;
             ops.push(op);
         }
-        Ok(Self { ops })
+        let log = Self { checkpoint, ops };
+        log.check_seqs()?;
+        Ok(log)
     }
+
+    /// Kept operations must number consecutively from the horizon, and every
+    /// kept `Undo` must name a kept operation below it (H3).
+    fn check_seqs(&self) -> Result<(), WorkError> {
+        let first = self.first_seq();
+        for (i, op) in self.ops.iter().enumerate() {
+            let want = first.saturating_add(i as u64);
+            if op.seq != want {
+                return Err(WorkError::Decode(format!(
+                    "op log: expected operation #{want}, found #{}",
+                    op.seq
+                )));
+            }
+            if let OpKind::Undo { target_seq } = op.kind {
+                if target_seq < first || target_seq >= op.seq {
+                    return Err(WorkError::Decode(format!(
+                        "op log: undo #{} names #{target_seq}, outside the kept log",
+                        op.seq
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The part of a ref map an authoring base needs: the landed (`public/…`)
+/// and merged-trunk (`reconciled/…`) refs.
+fn landed_view(mut refs: BTreeMap<String, CommitId>) -> BTreeMap<String, CommitId> {
+    refs.retain(|name, _| {
+        name.starts_with(crate::landed_ref::PUBLIC_PREFIX) || name.starts_with("reconciled/")
+    });
+    refs
+}
+
+/// The highest horizon at or below `requested` that no kept `Undo` crosses:
+/// no operation at or after it undoes one before it (H3,
+/// `verus/omoplata_gc_model.rs::safe_horizon`).
+///
+/// One pass from the newest operation down: an undo that names an operation
+/// below the current horizon lowers the horizon to that operation. Undos only
+/// name older operations, so every operation at or above the final horizon has
+/// been checked against a horizon at least as high.
+#[must_use]
+pub fn safe_horizon(ops: &[Operation], requested: u64) -> u64 {
+    let mut h = requested;
+    for op in ops.iter().rev() {
+        if op.seq < h {
+            break;
+        }
+        if let OpKind::Undo { target_seq } = op.kind {
+            if target_seq < h {
+                h = target_seq;
+            }
+        }
+    }
+    h
 }
 
 #[cfg(test)]
@@ -667,11 +953,11 @@ mod tests {
         // As believed now: a.
         assert_eq!(log.refs_now().get("main"), Some(&commit("a")));
         // As believed at seq 1 (before the undo): b.
-        assert_eq!(log.refs_at(1).get("main"), Some(&commit("b")));
+        assert_eq!(log.refs_at(1).unwrap().get("main"), Some(&commit("b")));
         // As believed at seq 0: a.
-        assert_eq!(log.refs_at(0).get("main"), Some(&commit("a")));
+        assert_eq!(log.refs_at(0).unwrap().get("main"), Some(&commit("a")));
         // The two axes genuinely disagree.
-        assert_ne!(log.refs_at(1), log.refs_now());
+        assert_ne!(log.refs_at(1).unwrap(), log.refs_now());
     }
 
     #[test]
@@ -746,8 +1032,8 @@ mod tests {
         assert_eq!(log.refs_now().get("c1"), Some(&commit("t1")));
         // Bi-temporal: as believed at transaction time 0 (before the rebase), the
         // tip was still t0.
-        assert_eq!(log.refs_at(0).get("c1"), Some(&commit("t0")));
-        assert_ne!(log.refs_at(0), log.refs_now());
+        assert_eq!(log.refs_at(0).unwrap().get("c1"), Some(&commit("t0")));
+        assert_ne!(log.refs_at(0).unwrap(), log.refs_now());
 
         // PROOF OBLIGATION (I7): undoing the rebase restores old_tip.
         log.undo().unwrap();
@@ -872,5 +1158,252 @@ mod tests {
         // A failed closure must not leave a partial op log; load stays empty.
         let log = OpLog::load(OpLog::path_in(&repo)).unwrap();
         assert!(log.operations().is_empty());
+    }
+
+    // ----- ADR-0029: expiry -------------------------------------------------
+
+    fn snapshot(log: &mut OpLog, change: &str, tree: &str) {
+        let parent = log.refs_now().get(change).cloned();
+        log.append(
+            OpKind::Commit {
+                workspace: "w".into(),
+                change: ChangeId::new(change),
+                tree: commit(tree),
+                parent,
+                message: None,
+            },
+            None,
+        );
+    }
+
+    #[test]
+    fn expire_keeps_refs_now_and_every_later_view() {
+        let mut log = OpLog::new();
+        log.set_ref("main", Some(commit("a")), None);
+        log.set_ref("main", Some(commit("b")), None);
+        log.set_ref("dev", Some(commit("x")), None);
+        log.set_ref("main", Some(commit("c")), None);
+        let before = log.clone();
+
+        let stats = log.expire(2, u64::MAX);
+        assert_eq!((stats.from, stats.to, stats.folded), (0, 2, 2));
+        assert_eq!(log.first_seq(), 2);
+        assert_eq!(log.operations().len(), 2);
+        assert_eq!(log.refs_now(), before.refs_now());
+        for seq in 1..4 {
+            assert_eq!(log.refs_at(seq), before.refs_at(seq), "as of #{seq}");
+        }
+        // Before the horizon the log says it no longer knows.
+        assert_eq!(log.refs_at(0), None);
+        // New operations continue the numbering.
+        assert_eq!(log.next_seq(), 4);
+        assert_eq!(log.set_ref("dev", None, None).seq, 4);
+    }
+
+    #[test]
+    fn expire_never_folds_an_operation_a_kept_undo_names() {
+        let mut log = OpLog::new();
+        log.set_ref("main", Some(commit("a")), None); // #0
+        log.set_ref("main", Some(commit("b")), None); // #1
+        log.set_ref("dev", Some(commit("x")), None); // #2
+        log.append(OpKind::Undo { target_seq: 1 }, None); // #3 undoes #1
+        log.set_ref("dev", Some(commit("y")), None); // #4
+        let before = log.clone();
+        // Asking for #3 would fold #1 away from under the undo at #3.
+        let stats = log.expire(3, u64::MAX);
+        assert_eq!(stats.to, 1);
+        assert_eq!(log.refs_now(), before.refs_now());
+        assert_eq!(log.refs_now().get("main"), Some(&commit("a")));
+        // The undo is still a redo-able operation.
+        log.append(OpKind::Undo { target_seq: 3 }, None);
+        assert_eq!(log.refs_now().get("main"), Some(&commit("b")));
+    }
+
+    #[test]
+    fn expire_respects_the_floor_and_is_idempotent() {
+        let mut log = OpLog::new();
+        for c in ["a", "b", "c", "d"] {
+            log.set_ref("main", Some(commit(c)), None);
+        }
+        assert_eq!(log.expire(3, 1).to, 1);
+        let again = log.expire(1, u64::MAX);
+        assert_eq!((again.from, again.to, again.folded), (1, 1, 0));
+        // Asking past the end folds everything; the refs survive.
+        let all = log.expire(u64::MAX, u64::MAX);
+        assert_eq!(all.to, 4);
+        assert!(log.operations().is_empty());
+        assert_eq!(log.refs_now().get("main"), Some(&commit("d")));
+        assert_eq!(log.next_seq(), 4);
+    }
+
+    #[test]
+    fn undo_stops_at_the_horizon() {
+        let mut log = OpLog::new();
+        log.set_ref("main", Some(commit("a")), None);
+        log.set_ref("main", Some(commit("b")), None);
+        log.expire(1, u64::MAX);
+        log.undo().unwrap();
+        assert_eq!(log.refs_now().get("main"), Some(&commit("a")));
+        // Undoing the undo is a redo; the folded #0 is out of reach.
+        log.undo().unwrap();
+        assert_eq!(log.refs_now().get("main"), Some(&commit("b")));
+        log.undo().unwrap();
+        log.undo().unwrap();
+        assert_eq!(log.refs_now().get("main"), Some(&commit("b")));
+        let mut empty = OpLog::new();
+        empty.set_ref("main", Some(commit("a")), None);
+        empty.expire(u64::MAX, u64::MAX);
+        assert!(matches!(empty.undo(), Err(WorkError::NothingToUndo)));
+    }
+
+    #[test]
+    fn expire_keeps_the_authoring_base_of_live_changes() {
+        let mut log = OpLog::new();
+        log.set_ref("reconciled/trunk", Some(commit("t0")), None); // #0
+        snapshot(&mut log, "ws/a", "a1"); // #1: authored against t0
+        log.set_ref("reconciled/trunk", Some(commit("t1")), None); // #2
+        snapshot(&mut log, "ws/gone", "g1"); // #3
+        log.set_ref("ws/gone", None, None); // #4: no ref any more
+        snapshot(&mut log, "ws/a", "a2"); // #5
+        let base = match log.authored_refs("ws/a") {
+            AuthoredBase::At(refs) => refs,
+            other => panic!("{other:?}"),
+        };
+        log.expire(5, u64::MAX);
+        let cp = log.checkpoint().unwrap();
+        assert_eq!(cp.authored.get("ws/a"), Some(&1));
+        // A change with no ref at the horizon keeps its first seq but no view:
+        // if it came back, its base would read as expired, not as a later
+        // snapshot.
+        assert_eq!(cp.authored.get("ws/gone"), Some(&3));
+        assert_eq!(log.authored_refs("ws/gone"), AuthoredBase::Expired);
+        assert_eq!(log.authored_refs("ws/a"), AuthoredBase::At(base.clone()));
+        assert_eq!(
+            base.get("reconciled/trunk"),
+            Some(&commit("t0")),
+            "the base is trunk as the change was authored"
+        );
+        assert_eq!(log.authored_refs("ws/never"), AuthoredBase::Unrecorded);
+        // A second expiry keeps the base it already had.
+        log.expire(u64::MAX, u64::MAX);
+        assert_eq!(log.authored_refs("ws/a"), AuthoredBase::At(base));
+    }
+
+    #[test]
+    fn an_undone_first_snapshot_is_not_replaced_by_a_later_one() {
+        let mut log = OpLog::new();
+        log.set_ref("reconciled/trunk", Some(commit("t0")), None); // #0
+        snapshot(&mut log, "ws/c", "c1"); // #1
+        log.undo().unwrap(); // #2 undoes #1: ws/c has no ref
+        log.set_ref("reconciled/trunk", Some(commit("t1")), None); // #3
+        snapshot(&mut log, "ws/c", "c2"); // #4
+        let t0: BTreeMap<String, CommitId> = [("reconciled/trunk".to_owned(), commit("t0"))]
+            .into_iter()
+            .collect();
+        assert_eq!(log.authored_refs("ws/c"), AuthoredBase::At(t0));
+        log.expire(4, u64::MAX);
+        // Never the t1 view a "first kept snapshot" would give.
+        assert_eq!(log.authored_refs("ws/c"), AuthoredBase::Expired);
+    }
+
+    #[test]
+    fn a_checkpoint_without_its_view_reports_expired() {
+        let mut log = OpLog::new();
+        snapshot(&mut log, "ws/a", "a1");
+        log.expire(1, u64::MAX);
+        let mut cp = log.checkpoint().unwrap().clone();
+        cp.views.clear();
+        let broken = OpLog {
+            checkpoint: Some(cp),
+            ops: Vec::new(),
+        };
+        assert_eq!(broken.authored_refs("ws/a"), AuthoredBase::Expired);
+    }
+
+    #[test]
+    fn an_expired_log_round_trips_through_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oplog.jsonl");
+        let mut log = OpLog::new();
+        snapshot(&mut log, "ws/a", "a1");
+        log.set_ref("main", Some(commit("m")), None);
+        log.set_ref("main", Some(commit("n")), None);
+        log.expire(2, u64::MAX);
+        log.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("{\"checkpoint\":"));
+        let back = OpLog::load(&path).unwrap();
+        assert_eq!(back.checkpoint(), log.checkpoint());
+        assert_eq!(back.operations(), log.operations());
+        assert_eq!(back.refs_now(), log.refs_now());
+    }
+
+    #[test]
+    fn load_refuses_gaps_and_undos_across_the_horizon() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oplog.jsonl");
+        let mut log = OpLog::new();
+        log.set_ref("main", Some(commit("a")), None);
+        log.set_ref("main", Some(commit("b")), None);
+        log.set_ref("main", Some(commit("c")), None);
+        log.expire(1, u64::MAX);
+        let mut gap = log.clone();
+        gap.ops.remove(0);
+        gap.save(&path).unwrap();
+        assert!(matches!(OpLog::load(&path), Err(WorkError::Decode(_))));
+        let mut crossing = log;
+        crossing.append(OpKind::Undo { target_seq: 0 }, None);
+        crossing.save(&path).unwrap();
+        assert!(matches!(OpLog::load(&path), Err(WorkError::Decode(_))));
+    }
+
+    #[test]
+    fn get_finds_kept_operations_by_seq() {
+        let mut log = OpLog::new();
+        for c in ["a", "b", "c"] {
+            log.set_ref("main", Some(commit(c)), None);
+        }
+        log.expire(1, u64::MAX);
+        assert!(log.get(0).is_none());
+        assert_eq!(log.get(2).map(|op| op.seq), Some(2));
+        assert!(log.get(3).is_none());
+    }
+
+    proptest::proptest! {
+        /// H1 against the shipping code: for random logs of ref moves and
+        /// undos, expiring at any horizon leaves `refs_now` and every
+        /// `refs_at` from the horizon on unchanged, and the kept log behaves
+        /// the same under further undos.
+        #[test]
+        fn expire_changes_no_kept_answer(
+            steps in proptest::collection::vec((0u8..4, 0u8..3, 0u8..5), 1..40),
+            horizon in 0u64..45,
+            more_undos in 0usize..4,
+        ) {
+            let mut log = OpLog::new();
+            for (kind, name, val) in steps {
+                let name = format!("r{name}");
+                match kind {
+                    0 => { log.set_ref(name, None, None); }
+                    1 => { let _ = log.undo(); }
+                    _ => { log.set_ref(name, Some(commit(&format!("c{val}"))), None); }
+                }
+            }
+            let mut full = log.clone();
+            let stats = log.expire(horizon, u64::MAX);
+            proptest::prop_assert!(stats.to <= horizon.max(stats.from));
+            proptest::prop_assert_eq!(log.refs_now(), full.refs_now());
+            for seq in stats.to.saturating_sub(1)..full.next_seq() {
+                if stats.to == 0 && seq == 0 && full.next_seq() == 0 { continue; }
+                proptest::prop_assert_eq!(log.refs_at(seq), full.refs_at(seq));
+            }
+            for _ in 0..more_undos {
+                let kept = log.undo().map(|op| op.kind.clone());
+                if let Ok(OpKind::Undo { target_seq }) = kept {
+                    full.append(OpKind::Undo { target_seq }, None);
+                    proptest::prop_assert_eq!(log.refs_now(), full.refs_now());
+                }
+            }
+        }
     }
 }
