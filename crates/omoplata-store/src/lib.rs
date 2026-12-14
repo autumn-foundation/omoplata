@@ -7,14 +7,18 @@
 //! (`docs/adr/0002-loose-object-store.md`); batches go to packs, and
 //! [`Repository::repack`] folds both into one pack
 //! (`docs/adr/0024-packed-object-store.md`). Reads look in both.
+//! [`Repository::collect`] removes objects nothing names any more
+//! (`docs/adr/0029-op-log-horizon-and-gc.md`).
 
 mod batch;
+mod collect;
 mod lock;
 mod object;
 mod pack;
 mod repack;
 
 pub use batch::{barrier, BatchStats, ObjectBatch};
+pub use collect::CollectStats;
 pub use lock::{atomic_write, RepoLock};
 pub use object::{
     Blob, EntryKind, HashAlg, Object, ObjectError, ObjectId, ObjectKind, Tree, TreeEntry,
@@ -274,9 +278,24 @@ impl Repository {
     /// Never rescans the pack directory, so a `false` may be stale; callers use
     /// it only to skip redundant writes, where a stale `false` costs a
     /// duplicate write and nothing else.
+    ///
+    /// A hit on a loose file refreshes its modification time, so an object a
+    /// writer is about to name again starts a new grace period before
+    /// [`collect`](Self::collect) may remove it (ADR-0029).
     pub(crate) fn contains_known(&self, id: &ObjectId) -> Result<bool, StoreError> {
         let packs = self.packs.packs(&self.pack_dir())?;
-        Ok(packs.iter().any(|p| p.index.find(id).is_some()) || self.object_path(id).exists())
+        if packs.iter().any(|p| p.index.find(id).is_some()) {
+            return Ok(true);
+        }
+        let path = self.object_path(id);
+        if !path.exists() {
+            return Ok(false);
+        }
+        // Best-effort: a read-only store still dedupes, it just cannot refresh.
+        if let Ok(f) = fs::File::options().write(true).open(&path) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+        Ok(true)
     }
 
     /// Look `id` up the way every read does (K5): packs this handle knows,

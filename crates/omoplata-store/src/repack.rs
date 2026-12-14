@@ -66,7 +66,7 @@ pub struct RepackStats {
 
 impl Repository {
     /// Every loose object file: `(id, path)`. Temp files are skipped.
-    fn loose_objects(&self) -> Result<Vec<(ObjectId, PathBuf)>, StoreError> {
+    pub(crate) fn loose_objects(&self) -> Result<Vec<(ObjectId, PathBuf)>, StoreError> {
         let mut out = Vec::new();
         let alg = HashAlg::Sha256;
         let root = self.objects_dir().join(alg.as_str());
@@ -113,7 +113,7 @@ impl Repository {
         })
     }
 
-    fn repack_lock(&self, wait: bool) -> Result<Option<RepoLock>, StoreError> {
+    pub(crate) fn repack_lock(&self, wait: bool) -> Result<Option<RepoLock>, StoreError> {
         let dir = self.pack_dir();
         fs::create_dir_all(&dir).map_err(io(&dir))?;
         let path = dir.join(REPACK_LOCK);
@@ -148,7 +148,7 @@ impl Repository {
         let stats = if packs.len() <= 1 && loose.is_empty() && current {
             RepackStats::default()
         } else {
-            self.fold(&packs, &loose, REPACK_LEVEL)?
+            self.fold(&packs, &loose, REPACK_LEVEL, &|_| true)?
         };
         self.remove_stale_leftovers();
         Ok(stats)
@@ -181,23 +181,25 @@ impl Repository {
         if take < 2 {
             return Ok(None);
         }
-        self.fold(&packs[..take], &[], BATCH_LEVEL).map(Some)
+        self.fold(&packs[..take], &[], BATCH_LEVEL, &|_| true)
+            .map(Some)
     }
 
     /// Copy `packs` and `loose` into one new pack, deflating at `level`,
     /// publish it, then retire the sources (K4).
-    fn fold(
+    pub(crate) fn fold(
         &self,
         packs: &[Arc<Pack>],
         loose: &[(ObjectId, PathBuf)],
         level: Compression,
+        keep: &dyn Fn(&ObjectId) -> bool,
     ) -> Result<RepackStats, StoreError> {
         let dir = self.pack_dir();
         let mut writer = PackWriter::new(&dir, HashAlg::Sha256)?.with_level(level);
         for p in packs {
             for i in 0..p.index.len() {
                 let id = p.index.id(i);
-                if writer.contains(&id) {
+                if writer.contains(&id) || !keep(&id) {
                     continue;
                 }
                 let bytes = p.read_span(p.index.entry_range(i))?;
@@ -208,7 +210,7 @@ impl Repository {
             }
         }
         for (id, path) in loose {
-            if writer.contains(id) {
+            if writer.contains(id) || !keep(id) {
                 continue;
             }
             let bytes = match fs::read(path) {
@@ -228,26 +230,34 @@ impl Repository {
             writer.add(id, &bytes)?;
         }
         let written = writer.len();
-        let done = writer.finish()?;
-        if let Err(e) = pack::publish(&done) {
-            pack::discard(&done);
-            return Err(e);
-        }
-        let new_stem = done
-            .idx
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        // A migrated pack can keep its name with a new index; drop the cached
-        // handle so the new index is the one this handle sees.
-        self.packs.remove(std::slice::from_ref(&new_stem));
-        self.adopt_pack(&done.idx)?;
+        // A collection that keeps nothing from its sources writes no pack:
+        // dropping the unfinished writer removes its temp file.
+        let new_stem = if written == 0 {
+            drop(writer);
+            None
+        } else {
+            let done = writer.finish()?;
+            if let Err(e) = pack::publish(&done) {
+                pack::discard(&done);
+                return Err(e);
+            }
+            let stem = done
+                .idx
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            // A migrated pack can keep its name with a new index; drop the
+            // cached handle so the new index is the one this handle sees.
+            self.packs.remove(std::slice::from_ref(&stem));
+            self.adopt_pack(&done.idx)?;
+            Some(stem)
+        };
 
         // Step 3: the new pack is durable and visible; retire the sources.
         let retired: Vec<String> = packs
             .iter()
             .map(|p| p.stem.clone())
-            .filter(|s| *s != new_stem)
+            .filter(|s| Some(s) != new_stem.as_ref())
             .collect();
         self.packs.remove(&retired);
         for stem in &retired {
@@ -266,7 +276,7 @@ impl Repository {
             written,
             packs_removed: retired.len(),
             loose_removed,
-            pack: Some(new_stem),
+            pack: new_stem,
         })
     }
 
@@ -310,7 +320,7 @@ impl Repository {
 
     /// Remove temp files and unindexed packs that a crashed writer left in the
     /// pack directory, if they are older than [`STALE_AFTER`].
-    fn remove_stale_leftovers(&self) {
+    pub(crate) fn remove_stale_leftovers(&self) {
         let dir = self.pack_dir();
         let Ok(entries) = fs::read_dir(&dir) else {
             return;

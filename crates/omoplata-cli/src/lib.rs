@@ -33,9 +33,9 @@ use omoplata_sem::{
 };
 use omoplata_store::{EntryKind, Object, ObjectId, Repository};
 use omoplata_work::{
-    absorb, auto_snapshot, land_submission_in_queue, BatchGates, LandingQueue, MapContext, OpKind,
-    OpLog, QueueGates, QueuePolicy, QueueRegistry, RebaseEngine, RemoteRegistry, Stack, Workspace,
-    WorkspaceRegistry,
+    absorb, auto_snapshot, land_submission_in_queue, AuthoredBase, BatchGates, LandingQueue,
+    MapContext, OpKind, OpLog, QueueGates, QueuePolicy, QueueRegistry, RebaseEngine,
+    RemoteRegistry, Stack, Workspace, WorkspaceRegistry,
 };
 
 /// omoplata: a version control system with a verified merge kernel.
@@ -85,6 +85,26 @@ enum Command {
         /// Write packed objects back out as loose files and remove the packs.
         #[arg(long)]
         loose: bool,
+        /// Repository directory (defaults to the current directory).
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
+    /// Remove objects nothing in the repository names any more (ADR-0029).
+    ///
+    /// Every object id written in a file under `.omoplata/` (the op log and
+    /// its checkpoint, submissions, queues, conflict records, the git map, …)
+    /// is a root; trees are followed from there. Objects reached from no root
+    /// and older than the grace period are removed and the survivors packed.
+    /// The op log names every snapshot it records, so run `omo op expire`
+    /// first to let old snapshots go.
+    Gc {
+        /// Keep unreachable objects younger than this: a number with an
+        /// optional unit, `s`, `m`, `h` or `d` (seconds when bare).
+        #[arg(long, default_value = "1h", value_parser = parse_grace)]
+        grace: std::time::Duration,
+        /// Report what would be removed without removing anything.
+        #[arg(long)]
+        dry_run: bool,
         /// Repository directory (defaults to the current directory).
         #[arg(long)]
         repo: Option<PathBuf>,
@@ -1023,6 +1043,48 @@ enum OpCommand {
         #[arg(long)]
         repo: Option<PathBuf>,
     },
+    /// Fold the oldest operations into a checkpoint (ADR-0029).
+    ///
+    /// The refs, and the authoring base of every change still named by a
+    /// ref, are kept; the folded operations can no longer be undone or
+    /// listed, and as-of queries before the horizon say so. The horizon is
+    /// lowered as needed so no kept undo names a folded operation, and never
+    /// passes a git bridge's last exported state. Run `omo gc` afterwards to
+    /// remove the snapshots nothing names any more.
+    #[command(group(clap::ArgGroup::new("horizon").required(true).args(["keep", "before"])))]
+    Expire {
+        /// Keep the newest N operations.
+        #[arg(long)]
+        keep: Option<u64>,
+        /// Fold every operation numbered below SEQ.
+        #[arg(long)]
+        before: Option<u64>,
+        /// Repository directory (defaults to the current directory).
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
+}
+
+/// Parse `--grace`: a whole number with an optional `s`, `m`, `h` or `d`.
+fn parse_grace(text: &str) -> Result<std::time::Duration, String> {
+    let text = text.trim();
+    let (digits, unit) = match text.find(|c: char| !c.is_ascii_digit()) {
+        Some(i) => text.split_at(i),
+        None => (text, "s"),
+    };
+    let n: u64 = digits
+        .parse()
+        .map_err(|_| format!("`{text}` is not a duration like 30m, 1h or 2d"))?;
+    let scale = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 60 * 60,
+        "d" => 24 * 60 * 60,
+        _ => return Err(format!("`{text}`: the unit must be s, m, h or d")),
+    };
+    n.checked_mul(scale)
+        .map(std::time::Duration::from_secs)
+        .ok_or_else(|| format!("`{text}` is too long"))
 }
 
 /// Run the `omo` command line: parse `std::env::args`, dispatch, print any
@@ -1049,6 +1111,11 @@ fn run() -> anyhow::Result<i32> {
         Command::Hash { path, repo } => cmd_hash(repo, path).map(|()| 0),
         Command::Cat { id, repo } => cmd_cat(repo, id).map(|()| 0),
         Command::Repack { loose, repo } => cmd_repack(repo, loose).map(|()| 0),
+        Command::Gc {
+            grace,
+            dry_run,
+            repo,
+        } => cmd_gc(repo, grace, dry_run).map(|()| 0),
         Command::Diff { base, target } => cmd_diff(base, target).map(|()| 0),
         Command::Merge { base, left, right } => cmd_merge(base, left, right),
         Command::MergeFile {
@@ -1205,6 +1272,9 @@ fn run() -> anyhow::Result<i32> {
         Command::Op { action } => match action {
             OpCommand::Log { repo } => cmd_op_log(repo).map(|()| 0),
             OpCommand::Undo { repo } => cmd_op_undo(repo).map(|()| 0),
+            OpCommand::Expire { keep, before, repo } => {
+                cmd_op_expire(repo, keep, before).map(|()| 0)
+            }
         },
         Command::Revset { expr, repo } => cmd_revset(repo, expr).map(|()| 0),
         Command::Git { action } => match action {
@@ -2129,15 +2199,22 @@ fn reconcile_core(
                         read_tree_files(&change_base_dir)
                     }
                     omoplata_work::ChangeBase::Authored => {
-                        match change_first_commit_seq(log, change_id) {
-                            Some(seq) => materialize_trunk(
+                        match log.authored_refs(change_id.as_str()) {
+                            AuthoredBase::At(refs) => materialize_trunk(
                                 repo,
                                 registry,
-                                &log.refs_at(seq),
+                                &refs,
                                 base_queue,
                                 &change_base_dir,
                             )?,
-                            None => acc.clone(),
+                            AuthoredBase::Unrecorded => acc.clone(),
+                            // Guessing a later base could silently revert
+                            // other work, so refuse instead (ADR-0029).
+                            AuthoredBase::Expired => anyhow::bail!(
+                                "change {change_id} was authored before the op-log horizon \
+                                 and its authoring base was not kept; snapshot it again \
+                                 to give it a new base"
+                            ),
                         }
                     }
                 };
@@ -2222,19 +2299,6 @@ fn reconcile_core(
     let out = run();
     let _ = std::fs::remove_dir_all(&scratch);
     out
-}
-
-/// The op-log sequence of a change's **first** `Commit` — its earliest
-/// snapshot, i.e. its authoring time. `None` for a change with no commit (e.g.
-/// one set directly via a ref), which callers treat as "authored against the
-/// current head".
-fn change_first_commit_seq(log: &OpLog, change: &ChangeId) -> Option<u64> {
-    log.operations().iter().find_map(|op| match &op.kind {
-        OpKind::Commit { change: c, .. } | OpKind::Resolve { change: c, .. } if c == change => {
-            Some(op.seq)
-        }
-        _ => None,
-    })
 }
 
 /// The queue's **merged trunk** content, keyed by path: the maintained
@@ -3694,7 +3758,7 @@ fn cmd_ref_list(repo: Option<PathBuf>) -> anyhow::Result<()> {
 fn cmd_op_log(repo: Option<PathBuf>) -> anyhow::Result<()> {
     let repo = Repository::open(resolve(repo)?)?;
     let log = OpLog::load(oplog_path(&repo))?;
-    if log.operations().is_empty() {
+    if log.operations().is_empty() && log.checkpoint().is_none() {
         eprintln!("(no operations)");
     }
     for op in log.operations().iter().rev() {
@@ -3702,6 +3766,15 @@ fn cmd_op_log(repo: Option<PathBuf>) -> anyhow::Result<()> {
             Some(note) => println!("#{} {} [{note}]", op.seq, op.kind.summary()),
             None => println!("#{} {}", op.seq, op.kind.summary()),
         }
+    }
+    if let Some(cp) = log.checkpoint() {
+        println!(
+            "#{} checkpoint: {} ref(s), {} authoring base(s); operations before #{} expired",
+            cp.next.saturating_sub(1),
+            cp.refs.len(),
+            cp.authored.len(),
+            cp.next
+        );
     }
     Ok(())
 }
@@ -3726,8 +3799,7 @@ fn cmd_op_undo(repo: Option<PathBuf>) -> anyhow::Result<()> {
             _ => return Ok(None),
         };
         let target_summary = log
-            .operations()
-            .get(target_seq as usize)
+            .get(target_seq)
             .map_or_else(|| format!("#{target_seq}"), |op| op.kind.summary());
 
         let after = log.refs_now();
@@ -3857,6 +3929,80 @@ fn cmd_repack(repo: Option<PathBuf>, loose: bool) -> anyhow::Result<()> {
         "{}",
         pack_size_line(after.packed_bytes, after.packed_raw_bytes)
     );
+    Ok(())
+}
+
+/// `omo gc` — mark from every id the control directory names, sweep the rest
+/// (ADR-0029).
+fn cmd_gc(repo: Option<PathBuf>, grace: std::time::Duration, dry_run: bool) -> anyhow::Result<()> {
+    let repo = Repository::open(resolve(repo)?)?;
+    let report = omoplata_work::collect_garbage(&repo, grace, dry_run)?;
+    let s = &report.sweep;
+    let verb = if dry_run { "would remove" } else { "removed" };
+    println!(
+        "{} object(s), {} reachable from {} root id(s); {verb} {} ({}), kept {} younger than {}",
+        s.objects,
+        report.reachable,
+        report.roots,
+        s.removed,
+        human_bytes(s.removed_bytes),
+        s.young,
+        humantime_secs(grace.as_secs())
+    );
+    if report.missing > 0 {
+        eprintln!(
+            "note: {} named id(s) have no stored object (left as they were)",
+            report.missing
+        );
+    }
+    if let Some(pack) = &s.pack {
+        println!(
+            "packed the survivors into {pack} (removed {} loose file(s), {} pack(s))",
+            s.loose_removed, s.packs_removed
+        );
+    }
+    Ok(())
+}
+
+/// `3600` -> `1h`, `90` -> `90s`: the largest unit that divides evenly.
+fn humantime_secs(secs: u64) -> String {
+    for (unit, size) in [("d", 86_400), ("h", 3_600), ("m", 60)] {
+        if secs >= size && secs.is_multiple_of(size) {
+            return format!("{}{unit}", secs / size);
+        }
+    }
+    format!("{secs}s")
+}
+
+/// `omo op expire` — fold the oldest operations into the log's checkpoint
+/// (ADR-0029), under the repository lock.
+fn cmd_op_expire(
+    repo: Option<PathBuf>,
+    keep: Option<u64>,
+    before: Option<u64>,
+) -> anyhow::Result<()> {
+    let repo = Repository::open(resolve(repo)?)?;
+    let floor = git_bridge::expiry_floor(&repo)?;
+    let stats = OpLog::mutate_locked(&repo, |log| {
+        let target = match (keep, before) {
+            (Some(n), _) => log.next_seq().saturating_sub(n),
+            (None, Some(seq)) => seq,
+            (None, None) => log.first_seq(),
+        };
+        Ok(log.expire(target, floor))
+    })?;
+    if stats.folded == 0 {
+        println!("nothing to expire: the horizon stays at #{}", stats.to);
+    } else {
+        println!(
+            "folded {} operation(s) into the checkpoint: horizon #{} -> #{}, \
+             kept the authoring base of {} change(s)",
+            stats.folded, stats.from, stats.to, stats.authored
+        );
+    }
+    if floor < u64::MAX {
+        eprintln!("note: a git bridge holds the horizon at or below #{floor}");
+    }
     Ok(())
 }
 

@@ -73,6 +73,41 @@ pub(crate) struct MergedGit {
     pub base: Option<String>,
 }
 
+/// The highest op-log horizon `omo op expire` may use without folding an
+/// operation a git bridge has yet to export (ADR-0029): one past the oldest
+/// bridge's agreement point, or its oldest pending merge. `u64::MAX` when no
+/// bridge constrains it.
+///
+/// # Errors
+/// If a bridge state file cannot be read or parsed.
+pub(crate) fn expiry_floor(repo: &Repository) -> anyhow::Result<u64> {
+    let dir = repo.control_dir().join("git").join("bridge");
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(u64::MAX),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+    };
+    let mut floor = u64::MAX;
+    for entry in entries {
+        let path = entry
+            .with_context(|| format!("reading {}", dir.display()))?
+            .path();
+        if path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        let state: BridgeState = serde_json::from_slice(&bytes)
+            .with_context(|| format!("reading bridge state {}", path.display()))?;
+        if let Some(seq) = state.seq {
+            floor = floor.min(seq.saturating_add(1));
+        }
+        if let Some(first) = state.merges.keys().next() {
+            floor = floor.min(*first);
+        }
+    }
+    Ok(floor)
+}
+
 impl BridgeState {
     fn path(repo: &Repository, queue: &str) -> PathBuf {
         repo.control_dir()
@@ -548,6 +583,14 @@ pub(crate) fn bridge(
         landed_subs: Vec::new(),
     };
     let start = run.state.seq.map_or(0, |s| s + 1);
+    // A first bridge run over an expired log (ADR-0029) starts from the trunk
+    // the checkpoint holds; `omo op expire` never folds past an existing
+    // bridge's agreement point, so a later run never needs it.
+    if let Some(cp) = log.checkpoint().filter(|c| start < c.next) {
+        if let Some(tree) = cp.refs.get(&run.head_ref) {
+            run.emit(cp.next - 1, tree.to_string())?;
+        }
+    }
     for op in log.operations().iter().filter(|op| op.seq >= start) {
         run.observe(&log, op)?;
     }
@@ -616,8 +659,7 @@ impl Run<'_> {
         }
         let Some(tree) = log
             .refs_at(op.seq)
-            .get(&self.head_ref)
-            .map(ToString::to_string)
+            .and_then(|refs| refs.get(&self.head_ref).map(ToString::to_string))
         else {
             return Ok(());
         };

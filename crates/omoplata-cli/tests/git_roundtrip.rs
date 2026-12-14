@@ -766,3 +766,101 @@ fn bridged_landing_pushes_to_a_bare_remote_over_the_wire() {
         .code(2)
         .stderr(predicate::str::contains("is not a ref or a 40-hex oid"));
 }
+
+/// ADR-0029: `omo op expire` never folds an operation the git bridge has yet
+/// to export, `omo gc` keeps what the git map and bridge name, and a bridge
+/// that first runs after an expiry starts from the checkpoint's trunk.
+#[test]
+fn expiry_and_gc_leave_the_git_bridge_working() {
+    if !git_available() {
+        eprintln!("note: `git` not on PATH; skipping git round-trip test");
+        return;
+    }
+    let (work, clone, store) = fixture();
+    omo()
+        .args(["git", "import"])
+        .arg(&clone)
+        .arg("--repo")
+        .arg(&store)
+        .assert()
+        .success();
+    let ws = work.path().join("w1");
+    omo()
+        .args(["workspace", "add", "w1"])
+        .arg(&ws)
+        .args(["--from", "trunk", "--repo"])
+        .arg(&store)
+        .assert()
+        .success();
+    std::fs::write(ws.join("pilot.rs"), "pub fn pilot() {}\n").unwrap();
+    land(&store, "s1", "Add pilot", "ws/w1");
+    omo()
+        .args(["git", "bridge"])
+        .arg(&clone)
+        .arg("--repo")
+        .arg(&store)
+        .assert()
+        .success();
+
+    // Landed after the bridge ran: the bridge still needs these operations.
+    std::fs::write(ws.join("lib").join("c.rs"), "pub fn c() {}\n").unwrap();
+    land(&store, "s2", "Add c", "ws/w1");
+    omo()
+        .args(["op", "expire", "--keep", "0", "--repo"])
+        .arg(&store)
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("a git bridge holds the horizon"));
+    omo()
+        .args(["gc", "--grace", "0", "--repo"])
+        .arg(&store)
+        .assert()
+        .success();
+    omo()
+        .args(["git", "bridge"])
+        .arg(&clone)
+        .arg("--repo")
+        .arg(&store)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("bridged 1 commit(s)"));
+    assert_eq!(
+        git(&clone, &["log", "--format=%s", "-2", "omo/trunk"]),
+        "Add c\nAdd pilot"
+    );
+    git(&clone, &["fsck", "--no-dangling"]);
+
+    // A bridge into a fresh clone, first run after everything is expired,
+    // exports the checkpoint's trunk.
+    omo()
+        .args(["op", "expire", "--keep", "0", "--repo"])
+        .arg(&store)
+        .assert()
+        .success();
+    let fresh = work.path().join("fresh");
+    git(work.path(), &["init", "-q", "fresh"]);
+    std::fs::remove_dir_all(store.join(".omoplata").join("git").join("bridge")).unwrap();
+    omo()
+        .args(["op", "expire", "--keep", "0", "--repo"])
+        .arg(&store)
+        .assert()
+        .success();
+    omo()
+        .args(["gc", "--grace", "0", "--repo"])
+        .arg(&store)
+        .assert()
+        .success();
+    omo()
+        .args(["git", "bridge"])
+        .arg(&fresh)
+        .arg("--repo")
+        .arg(&store)
+        .assert()
+        .success();
+    let files = git(&fresh, &["ls-tree", "-r", "--name-only", "omo/trunk"]);
+    assert!(
+        files.contains("pilot.rs") && files.contains("lib/c.rs"),
+        "{files}"
+    );
+    git(&fresh, &["fsck", "--no-dangling"]);
+}

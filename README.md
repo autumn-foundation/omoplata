@@ -80,6 +80,7 @@ directory); `init`/`status` take a positional path.
 | `omo hash [--repo DIR] <path>` | Store a file as a blob and print its `sha256:` id (`-` reads stdin). | `omo hash README.md` |
 | `omo cat [--repo DIR] <id>` | Print a stored object: blob bytes, or a tree listing. | `omo cat sha256:…` |
 | `omo repack [--loose] [--repo DIR]` | Fold loose objects and packs into one compressed pack and print its stored and uncompressed sizes (ADR-0024, ADR-0027; also migrates a repository from before packs or before compression). `--loose` writes every packed object back as a loose file, for an older `omo`. | `omo repack` |
+| `omo gc [--grace 1h] [--dry-run] [--repo DIR]` | Remove objects that no file under `.omoplata/` names, directly or through a tree, and that are older than the grace period; pack the survivors (ADR-0029). Run `omo op expire` first to let old snapshots go. | `omo gc --dry-run` |
 
 ### Workspaces and Change Stacks (§5.9)
 
@@ -145,6 +146,7 @@ directory); `init`/`status` take a positional path.
 | `omo ref list [--repo DIR]` | List the current refs as `name commit`. | `omo ref list` |
 | `omo op log [--repo DIR]` | Print the bi-temporal operation log, newest first. | `omo op log` |
 | `omo op undo [--repo DIR]` | Undo the most recent operation still in effect (total, invertible undo). | `omo op undo` |
+| `omo op expire (--keep N \| --before SEQ) [--repo DIR]` | Fold the oldest operations into a checkpoint that keeps the refs and each live change's authoring base; undo and as-of queries stop at the horizon (ADR-0029). | `omo op expire --keep 1000` |
 | `omo revset <expr> [--repo DIR]` | Evaluate a revset expression (`a & b`, `a \| b`, `~a`, `all()`, `heads()`, `draft()`, `public()`, `landed(<queue>)`, `queued(<queue>)`, `id:<hex>`). `landed(release-1.2) & ~landed(trunk)` is the "needs backporting to trunk" query; `queued()` is what waits in the trunk landing queue (ADR-0020). | `omo revset 'landed(trunk) & ~landed(release-1.2)'` |
 
 ### Git interop
@@ -256,8 +258,9 @@ the definitive statement of what is *not* yet the real thing:
   single writes stay loose files, and `omo repack` folds both into one pack.
   Since ADR-0027 each packed object is deflated when that makes it smaller
   (the store is about 2.3x smaller after a `git import`, 3.3x after
-  `omo repack`). Packs are not deltified, and unreachable objects are never
-  collected.
+  `omo repack`). Packs are not deltified. `omo op expire` folds old op-log
+  history into a checkpoint and `omo gc` then removes objects nothing names
+  any more (ADR-0029, H1-H3 and S1-S4 Verus-checked).
 
 **Since this section was first written, several items moved from "not yet" to
 shipped** — recorded here so the reductions stay honest:

@@ -352,3 +352,25 @@ stores, moves refs and enqueues as one step.
 Dropping the frozen-tip check from `decide` makes W1 and W5 fail. The shipping code
 (`crates/omoplata-work/src/push_admission.rs`, `enqueue_pushed` in `crates/omoplata-cli/src/lib.rs`) is
 guarded by unit tests and `crates/omoplata-cli/tests/push_enqueue.rs`, over a path and over HTTP.
+
+`omoplata_gc_model.rs` — verified as **`32 verified, 0 errors`**, with no `assume` / `admit` /
+`external_body`. It models op-log expiry and object collection (ADR-0029): the op log is a sequence
+of ref updates and undos (every ref-moving operation kind is one `Set`), undo status is the
+mutually recursive `active`/`undos` pair that mirrors `OpLog::is_active`, and the object store is a
+graph of tree edges over `0..n`.
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **H1** at or after a safe horizon, a checkpoint holding `refs_at(h - 1)` plus the kept operations folds to exactly the refs of the whole log | `h1_checkpoint_preserves_refs`, `h1_active_frozen` | fully proven |
+| **H2** whether an operation is in effect depends only on later operations | `h2_active_reads_later` | fully proven |
+| **H3** `safe_horizon` returns a horizon no kept undo crosses, no higher than requested, and the request itself when that was safe | `safe_horizon` (verified exec), `h3_exec_safe_is_safe` | fully proven |
+| **S1** the worklist mark returns a set holding every root and every marked tree's entries | `mark` (verified exec) | fully proven |
+| **S2** a closed set holds every object reachable from the roots | `s2_closed_holds_reachable` | fully proven |
+| **S3** the sweep keeps every reachable stored object, so no reachable edge dangles | `s3_sweep_keeps_reachable`, `s3_no_dangling_after_sweep` | fully proven |
+| **S4** young objects survive the sweep; the sweep only removes | `s4_young_survive`, `s4_sweep_only_removes` | fully proven |
+
+Dropping `safe(ops, h)` from H1, or the horizon update from `safe_horizon`, each makes verification
+fail. Which ids count as roots (every 64-hex run in a control file) is not modelled. The shipping
+code (`crates/omoplata-work/src/{oplog,gc}.rs`, `crates/omoplata-store/src/collect.rs`) is guarded by
+unit tests, the `expire_changes_no_kept_answer` proptest (H1 against `OpLog`), and
+`crates/omoplata-cli/tests/gc.rs`.
