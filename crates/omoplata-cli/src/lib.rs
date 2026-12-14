@@ -3982,8 +3982,12 @@ fn cmd_op_expire(
     before: Option<u64>,
 ) -> anyhow::Result<()> {
     let repo = Repository::open(resolve(repo)?)?;
-    let floor = git_bridge::expiry_floor(&repo)?;
+    // Read under the same lock the bridge holds while it saves its agreement
+    // point, so a first bridge run cannot slip in between.
+    let mut floor = u64::MAX;
     let stats = OpLog::mutate_locked(&repo, |log| {
+        floor = git_bridge::expiry_floor(&repo)
+            .map_err(|e| omoplata_work::WorkError::Decode(format!("{e:#}")))?;
         let target = match (keep, before) {
             (Some(n), _) => log.next_seq().saturating_sub(n),
             (None, Some(seq)) => seq,
