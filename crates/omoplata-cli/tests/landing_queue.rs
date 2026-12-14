@@ -248,20 +248,26 @@ fn watching_runner_is_exclusive_and_lands_new_entries() {
     init(root);
     submit(root, "a", "a.txt", "alpha\n", "sub-a");
 
-    let bin = assert_cmd::cargo::cargo_bin("omo");
-    let _watcher = Watcher(
-        std::process::Command::new(bin)
+    let spawn_watcher = || {
+        std::process::Command::new(assert_cmd::cargo::cargo_bin("omo"))
             .args(["queue", "run", "--watch", "--interval-ms", "50", "--repo"])
             .arg(root)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .unwrap(),
-    );
+            .unwrap()
+    };
+    let mut watcher = Watcher(spawn_watcher());
 
     // Wait until the watcher holds the runner lock: a second runner refuses.
+    // A probe below can itself hold the lock at the moment the watcher starts,
+    // and the watcher then refuses and exits; start it again when that
+    // happens, or every later probe would succeed and the wait never ends.
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
+        if watcher.0.try_wait().unwrap().is_some() {
+            watcher = Watcher(spawn_watcher());
+        }
         let out = omo()
             .args(["queue", "run", "--repo"])
             .arg(root)
