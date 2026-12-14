@@ -282,10 +282,22 @@ impl Repository {
     /// A hit on a loose file refreshes its modification time, so an object a
     /// writer is about to name again starts a new grace period before
     /// [`collect`](Self::collect) may remove it (ADR-0029).
+    ///
+    /// A hit in a cached pack counts only while that pack's index is still
+    /// published: another handle's [`collect`](Self::collect) may have retired
+    /// it without keeping `id`, so a retired hit rescans and asks again rather
+    /// than skip a write the store now needs.
     pub(crate) fn contains_known(&self, id: &ObjectId) -> Result<bool, StoreError> {
-        let packs = self.packs.packs(&self.pack_dir())?;
-        if packs.iter().any(|p| p.index.find(id).is_some()) {
-            return Ok(true);
+        let dir = self.pack_dir();
+        for attempt in 0..2 {
+            let packs = self.packs.packs(&dir)?;
+            match packs.iter().find(|p| p.index.find(id).is_some()) {
+                Some(p) if dir.join(format!("{}.idx", p.stem)).exists() => return Ok(true),
+                Some(_) if attempt == 0 => {
+                    self.packs.rescan(&dir, true)?;
+                }
+                _ => break,
+            }
         }
         let path = self.object_path(id);
         if !path.exists() {

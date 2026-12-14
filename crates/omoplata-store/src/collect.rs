@@ -226,4 +226,24 @@ mod tests {
         assert_eq!((s.removed, s.young), (0, 1));
         assert!(repo.has_object(&id));
     }
+
+    #[test]
+    fn a_stale_handle_rewrites_an_object_another_handle_collected() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Repository::init(dir.path()).unwrap();
+        let mut batch = a.batch();
+        let id = batch.write(&blob(b"collected elsewhere")).unwrap();
+        batch.commit().unwrap();
+        // `a` has the pack cached; `b` collects it.
+        assert!(a.has_object(&id));
+        let b = Repository::open(dir.path()).unwrap();
+        b.collect(&HashSet::new(), Duration::ZERO, false).unwrap();
+        // Writing through the stale handle must store the object again.
+        assert_eq!(a.write_object(&blob(b"collected elsewhere")).unwrap(), id);
+        let fresh = Repository::open(dir.path()).unwrap();
+        assert_eq!(
+            fresh.read_object(&id).unwrap(),
+            blob(b"collected elsewhere")
+        );
+    }
 }

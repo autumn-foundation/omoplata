@@ -38,9 +38,10 @@ a **checkpoint**, written as the first line of `oplog.jsonl`:
   `seq`s, so nothing that recorded a sequence number (bridge state, notes)
   changes meaning.
 - `refs` is `refs_at(H - 1)`. Folding resumes from it.
-- `authored` and `views` keep each change's **authoring base**: the landed
-  state (`public/…` and `reconciled/…` refs) as of its first snapshot, for
-  every change that still has a ref at the horizon. Landing a change merges it
+- `authored` records the seq of every folded change's first snapshot, and
+  `views` keeps that change's **authoring base**, the landed state
+  (`public/…` and `reconciled/…` refs) as of that snapshot, for every change
+  that still has a ref at the horizon. Landing a change merges it
   three-way against that base (ADR-0010 cross-time base tracking). Without it
   a change written before the horizon would merge against the *current* head,
   which silently reverts whatever landed in between. A view holds only the
@@ -60,8 +61,9 @@ What is forgotten is reported as forgotten, never guessed:
 - `refs_at(seq)` before the horizon returns `None`.
 - `omo op undo` stops at the horizon (`nothing to undo`).
 - A change whose first snapshot was folded but whose base was not kept (it had
-  no ref at the horizon) makes `omo land` refuse with a message rather than
-  merge against the wrong base.
+  no ref at the horizon, say because that snapshot was undone, and a kept
+  operation brought it back) makes `omo land` refuse with a message rather
+  than merge against a later snapshot's base.
 - `omo op log` ends with a `checkpoint:` line.
 
 Expiry is never automatic. Nothing else in `omo` writes a checkpoint.
@@ -86,6 +88,11 @@ survivors of every pack or loose file that held garbage are written into one
 new pack, the pack is published, and only then are the sources retired: the
 order ADR-0024 proves loses nothing (K4). Packs and loose files with no
 garbage are left alone. `--dry-run` reports without changing anything.
+
+**Stale pack caches.** A repository handle that cached a pack another handle
+has since collected must not dedupe against it. A write that hits a cached
+pack checks the pack's index is still published, and otherwise rescans and
+asks again.
 
 **Concurrency.** `omo gc` holds the repository lock through mark and sweep, so
 no operation naming an object is recorded in between, and the repack lock, so

@@ -315,11 +315,12 @@ pub struct Checkpoint {
     pub next: u64,
     /// The refs as of transaction time `next - 1`.
     pub refs: BTreeMap<String, CommitId>,
-    /// For each change whose first snapshot was folded and that still had a
-    /// ref at the horizon: that snapshot's transaction time.
+    /// For each change whose first snapshot was folded: that snapshot's
+    /// transaction time.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub authored: BTreeMap<String, u64>,
-    /// The landed state as of each transaction time named in `authored`: the
+    /// The landed state as of the first snapshot of each change in `authored`
+    /// that still had a ref at the horizon: the
     /// `public/…` and `reconciled/…` refs then, which is all a landing reads
     /// from an authoring base. Other refs (change tips) are left out so a
     /// view does not keep every old snapshot alive.
@@ -636,24 +637,25 @@ impl OpLog {
         }
         // `to - 1` is at or after the old horizon's `next - 1`, so it folds.
         let refs = self.fold_refs(to - 1);
-        let mut authored: BTreeMap<String, u64> = BTreeMap::new();
-        if let Some(c) = &self.checkpoint {
-            for (change, seq) in &c.authored {
-                if refs.contains_key(change) {
-                    authored.insert(change.clone(), *seq);
-                }
-            }
-        }
+        // Every change whose first snapshot is folded keeps that snapshot's
+        // seq, so a later snapshot is never mistaken for its first. Only
+        // changes with a ref at the horizon keep the view itself; any other
+        // reads as `Expired` if a kept operation brings it back.
+        let mut authored: BTreeMap<String, u64> = self
+            .checkpoint
+            .as_ref()
+            .map(|c| c.authored.clone())
+            .unwrap_or_default();
         for op in self.ops.iter().take_while(|op| op.seq < to) {
             if let OpKind::Commit { change, .. } | OpKind::Resolve { change, .. } = &op.kind {
-                let key = change.to_string();
-                if refs.contains_key(&key) && !authored.contains_key(&key) {
-                    authored.insert(key, op.seq);
-                }
+                authored.entry(change.to_string()).or_insert(op.seq);
             }
         }
         let mut views = BTreeMap::new();
-        for seq in authored.values() {
+        for (change, seq) in &authored {
+            if !refs.contains_key(change) || views.contains_key(seq) {
+                continue;
+            }
             let kept = self.checkpoint.as_ref().and_then(|c| c.views.get(seq));
             if let Some(view) = kept
                 .cloned()
@@ -664,7 +666,10 @@ impl OpLog {
         }
         let folded = self.ops.iter().take_while(|op| op.seq < to).count();
         self.ops.drain(..folded);
-        let kept_authored = authored.len();
+        let kept_authored = authored
+            .iter()
+            .filter(|(_, seq)| views.contains_key(*seq))
+            .count();
         self.checkpoint = Some(Checkpoint {
             next: to,
             refs,
@@ -1267,7 +1272,11 @@ mod tests {
         log.expire(5, u64::MAX);
         let cp = log.checkpoint().unwrap();
         assert_eq!(cp.authored.get("ws/a"), Some(&1));
-        assert!(!cp.authored.contains_key("ws/gone"));
+        // A change with no ref at the horizon keeps its first seq but no view:
+        // if it came back, its base would read as expired, not as a later
+        // snapshot.
+        assert_eq!(cp.authored.get("ws/gone"), Some(&3));
+        assert_eq!(log.authored_refs("ws/gone"), AuthoredBase::Expired);
         assert_eq!(log.authored_refs("ws/a"), AuthoredBase::At(base.clone()));
         assert_eq!(
             base.get("reconciled/trunk"),
@@ -1278,6 +1287,23 @@ mod tests {
         // A second expiry keeps the base it already had.
         log.expire(u64::MAX, u64::MAX);
         assert_eq!(log.authored_refs("ws/a"), AuthoredBase::At(base));
+    }
+
+    #[test]
+    fn an_undone_first_snapshot_is_not_replaced_by_a_later_one() {
+        let mut log = OpLog::new();
+        log.set_ref("reconciled/trunk", Some(commit("t0")), None); // #0
+        snapshot(&mut log, "ws/c", "c1"); // #1
+        log.undo().unwrap(); // #2 undoes #1: ws/c has no ref
+        log.set_ref("reconciled/trunk", Some(commit("t1")), None); // #3
+        snapshot(&mut log, "ws/c", "c2"); // #4
+        let t0: BTreeMap<String, CommitId> = [("reconciled/trunk".to_owned(), commit("t0"))]
+            .into_iter()
+            .collect();
+        assert_eq!(log.authored_refs("ws/c"), AuthoredBase::At(t0));
+        log.expire(4, u64::MAX);
+        // Never the t1 view a "first kept snapshot" would give.
+        assert_eq!(log.authored_refs("ws/c"), AuthoredBase::Expired);
     }
 
     #[test]
