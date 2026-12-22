@@ -394,3 +394,21 @@ directory makes U5 fail. Glob matching and empty directories are not modelled. T
 (`crates/omoplata-work/src/{ignore_rules,workspace}.rs`) is guarded by
 `crates/omoplata-work/tests/ignore_rules.rs`, which compares snapshots with `git add -A`, and by
 `crates/omoplata-cli/tests/ignored_files.rs`.
+
+`omoplata_file_kind_model.rs` — verified as **`17 verified, 0 errors`**, with no `assume` / `admit` /
+`external_body`. It models file kinds in trees (ADR-0031): plain, executable, symlink or directory,
+through encoding, merging, scan and checkout, and the git bridge.
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **X1** kind words and git modes read back as written; a tree of plain files and directories keeps its old bytes | `x1_*` | fully proven |
+| **X2** a merge keeps every one-sided change to the executable bit and to the content | `x2_one_sided_changes_survive`, `x2_chmod_meets_edit` | fully proven |
+| **X3** the executable bit always merges, and swapping the sides changes nothing | `x3_bit_always_merges` | fully proven |
+| **X4** a scan right after a checkout records the tree's kinds on every filesystem; one that shows kinds is believed | `x4_*` | fully proven |
+| **X5** the bridge writes the kind's git mode; only a mode the parent's record lost is inherited | `x5_*` | fully proven |
+| **X6** restoring kinds from a fresh import repairs exactly the files whose kind was lost | `x6_*` | fully proven |
+
+Always keeping our side's bit makes X2, X3 and X6 fail; ignoring the previous kind of a symlink in the
+scan makes X4 fail; always inheriting the parent's mode makes X5 fail. The model takes one parent and
+one path at a time, and merging text is left to the kernel models. The shipping code is guarded by its
+unit tests and by `crates/omoplata-cli/tests/file_kinds.rs`.
