@@ -45,7 +45,7 @@
 //! `// PROOF OBLIGATION (I7): …` at the relevant sites. Verus is not available
 //! in this environment, so each obligation is backed by an executable unit test.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use omoplata_identity::{ChangeId, CommitId, Phase};
@@ -354,8 +354,20 @@ pub struct ChangeStart {
     pub held: Option<CommitId>,
     /// The change's landings made from this same working copy, by landed ref.
     /// One that is missing here landed content of another checkout or a push.
+    /// All of them count, because undoing one makes an earlier one live again; a
+    /// checkpoint keeps only those live at its horizon, which no undo crosses.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub landings: BTreeMap<String, CommitId>,
+    pub landings: BTreeMap<String, BTreeSet<CommitId>>,
+}
+
+impl ChangeStart {
+    /// Whether this working copy landed `tip` at `landed_ref`.
+    #[must_use]
+    pub fn has_landed(&self, landed_ref: &str, tip: &CommitId) -> bool {
+        self.landings
+            .get(landed_ref)
+            .is_some_and(|tips| tips.contains(tip))
+    }
 }
 
 /// The first line of an expired log's file: `{"checkpoint": {...}}`.
@@ -713,6 +725,10 @@ impl OpLog {
             if let Some(held) = start.held.take() {
                 first.insert(change.clone(), held);
             }
+            start.landings.retain(|name, tips| {
+                tips.retain(|tip| refs.get(name) == Some(tip));
+                !tips.is_empty()
+            });
             if start != ChangeStart::default() {
                 kept_starts.insert(change, start);
             }
@@ -921,7 +937,11 @@ fn record_start(starts: &mut BTreeMap<String, (u64, ChangeStart)>, op: &Operatio
                 for change in of_queue.into_iter().chain([landed]) {
                     if let (Some((_, start)), Some(tip)) = (starts.get_mut(change), new) {
                         if start.held.is_some() {
-                            start.landings.insert(name.clone(), tip.clone());
+                            start
+                                .landings
+                                .entry(name.clone())
+                                .or_default()
+                                .insert(tip.clone());
                         }
                     }
                 }

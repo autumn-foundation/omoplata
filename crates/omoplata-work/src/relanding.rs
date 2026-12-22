@@ -77,7 +77,7 @@ pub fn change_origin<'a>(
         .unwrap_or_default();
     match find_landing(refs, queue, change, is_registered) {
         // This working copy landed it, so it held all of it.
-        Some((name, tip)) if start.landings.get(name) == Some(tip) => ChangeOrigin {
+        Some((name, tip)) if start.has_landed(name, tip) => ChangeOrigin {
             base: ChangeBase::PriorLanding(tip),
             held: start.held.map(|_| tip.clone()),
         },
@@ -323,6 +323,19 @@ mod tests {
         land(&mut log, "sparse");
         log.undo().unwrap();
         assert_eq!(origin(&log), pair(None, Some("empty")));
+    }
+
+    #[test]
+    fn undoing_a_landing_goes_back_to_the_one_before_it() {
+        let mut log = OpLog::new();
+        snap(&mut log, "start");
+        snap(&mut log, "with mine");
+        land(&mut log, "with mine");
+        snap(&mut log, "without mine");
+        land(&mut log, "without mine");
+        log.undo().unwrap();
+        // `mine` is landed again, and this working copy did have it.
+        assert_eq!(origin(&log), pair(Some("with mine"), Some("with mine")));
     }
 
     /// Found by the model (F5): content pushed after the last landing, then
