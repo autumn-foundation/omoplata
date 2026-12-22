@@ -1576,7 +1576,9 @@ fn cmd_switch(
         .as_str()
         .parse::<ObjectId>()
         .map_err(|_| anyhow::anyhow!("target {change_id} tip {tip} is not a valid object id"))?;
-    omoplata_work::materialize(&repo, &oid, &ws.working_dir)?;
+    // Ignored files (build output, local configuration) are in no snapshot, so
+    // leave them on disk instead of wiping the directory (ADR-0030).
+    omoplata_work::checkout(&repo, &oid, &ws.working_dir, current_tip.as_ref())?;
 
     let name = ws.name.clone();
     let bind = change_id.clone();
