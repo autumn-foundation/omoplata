@@ -74,7 +74,11 @@ pub enum TrivialMerge {
 /// unchanged content a no-op (model E1) and a re-land of an edit exactly that
 /// edit (model E2), given a [`ChangeBase::PriorLanding`] base.
 #[must_use]
-pub fn trivial_merge(base: &str, head: &str, change: &str) -> Option<TrivialMerge> {
+pub fn trivial_merge<T: PartialEq + ?Sized>(
+    base: &T,
+    head: &T,
+    change: &T,
+) -> Option<TrivialMerge> {
     if head == base || head == change {
         Some(TrivialMerge::TakeChange)
     } else if change == base {

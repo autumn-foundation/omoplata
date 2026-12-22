@@ -279,7 +279,9 @@ shipped** — recorded here so the reductions stay honest:
   untouched definitions (`omo merge-file` reports them, exits 3), and
   `omo conflicts <file>` lists them pinned to their definitions. `omo rebase` /
   `omo autorebase` carry conflicts as values through the change graph and op log
-  rather than blocking.
+  rather than blocking. A landed conflict is stored as its own object kind, not
+  as marker text, so files that merely mention `<<<<<<<` are never conflicted
+  and a strict queue can land them (ADR-0032, V1-V6 Verus-checked).
 - **Kernel admission is a live boundary on every merge path (ADR-0013):** every
   clean driver proposal, in `omo merge-file` and in the reconciliation behind
   `omo land` / `omo push` / `omo reconcile`, passes one admission gate. The
@@ -314,7 +316,8 @@ shipped** — recorded here so the reductions stay honest:
   `omo git import --merge` merges git-side work into a diverged trunk through
   the kernel gate and the bridge writes a two-parent commit; a merge that
   conflicts is refused (exit 1) rather than carried, because git cannot hold
-  conflict values.
+  conflict values. A conflict trunk already carries is written to git as marker
+  text and read back as the same value (ADR-0032).
 - **Mergiraf certificates are line-aligned.** A clean Mergiraf merge carries a
   certificate derived by lining its output up against the three inputs
   (ADR-0013 §4), so two appends to one Python or JS class are admitted. A

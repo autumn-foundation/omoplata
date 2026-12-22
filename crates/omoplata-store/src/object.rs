@@ -6,6 +6,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use omoplata_algebra::FileTerm;
 use sha2::{Digest, Sha256};
 
 /// Hash algorithm used to address an object. Hash-agile: the algorithm is
@@ -143,6 +144,8 @@ pub enum ObjectKind {
     Blob,
     /// A directory-like mapping of names to object ids.
     Tree,
+    /// A file that carries unresolved conflicts as values.
+    Conflict,
 }
 
 impl ObjectKind {
@@ -150,6 +153,7 @@ impl ObjectKind {
         match self {
             ObjectKind::Blob => "blob",
             ObjectKind::Tree => "tree",
+            ObjectKind::Conflict => "conflict",
         }
     }
 
@@ -157,6 +161,7 @@ impl ObjectKind {
         match s {
             "blob" => Some(ObjectKind::Blob),
             "tree" => Some(ObjectKind::Tree),
+            "conflict" => Some(ObjectKind::Conflict),
             _ => None,
         }
     }
@@ -180,20 +185,26 @@ impl Blob {
     }
 }
 
-/// Whether a tree entry points at a blob or a subtree.
+/// What a tree entry points at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {
     /// Points at a [`Blob`].
     Blob,
     /// Points at a [`Tree`].
     Tree,
+    /// Points at a [`Object::Conflict`]: the path is a file with unresolved
+    /// conflicts. The entry says so, so finding conflicts never reads content.
+    Conflict,
 }
 
 impl EntryKind {
-    fn as_str(self) -> &'static str {
+    /// The word that names this kind in a serialized tree.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             EntryKind::Blob => "blob",
             EntryKind::Tree => "tree",
+            EntryKind::Conflict => "conflict",
         }
     }
 
@@ -201,6 +212,7 @@ impl EntryKind {
         match s {
             "blob" => Some(EntryKind::Blob),
             "tree" => Some(EntryKind::Tree),
+            "conflict" => Some(EntryKind::Conflict),
             _ => None,
         }
     }
@@ -211,7 +223,7 @@ impl EntryKind {
 pub struct TreeEntry {
     /// Entry name (a single path component).
     pub name: String,
-    /// Whether the entry is a blob or a subtree.
+    /// What the entry points at.
     pub kind: EntryKind,
     /// Content address of the referenced object.
     pub id: ObjectId,
@@ -293,6 +305,9 @@ pub enum Object {
     Blob(Blob),
     /// A tree of named entries.
     Tree(Tree),
+    /// A file with at least one unresolved conflict. A file without conflicts
+    /// is always a [`Blob`], so equal content has one address.
+    Conflict(FileTerm),
 }
 
 impl Object {
@@ -302,6 +317,7 @@ impl Object {
         match self {
             Object::Blob(_) => ObjectKind::Blob,
             Object::Tree(_) => ObjectKind::Tree,
+            Object::Conflict(_) => ObjectKind::Conflict,
         }
     }
 
@@ -320,6 +336,7 @@ impl Object {
     fn payload(&self) -> Vec<u8> {
         match self {
             Object::Blob(b) => b.0.clone(),
+            Object::Conflict(f) => f.to_storage().into_bytes(),
             Object::Tree(t) => {
                 let mut out = Vec::new();
                 for e in &t.entries {
@@ -362,6 +379,11 @@ impl Object {
         match kind {
             ObjectKind::Blob => Ok(Object::Blob(Blob(payload.to_vec()))),
             ObjectKind::Tree => Ok(Object::Tree(parse_tree(payload)?)),
+            ObjectKind::Conflict => std::str::from_utf8(payload)
+                .ok()
+                .and_then(|text| FileTerm::from_storage(text).ok())
+                .map(Object::Conflict)
+                .ok_or(ObjectError::Corrupt("malformed conflict object")),
         }
     }
 
@@ -448,6 +470,29 @@ mod tests {
 
     fn sample_id(seed: u8) -> ObjectId {
         Object::Blob(Blob::new(vec![seed])).id()
+    }
+
+    #[test]
+    fn conflict_objects_round_trip_and_never_hold_plain_text() {
+        use omoplata_algebra::{ConflictTerm, FileLine};
+        let text = |s: &str| vec![FileLine::Text(s.to_owned())];
+        let term = FileTerm::from_lines(vec![FileLine::Conflict(Box::new(ConflictTerm {
+            base: Some(text("base")),
+            left: text("<<<<<<< left"),
+            right: text("theirs"),
+        }))]);
+        let object = Object::Conflict(term);
+        let bytes = object.serialize();
+        assert!(bytes.starts_with(b"conflict "));
+        assert_eq!(Object::deserialize(&bytes).unwrap(), object);
+        assert_eq!(
+            Object::deserialize(b"conflict 3\0 a\n"),
+            Err(ObjectError::Corrupt("malformed conflict object"))
+        );
+        let mut tree = Tree::new();
+        tree.insert("f", EntryKind::Conflict, object.id()).unwrap();
+        let tree = Object::Tree(tree);
+        assert_eq!(Object::deserialize(&tree.serialize()).unwrap(), tree);
     }
 
     #[test]

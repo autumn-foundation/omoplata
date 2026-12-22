@@ -54,8 +54,10 @@
 //! [`atomic_write`]: omoplata_store::atomic_write
 //! [`Repository::lock`]: omoplata_store::Repository::lock
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use omoplata_algebra::FileTerm;
 use omoplata_identity::{ChangeId, CommitId};
 use omoplata_store::{
     atomic_write, Blob, EntryKind, Object, ObjectBatch, ObjectId, Repository, Tree,
@@ -277,11 +279,88 @@ impl WorkspaceRegistry {
 ///
 /// [`WorkError::Io`] if the directory cannot be read or a file cannot be read,
 /// or [`WorkError::Store`] if an object cannot be written.
+///
+/// Every file is taken as plain content. For a working copy that may hold
+/// checked-out conflicts, use [`snapshot_onto`].
 pub fn snapshot(repo: &Repository, dir: &Path) -> Result<ObjectId, WorkError> {
+    snapshot_with(repo, dir, &PriorConflicts::default())
+}
+
+/// [`snapshot`] a working copy that was checked out from (or last recorded as)
+/// `prior`, so conflicts `prior` carries stay conflicts.
+///
+/// A checkout writes a conflict as a marker block. Only a file `prior` says is
+/// conflicted has its markers read back ([`FileTerm::reread`]); in every other
+/// file they are text. A conflicted file moved without edits is recognized at
+/// its new path by its content.
+///
+/// # Errors
+///
+/// As [`snapshot`], plus [`WorkError::HalfResolved`] for a conflicted file
+/// whose markers no longer form blocks. Recording it as plain text would
+/// silently turn the conflict into content.
+pub fn snapshot_onto(
+    repo: &Repository,
+    dir: &Path,
+    prior: Option<&ObjectId>,
+) -> Result<ObjectId, WorkError> {
+    let prior = match prior {
+        Some(tree) => PriorConflicts::load(repo, tree)?,
+        None => PriorConflicts::default(),
+    };
+    snapshot_with(repo, dir, &prior)
+}
+
+/// The conflicted files of the tree a working copy came from.
+#[derive(Default)]
+struct PriorConflicts {
+    by_path: HashMap<String, FileTerm>,
+    /// The same files by the bytes a checkout wrote for them.
+    by_rendering: HashMap<Vec<u8>, FileTerm>,
+}
+
+impl PriorConflicts {
+    fn load(repo: &Repository, tree: &ObjectId) -> Result<Self, WorkError> {
+        let mut out = Self::default();
+        for (path, file) in crate::tree_files::flatten(repo, tree)? {
+            if file.kind != EntryKind::Conflict {
+                continue;
+            }
+            if let Some(term) = crate::tree_files::read_term(repo, &file)? {
+                out.by_rendering
+                    .insert(term.render().into_bytes(), term.clone());
+                out.by_path.insert(path, term);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The object to store for a file found at `path` holding `bytes`.
+    fn object_for(&self, path: &str, bytes: Vec<u8>) -> Result<(EntryKind, Object), WorkError> {
+        if let Some(term) = self.by_rendering.get(&bytes) {
+            return Ok((EntryKind::Conflict, Object::Conflict(term.clone())));
+        }
+        if let Some(term) = self.by_path.get(path) {
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                let term = term.reread(text).map_err(|_| WorkError::HalfResolved {
+                    path: path.to_owned(),
+                })?;
+                return Ok(crate::tree_files::term_object(term));
+            }
+        }
+        Ok((EntryKind::Blob, Object::Blob(Blob::new(bytes))))
+    }
+}
+
+fn snapshot_with(
+    repo: &Repository,
+    dir: &Path,
+    prior: &PriorConflicts,
+) -> Result<ObjectId, WorkError> {
     // Every blob and tree of the snapshot goes into one pack, published (and
     // made durable) at once when the batch commits (ADR-0024).
     let mut batch = repo.batch();
-    let tree = snapshot_tree(&mut batch, dir)?;
+    let tree = snapshot_tree(&mut batch, dir, "", prior)?;
     let id = batch.write(&Object::Tree(tree))?;
     batch.commit()?;
     Ok(id)
@@ -289,7 +368,12 @@ pub fn snapshot(repo: &Repository, dir: &Path) -> Result<ObjectId, WorkError> {
 
 /// Build (but do not persist as the root) the [`Tree`] for one directory level,
 /// staging all contained blobs and subtrees in `batch`.
-fn snapshot_tree(batch: &mut ObjectBatch<'_>, dir: &Path) -> Result<Tree, WorkError> {
+fn snapshot_tree(
+    batch: &mut ObjectBatch<'_>,
+    dir: &Path,
+    prefix: &str,
+    prior: &PriorConflicts,
+) -> Result<Tree, WorkError> {
     let mut tree = Tree::new();
     let entries = std::fs::read_dir(dir).map_err(|source| WorkError::Io {
         path: dir.to_path_buf(),
@@ -314,7 +398,7 @@ fn snapshot_tree(batch: &mut ObjectBatch<'_>, dir: &Path) -> Result<Tree, WorkEr
             source,
         })?;
         if file_type.is_dir() {
-            let subtree = snapshot_tree(batch, &path)?;
+            let subtree = snapshot_tree(batch, &path, &format!("{prefix}{name}/"), prior)?;
             let id = batch.write(&Object::Tree(subtree))?;
             tree.insert(name, EntryKind::Tree, id)
                 .map_err(|e| WorkError::Content(format!("invalid entry name {name:?}: {e}")))?;
@@ -323,8 +407,9 @@ fn snapshot_tree(batch: &mut ObjectBatch<'_>, dir: &Path) -> Result<Tree, WorkEr
                 path: path.clone(),
                 source,
             })?;
-            let id = batch.write(&Object::Blob(Blob::new(bytes)))?;
-            tree.insert(name, EntryKind::Blob, id)
+            let (kind, object) = prior.object_for(&format!("{prefix}{name}"), bytes)?;
+            let id = batch.write(&object)?;
+            tree.insert(name, kind, id)
                 .map_err(|e| WorkError::Content(format!("invalid entry name {name:?}: {e}")))?;
         }
         // else: symlink/device/etc. — skipped (no object kind in v1).
@@ -418,6 +503,18 @@ fn write_tree_into(repo: &Repository, tree: &ObjectId, dir: &Path) -> Result<(),
             EntryKind::Tree => {
                 write_tree_into(repo, &entry.id, &path)?;
             }
+            EntryKind::Conflict => {
+                let Object::Conflict(term) = repo.read_object(&entry.id)? else {
+                    return Err(WorkError::Content(format!(
+                        "entry {} claims a conflict but stored object is not one",
+                        entry.name
+                    )));
+                };
+                std::fs::write(&path, term.render()).map_err(|source| WorkError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+            }
         }
     }
     Ok(())
@@ -434,13 +531,13 @@ fn write_tree_into(repo: &Repository, tree: &ObjectId, dir: &Path) -> Result<(),
 ///
 /// # Errors
 ///
-/// Propagates [`snapshot`]'s errors.
+/// Propagates [`snapshot_onto`]'s errors.
 pub fn is_dirty(
     repo: &Repository,
     dir: &Path,
     expected: Option<&CommitId>,
 ) -> Result<(bool, CommitId), WorkError> {
-    let current = CommitId::new(snapshot(repo, dir)?.to_string());
+    let current = CommitId::new(snapshot_onto(repo, dir, tree_id(expected).as_ref())?.to_string());
     let expected = match expected {
         Some(tip) => tip.clone(),
         None => {
@@ -450,6 +547,11 @@ pub fn is_dirty(
         }
     };
     Ok((current != expected, current))
+}
+
+/// The tree a commit names, if it names one.
+fn tree_id(commit: Option<&CommitId>) -> Option<ObjectId> {
+    commit.and_then(|c| c.as_str().parse().ok())
 }
 
 /// Auto-snapshot a workspace's working copy into a new commit if dirty (§5.1, P4).
@@ -466,8 +568,8 @@ pub fn auto_snapshot(
     let current_tip = oplog.refs_now().get(ws.change.as_str()).cloned();
     let (dirty, current_commit) = is_dirty(repo, &ws.working_dir, current_tip.as_ref())?;
     if dirty {
-        let tree_id = snapshot(repo, &ws.working_dir)?;
-        let new_commit = CommitId::new(tree_id.to_string());
+        // `is_dirty` just stored this snapshot; its id is the new commit.
+        let new_commit = current_commit;
         let msg = format!("auto-snapshot workspace {}", ws.name);
         oplog.append(
             OpKind::Commit {
@@ -495,6 +597,71 @@ mod tests {
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(path, content).unwrap();
+    }
+
+    fn conflicted(repo: &Repository, path: &str) -> ObjectId {
+        use omoplata_algebra::{ConflictTerm, FileLine};
+        let text = |s: &str| FileLine::Text(s.to_owned());
+        let term = FileTerm::from_lines(vec![
+            text("top"),
+            FileLine::Conflict(Box::new(ConflictTerm {
+                base: Some(vec![text("o")]),
+                left: vec![text("a")],
+                right: vec![text("b")],
+            })),
+            text(""),
+        ]);
+        let mut files = std::collections::BTreeMap::new();
+        files.insert(path.to_owned(), term);
+        files.insert("fixture.md".to_owned(), FileTerm::from_text(MARKED));
+        crate::write_terms(repo, &files).unwrap()
+    }
+
+    const MARKED: &str = "top\n<<<<<<< left\nx\n=======\ny\n>>>>>>> right\n";
+
+    #[test]
+    fn a_checked_out_conflict_snapshots_back_to_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        let tree = conflicted(&repo, "src/lib.rs");
+        let wc = dir.path().join("wc");
+        materialize(&repo, &tree, &wc).unwrap();
+        let text = std::fs::read_to_string(wc.join("src/lib.rs")).unwrap();
+        assert_eq!(text, MARKED.replace('x', "a").replace('y', "b"));
+        let tip = CommitId::new(tree.to_string());
+        assert!(!is_dirty(&repo, &wc, Some(&tip)).unwrap().0);
+
+        // Editing the fixture never makes it a conflict; editing around the
+        // conflict never loses it.
+        write(&wc, "fixture.md", &format!("{MARKED}more\n"));
+        write(&wc, "src/lib.rs", &text.replace("top", "TOP"));
+        let next = snapshot_onto(&repo, &wc, Some(&tree)).unwrap();
+        let files = crate::read_terms(&repo, &next).unwrap();
+        assert!(!files["fixture.md"].is_conflicted());
+        assert_eq!(files["src/lib.rs"].conflicts().count(), 1);
+
+        // Moving it keeps it; resolving it leaves plain text.
+        std::fs::remove_dir_all(wc.join("src")).unwrap();
+        write(&wc, "moved.rs", &text);
+        let moved = snapshot_onto(&repo, &wc, Some(&tree)).unwrap();
+        assert!(crate::read_terms(&repo, &moved).unwrap()["moved.rs"].is_conflicted());
+        write(&wc, "moved.rs", "top\na\n");
+        let resolved = snapshot_onto(&repo, &wc, Some(&moved)).unwrap();
+        assert!(!crate::read_terms(&repo, &resolved).unwrap()["moved.rs"].is_conflicted());
+    }
+
+    #[test]
+    fn a_half_resolved_file_is_refused_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        let tree = conflicted(&repo, "lib.rs");
+        let wc = dir.path().join("wc");
+        materialize(&repo, &tree, &wc).unwrap();
+        write(&wc, "lib.rs", "top\n<<<<<<< left\na\nb\n");
+        let err = snapshot_onto(&repo, &wc, Some(&tree)).unwrap_err();
+        assert!(matches!(&err, WorkError::HalfResolved { path } if path == "lib.rs"));
+        // The same text in a file that never was conflicted is just text.
+        assert!(snapshot(&repo, &wc).is_ok());
     }
 
     #[test]

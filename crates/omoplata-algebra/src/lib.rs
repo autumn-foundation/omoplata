@@ -45,6 +45,7 @@ pub mod kernel;
 mod merge;
 mod patch;
 pub mod rebase;
+pub mod term;
 pub mod validation;
 
 pub use certificate::{
@@ -62,6 +63,7 @@ pub use rebase::{
     rebase, rebase_merge, rebase_stack, resolve, resolve_all, Rebased, REBASE_MINE, REBASE_ONTO,
     REBASE_SEP,
 };
+pub use term::{ConflictTerm, FileLine, FileTerm, TermError};
 pub use validation::{dynamic_validate, validate_admitted, Validated};
 
 #[cfg(test)]

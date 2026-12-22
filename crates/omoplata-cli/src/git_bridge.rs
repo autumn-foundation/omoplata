@@ -272,10 +272,22 @@ pub(crate) fn record_import(
     let trunk = match trunk_pick {
         None => TrunkOutcome::Kept(format!("no git ref named {trunk_ref} points at a commit")),
         Some((git_ref, commit)) => {
-            let tree = import
+            let imported = import
                 .omo_id_of_commit(commit)
-                .context("imported trunk commit has no tree")?
-                .to_string();
+                .context("imported trunk commit has no tree")?;
+            let ours = log
+                .refs_now()
+                .get("reconciled/trunk")
+                .and_then(|c| c.as_str().parse::<ObjectId>().ok());
+            // Only a commit trunk can move to is read as its successor: for
+            // any other, half-resolved text there is not trunk's concern yet.
+            let tree = match ours {
+                Some(ours) if follows_agreement(&state, &ours, import, commit)? => {
+                    crate::tree_merge::succeed_with(repo, &ours, imported)?
+                }
+                _ => imported.clone(),
+            }
+            .to_string();
             let decision = decide_trunk(
                 &log.refs_now(),
                 &registry,
@@ -340,6 +352,20 @@ pub(crate) fn record_import(
 
 fn short_hex(oid: GitOid) -> String {
     oid.hex().chars().take(7).collect()
+}
+
+/// Whether trunk is still what git last agreed with, and `commit` is that
+/// commit or a later one.
+fn follows_agreement(
+    state: &BridgeState,
+    trunk: &ObjectId,
+    import: &GitImport,
+    commit: GitOid,
+) -> anyhow::Result<bool> {
+    Ok(state.tree.as_deref() == Some(trunk.to_string().as_str())
+        && state
+            .commit_oid()?
+            .is_some_and(|last| last == commit || import.is_ancestor(last, commit)))
 }
 
 /// Decide what an import does to trunk.
@@ -742,7 +768,11 @@ impl Run<'_> {
                 self.author,
                 &message,
             )?;
-            self.map.insert(commit, MapKind::Commit, omo_tree)?;
+            // A trunk state with conflicts reads back from git as text, a
+            // different tree, so the pair is not one the map may hold.
+            if self.map.get(&git_tree).is_some_and(|e| e.omo == omo_tree) {
+                self.map.insert(commit, MapKind::Commit, omo_tree)?;
+            }
             self.commits.push((commit, tree, subject));
             self.state.commit = Some(commit.hex());
         }

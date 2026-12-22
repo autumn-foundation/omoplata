@@ -239,6 +239,9 @@ way content enters a queue (`omo land`, `omo push`, `omo backport`):
   (`reconciled/<queue>`) yields a conflict value;
 * **arriving** — the submission's content already contains one.
 
+The check looks at how a file is stored, not at its text (ADR-0032). A test or a
+document that contains `<<<<<<<` lines is not conflicted, and lands.
+
 Both apply to every file type: a line-driver conflict in a `.txt` or `.toml`
 counts exactly like a structural one in a `.rs`. Carrying is judged against the
 *target queue's* base, so content that carries on `trunk` (because a competing
@@ -1196,8 +1199,18 @@ d
 rebase: 1 conflict(s) carried
 ```
 
-The markers are a *rendering* of the conflict value; the structured conflict is
-the source of truth and travels with the change until someone resolves it.
+In a repository, the markers are a *rendering*. The stored conflict is a value
+with its base and both sides, and it travels with the change until someone
+resolves it (ADR-0032). In practice:
+
+- `omo switch reconciled/trunk` writes a carried conflict as a marker block. Edit
+  the block away and land the change to resolve it, or leave it and it is still
+  the same value.
+- If you remove only some of a block's markers, `omo submit` and `omo land` stop
+  and name the file, so a half-finished resolution cannot land.
+- If the file's own text contains seven-character markers, the real conflict is
+  written with longer ones, such as `<<<<<<<< left`.
+- Marker lines you type into a file that has no conflict are only text.
 
 ### Finding and resolving carried values: `omo conflicts` and `omo resolve` (ADR-0011)
 
@@ -1249,7 +1262,8 @@ verified: a fresh materialization of reconciled/trunk (sha256:ff23…) no longer
 ```
 
 Guards: an empty resolution (which would delete both sides) is refused unless
-you pass `--allow-delete`; an edit that still contains marker lines is refused;
+you pass `--allow-delete`; an edit that still contains marker lines is refused
+unless you pass `--allow-markers` (for a file that is about markers);
 if `reconciled/<queue>` moves while you resolve, nothing is recorded. Pass
 `--pending` to submit the resolution for review instead of landing it. When a
 file carries several values, pick one with `--def` or `--index`.

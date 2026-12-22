@@ -223,6 +223,7 @@ impl RebaseEngine {
                 })?;
                 Ok(Doc::from_str(text))
             }
+            Object::Conflict(term) => Ok(Doc::from_str(&term.render())),
             Object::Tree(_) => Err(WorkError::Content(format!(
                 "commit {commit} is a tree, not text content"
             ))),

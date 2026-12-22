@@ -57,6 +57,7 @@ mod relanding;
 mod remote;
 mod revset;
 mod stack;
+mod tree_files;
 mod workspace;
 
 pub use autorebase::{ChangeHistory, RebaseEngine, RebaseOutcome, RebaseRecord, StackItem};
@@ -74,7 +75,7 @@ pub use landing::{
 };
 pub use oplog::{safe_horizon, AuthoredBase, Checkpoint, ExpireStats, OpKind, OpLog, Operation};
 pub use provenance::{
-    load_provenance, provenance_dir, save_provenance, value_key, ConflictProvenance,
+    load_provenance, provenance_dir, save_provenance, value_key, ConflictProvenance, LegacyValues,
 };
 pub use push_admission::{admit_push, PushAdmission};
 pub use queue::{
@@ -86,4 +87,7 @@ pub use relanding::{change_base, trivial_merge, trivial_three_way, ChangeBase, T
 pub use remote::{copy_closure, Remote, RemoteRegistry};
 pub use revset::{eval, parse, query, MapContext, RevExpr, RevsetContext};
 pub use stack::{absorb, Stack};
-pub use workspace::{auto_snapshot, is_dirty, materialize, snapshot, Workspace, WorkspaceRegistry};
+pub use tree_files::{build, flatten, read_term, read_terms, term_object, write_terms, TreeFile};
+pub use workspace::{
+    auto_snapshot, is_dirty, materialize, snapshot, snapshot_onto, Workspace, WorkspaceRegistry,
+};

@@ -179,6 +179,11 @@ pub fn write_git_tree(
 /// reused whole only when every parent has that same git subtree, since
 /// content-equal subtrees can still differ in modes.
 ///
+/// Git has no conflict values, so a conflicted file is written as its working
+/// copy text, marker blocks included. Neither that blob nor any tree above it
+/// enters `map`: read back from git they are plain text, and the map promises
+/// that a git object and its omoplata object are the same content.
+///
 /// # Errors
 /// As [`write_git_tree`].
 pub fn write_git_tree_from(
@@ -190,6 +195,20 @@ pub fn write_git_tree_from(
     map: &mut GitMap,
     stats: &mut WriteStats,
 ) -> Result<GitOid, GitError> {
+    write_tree(repo, tree, bases, mode_base, src, map, stats).map(|(git, _)| git)
+}
+
+/// [`write_git_tree_from`], also saying whether the tree is exactly
+/// representable in git (it holds no conflict).
+fn write_tree(
+    repo: &Repository,
+    tree: &ObjectId,
+    bases: &[GitOid],
+    mode_base: Option<GitOid>,
+    src: &mut GitObjectSource,
+    map: &mut GitMap,
+    stats: &mut WriteStats,
+) -> Result<(GitOid, bool), GitError> {
     let merging = mode_base.is_some() && bases.len() > 1;
     // Fast path: a base tree is already this exact omoplata tree (and, when
     // merging modes, every parent agrees on it bit for bit).
@@ -200,7 +219,7 @@ pub fn write_git_tree_from(
             .find(|b| map.get(b).is_some_and(|e| &e.omo == tree))
         {
             stats.reused += 1;
-            return Ok(reuse);
+            return Ok((reuse, true));
         }
     }
     let Object::Tree(omo_tree) = repo.read_object(tree)? else {
@@ -226,6 +245,7 @@ pub fn write_git_tree_from(
         None => HashMap::new(),
     };
 
+    let mut exact = true;
     let mut entries = Vec::with_capacity(omo_tree.entries().len());
     for entry in omo_tree.entries() {
         let priors: Vec<&GitTreeEntry> = base_entries
@@ -245,10 +265,13 @@ pub fn write_git_tree_from(
                         .filter(|b| is_tree_mode(&b.mode))
                         .map_or(EMPTY_TREE, |b| GitOid::from_bytes(b.oid))
                 });
-                let child = write_git_tree_from(repo, &entry.id, &subs, sub_base, src, map, stats)?;
+                let (child, child_exact) =
+                    write_tree(repo, &entry.id, &subs, sub_base, src, map, stats)?;
+                exact &= child_exact;
                 ("40000".to_owned(), child)
             }
-            EntryKind::Blob => {
+            EntryKind::Blob | EntryKind::Conflict => {
+                exact &= entry.kind == EntryKind::Blob;
                 let blobs: Vec<&&GitTreeEntry> =
                     priors.iter().filter(|p| !is_tree_mode(&p.mode)).collect();
                 let reuse = blobs
@@ -292,8 +315,10 @@ pub fn write_git_tree_from(
     entries.sort_by_key(git_sort_key);
     let object = GitObject::Tree(entries);
     let git = write_if_absent(src, &object, stats)?;
-    map.insert(git, MapKind::Tree, tree.clone())?;
-    Ok(git)
+    if exact {
+        map.insert(git, MapKind::Tree, tree.clone())?;
+    }
+    Ok((git, exact))
 }
 
 /// The id of git's empty tree: the merge base of a directory that did not
@@ -310,8 +335,13 @@ fn write_git_blob(
     map: &mut GitMap,
     stats: &mut WriteStats,
 ) -> Result<GitOid, GitError> {
-    let Object::Blob(blob) = repo.read_object(id)? else {
-        return Err(GitError::Decode("expected an omoplata blob"));
+    let blob = match repo.read_object(id)? {
+        Object::Blob(blob) => blob,
+        Object::Conflict(term) => {
+            let text = GitObject::Blob(term.render().into_bytes());
+            return write_if_absent(src, &text, stats);
+        }
+        Object::Tree(_) => return Err(GitError::Decode("expected an omoplata blob")),
     };
     let object = GitObject::Blob(blob.bytes().to_vec());
     let git = write_if_absent(src, &object, stats)?;
