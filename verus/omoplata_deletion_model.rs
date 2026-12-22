@@ -205,6 +205,8 @@ pub proof fn f4_a_stale_copy_does_not_revive_the_file(
 pub struct History {
     pub tip: Files,
     pub held: Option<Files>,
+    /// Whether the change was started over since `landed`, so that it no longer
+    /// diffs from it.
     pub restarted: bool,
     pub landed: Option<Files>,
     /// Whether `landed` was landed from the current working copy.
@@ -215,6 +217,8 @@ pub struct History {
 pub enum Step {
     /// A workspace starts the change over from this tree.
     Checkout(Files),
+    /// A workspace carries on with the change in a directory that has this.
+    Resume(Files),
     /// The working copy, now this tree, is recorded.
     Snapshot(Files),
     /// The change's tip lands on the queue.
@@ -233,16 +237,30 @@ pub open spec fn next(s: History, step: Step) -> History {
             seen: tree.dom(),
             ..s
         },
+        Step::Resume(tree) => History {
+            tip: tree,
+            held: Some(tree),
+            restarted: s.restarted && !s.landed_here,
+            landed_here: false,
+            seen: tree.dom(),
+            ..s
+        },
         Step::Snapshot(tree) => History {
             tip: tree,
             held: if s.held is Some { s.held } else { Some(tree) },
             seen: s.seen.union(tree.dom()),
             ..s
         },
-        Step::Land => History { landed: Some(s.tip), landed_here: s.held is Some, ..s },
+        Step::Land => History {
+            landed: Some(s.tip),
+            landed_here: s.held is Some,
+            restarted: s.restarted && s.held is Some,
+            ..s
+        },
         Step::Outside(tree) => History {
             tip: tree,
             held: None,
+            restarted: s.restarted && !s.landed_here,
             landed_here: false,
             seen: ISet::empty(),
             ..s
@@ -356,6 +374,14 @@ pub proof fn f5_a_landed_file_that_is_gone_is_deleted(
     assert(run(fresh(), s1) == next(run(fresh(), before), Step::Snapshot(tree)));
     assert(run(fresh(), s2) == next(run(fresh(), s1), Step::Land));
     assert(run(fresh(), s3) == next(run(fresh(), s2), Step::Snapshot(after)));
+}
+
+/// Carrying on in a filled directory keeps the base and judges deletions by what
+/// is in that directory.
+pub proof fn f5_resuming_keeps_the_base(s: History, tree: Files)
+    ensures
+        origin(next(s, Step::Resume(tree))) == (origin(s).0, Some(tree)),
+{
 }
 
 // ---------------------------------------------------------------- F6

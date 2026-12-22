@@ -320,6 +320,32 @@ fn a_workspace_name_used_again_starts_over() {
     );
 }
 
+/// Registering a directory again keeps its files and what it diffs from: it is
+/// neither empty nor up to date with trunk.
+#[test]
+fn a_directory_registered_again_carries_on() {
+    let dir = repo();
+    let root = dir.path();
+    let wc = from_trunk(root, "dev");
+    write(&wc, "mine", "m\n");
+    land(root, "dev");
+    let other = from_trunk(root, "other");
+    write(&other, "keep", "k2\n");
+    land(root, "other");
+
+    ok(root, &["workspace", "remove", "dev"]);
+    // Gone before the directory is registered again, so it may never have been
+    // there.
+    std::fs::remove_dir_all(wc.join("sub")).unwrap();
+    ok(root, &["workspace", "add", "dev", wc.to_str().unwrap()]);
+    assert!(status(root, "dev").contains("no changes"));
+    ok(root, &["stack", "--workspace", "dev"]);
+    rm(&wc, "old");
+    assert!(status(root, "dev").contains("D old"));
+    land(root, "dev");
+    assert_eq!(head(root, "trunk"), ["keep=k2", "mine=m", "sub/deep=d"]);
+}
+
 #[test]
 fn an_expired_op_log_still_knows_what_was_held() {
     let dir = repo();

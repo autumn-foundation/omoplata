@@ -50,6 +50,12 @@ trunk.
    checkout, and from the old landing no longer. This also removes false
    conflicts with files others changed since that landing.
 
+   A directory that already has files, such as the removed workspace's own, does
+   not start over. It may be behind the queue, and diffing it from the current
+   head would revert other work. The `Switch` is then marked `resumed`: the change
+   keeps the base it diffs from, and holds what the directory has when it is
+   added. An older `omo` ignores the mark and starts the change over.
+
 5. **Content that came from outside says nothing about deletions.** A push sets a
    change's tip without telling what its author had on disk, and its change id can
    match another workspace's on the authority. Until a workspace there records a

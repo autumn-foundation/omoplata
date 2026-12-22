@@ -81,7 +81,7 @@ pub fn change_origin<'a>(
             base: ChangeBase::PriorLanding(tip),
             held: start.held.map(|_| tip.clone()),
         },
-        Some((_, tip)) if !start.restarted => ChangeOrigin {
+        Some((name, tip)) if start.builds_on(name, tip) => ChangeOrigin {
             base: ChangeBase::PriorLanding(tip),
             held: start.held,
         },
@@ -243,6 +243,22 @@ mod tests {
                 change: ChangeId::new("ws/a"),
                 from,
                 to: id(tree),
+                resumed: false,
+            },
+            None,
+        );
+    }
+
+    /// The workspace is registered again in a directory that has `tree`.
+    fn resume(log: &mut OpLog, tree: &str) {
+        let from = log.refs_now().get("ws/a").cloned();
+        log.append(
+            OpKind::Switch {
+                workspace: "a".into(),
+                change: ChangeId::new("ws/a"),
+                from,
+                to: id(tree),
+                resumed: true,
             },
             None,
         );
@@ -340,6 +356,35 @@ mod tests {
 
     /// Found by the model (F5): content pushed after the last landing, then
     /// worked on here, never held what that landing had.
+    #[test]
+    fn resuming_keeps_the_base_but_not_what_was_held() {
+        let mut log = OpLog::new();
+        snap(&mut log, "s0");
+        resume(&mut log, "d0");
+        assert_eq!(origin(&log), pair(None, Some("d0")));
+        checkout(&mut log, "t1");
+        snap(&mut log, "s1");
+        land(&mut log, "s1");
+        resume(&mut log, "d1");
+        snap(&mut log, "s2");
+        assert_eq!(origin(&log), pair(Some("s1"), Some("d1")));
+        land(&mut log, "s2");
+        assert_eq!(origin(&log), pair(Some("s2"), Some("s2")));
+        checkout(&mut log, "t2");
+        assert_eq!(origin(&log), pair(None, Some("t2")));
+    }
+
+    #[test]
+    fn a_push_onto_a_restarted_change_keeps_its_landing_as_the_base() {
+        let mut log = OpLog::new();
+        checkout(&mut log, "t0");
+        land(&mut log, "s0");
+        log.set_ref("ws/a", Some(id("p1")), None);
+        assert_eq!(origin(&log), pair(Some("s0"), None));
+        land(&mut log, "p1");
+        assert_eq!(origin(&log), pair(Some("p1"), None));
+    }
+
     #[test]
     fn work_on_pushed_content_did_not_hold_the_landing_before_it() {
         let mut log = OpLog::new();

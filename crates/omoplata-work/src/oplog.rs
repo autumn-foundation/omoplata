@@ -154,6 +154,11 @@ pub enum OpKind {
         from: Option<CommitId>,
         /// The tip after the switch (the checkout target).
         to: CommitId,
+        /// Whether the workspace carries on with the change in a directory that
+        /// already held `to`, instead of starting it over from a checkout. The
+        /// change then keeps the base it diffs from (ADR-0034).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resumed: bool,
     },
     /// Resolve one carried conflict value (§5.4) into a new commit (issue #33,
     /// ADR-0011).
@@ -242,6 +247,7 @@ impl OpKind {
                 change,
                 from,
                 to,
+                ..
             } => {
                 let from = from
                     .as_ref()
@@ -358,9 +364,32 @@ pub struct ChangeStart {
     /// checkpoint keeps only those live at its horizon, which no undo crosses.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub landings: BTreeMap<String, BTreeSet<CommitId>>,
+    /// The change's other landings since it was last started over. It diffs from
+    /// them too, but its working copy may never have held all of them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub earlier: BTreeMap<String, BTreeSet<CommitId>>,
 }
 
 impl ChangeStart {
+    /// The working copy is not, or not known to be, the one that made the
+    /// landings so far. The change still diffs from them.
+    fn leave_working_copy(&mut self, held: Option<CommitId>) {
+        self.held = held;
+        for (name, tips) in std::mem::take(&mut self.landings) {
+            self.earlier.entry(name).or_default().extend(tips);
+        }
+    }
+
+    /// Whether the change diffs from `tip` once that is its landing at
+    /// `landed_ref`: it does unless the change was started over since.
+    #[must_use]
+    pub fn builds_on(&self, landed_ref: &str, tip: &CommitId) -> bool {
+        let earlier = self.earlier.get(landed_ref);
+        !self.restarted
+            || self.has_landed(landed_ref, tip)
+            || earlier.is_some_and(|tips| tips.contains(tip))
+    }
+
     /// Whether this working copy landed `tip` at `landed_ref`.
     #[must_use]
     pub fn has_landed(&self, landed_ref: &str, tip: &CommitId) -> bool {
@@ -725,10 +754,12 @@ impl OpLog {
             if let Some(held) = start.held.take() {
                 first.insert(change.clone(), held);
             }
-            start.landings.retain(|name, tips| {
-                tips.retain(|tip| refs.get(name) == Some(tip));
-                !tips.is_empty()
-            });
+            for landings in [&mut start.landings, &mut start.earlier] {
+                landings.retain(|name, tips| {
+                    tips.retain(|tip| refs.get(name) == Some(tip));
+                    !tips.is_empty()
+                });
+            }
             if start != ChangeStart::default() {
                 kept_starts.insert(change, start);
             }
@@ -916,11 +947,22 @@ impl OpLog {
 /// Update `starts` with what `op` says about the change whose ref it moves.
 fn record_start(starts: &mut BTreeMap<String, (u64, ChangeStart)>, op: &Operation) {
     match &op.kind {
+        OpKind::Switch {
+            change,
+            to,
+            resumed: true,
+            ..
+        } => {
+            let (_, start) = starts
+                .entry(change.to_string())
+                .or_insert_with(|| (op.seq, ChangeStart::default()));
+            start.leave_working_copy(Some(to.clone()));
+        }
         OpKind::Switch { change, to, .. } => {
             let start = ChangeStart {
                 restarted: true,
                 held: Some(to.clone()),
-                landings: BTreeMap::new(),
+                ..ChangeStart::default()
             };
             starts.insert(change.to_string(), (op.seq, start));
         }
@@ -936,13 +978,15 @@ fn record_start(starts: &mut BTreeMap<String, (u64, ChangeStart)>, op: &Operatio
                 let of_queue = landed.split_once('/').map(|(_, change)| change);
                 for change in of_queue.into_iter().chain([landed]) {
                     if let (Some((_, start)), Some(tip)) = (starts.get_mut(change), new) {
-                        if start.held.is_some() {
-                            start
-                                .landings
-                                .entry(name.clone())
-                                .or_default()
-                                .insert(tip.clone());
-                        }
+                        let landings = if start.held.is_some() {
+                            &mut start.landings
+                        } else {
+                            &mut start.earlier
+                        };
+                        landings
+                            .entry(name.clone())
+                            .or_default()
+                            .insert(tip.clone());
                     }
                 }
             }
@@ -956,8 +1000,7 @@ fn record_start(starts: &mut BTreeMap<String, (u64, ChangeStart)>, op: &Operatio
 /// `change` got content that did not come from its working copy.
 fn forget_held(starts: &mut BTreeMap<String, (u64, ChangeStart)>, change: &str) {
     if let Some((_, start)) = starts.get_mut(change) {
-        start.held = None;
-        start.landings.clear();
+        start.leave_working_copy(None);
     }
 }
 

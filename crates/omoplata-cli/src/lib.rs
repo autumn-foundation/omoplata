@@ -1454,6 +1454,17 @@ fn cmd_workspace_add(
     let working_dir = path
         .canonicalize()
         .with_context(|| format!("resolving workspace directory {}", path.display()))?;
+    // Read a directory that is already filled before registering it too, for the
+    // same reason.
+    let found = if start.is_none() {
+        let mut unsaved = WorkspaceRegistry::new();
+        let change = &unsaved.add(name.clone(), working_dir.clone())?.change;
+        let refs = OpLog::load(oplog_path(&repo))?.refs_now();
+        let tip = refs.get(change.as_str());
+        Some(omoplata_work::snapshot_workspace(&repo, &working_dir, tip)?)
+    } else {
+        None
+    };
     let change = WorkspaceRegistry::mutate_locked(&repo, |reg| {
         let ws = reg.add(name.clone(), working_dir.clone())?;
         Ok(ws.change.clone())
@@ -1468,6 +1479,7 @@ fn cmd_workspace_add(
         start
             .as_ref()
             .map(|(target, tip, _)| (target.as_str(), tip)),
+        found.map(|tree| CommitId::new(tree.to_string())),
     )?;
     if let Some((target, ..)) = start {
         println!(
@@ -1484,31 +1496,38 @@ fn cmd_workspace_add(
 }
 
 /// Record what new workspace `name` starts `change` from: `(target, tip)`, or
-/// nothing.
+/// the tree `found` in its directory.
 ///
 /// A change that was worked on before is started over. The change id comes from
 /// the workspace's name, so a removed workspace's name used again continues its
 /// change. Without this record, everything the old directory held would look
 /// deleted from the new one (ADR-0034).
+///
+/// A directory that already has files may be the old one, behind the queue by
+/// now. Its change keeps its base, or stale files would look like edits that
+/// revert other work. Only what the change held is read anew.
 fn record_workspace_start(
     repo: &Repository,
     name: &str,
     change: &ChangeId,
     start: Option<(&str, &CommitId)>,
+    found: Option<CommitId>,
 ) -> anyhow::Result<()> {
     let empty = CommitId::new(build_tree(repo, &TreeFiles::new())?.to_string());
     let message = start.map_or_else(
-        || format!("start workspace {name} empty"),
+        || format!("start workspace {name} from its directory"),
         |(target, _)| format!("start workspace {name} from {target}"),
     );
     OpLog::mutate_locked(repo, |log| {
         let from = log.refs_now().get(change.as_str()).cloned();
         let kind = if from.is_some() || log.start_of(change.as_str()).is_some() {
+            let found = found.filter(|tree| *tree != empty);
             OpKind::Switch {
                 workspace: name.to_owned(),
                 change: change.clone(),
                 from,
-                to: start.map_or(empty, |(_, tip)| tip.clone()),
+                resumed: found.is_some(),
+                to: found.unwrap_or_else(|| start.map_or(empty, |(_, tip)| tip.clone())),
             }
         } else if let Some((_, tip)) = start {
             OpKind::Commit {
