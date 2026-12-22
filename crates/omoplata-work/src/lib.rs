@@ -45,6 +45,7 @@
 
 mod autorebase;
 mod error;
+mod file_kind;
 mod gc;
 mod keyring;
 mod landed_ref;
@@ -87,7 +88,10 @@ pub use relanding::{change_base, trivial_merge, trivial_three_way, ChangeBase, T
 pub use remote::{copy_closure, Remote, RemoteRegistry};
 pub use revset::{eval, parse, query, MapContext, RevExpr, RevsetContext};
 pub use stack::{absorb, Stack};
-pub use tree_files::{build, flatten, read_term, read_terms, term_object, write_terms, TreeFile};
+pub use tree_files::{
+    build_tree, flatten_tree, flatten_values, read_term, read_terms, term_object, TreeFile,
+    TreeFiles,
+};
 pub use workspace::{
     auto_snapshot, is_dirty, materialize, snapshot, snapshot_onto, Workspace, WorkspaceRegistry,
 };

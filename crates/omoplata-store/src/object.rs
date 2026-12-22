@@ -185,35 +185,89 @@ impl Blob {
     }
 }
 
-/// What a tree entry points at.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a tree entry is: a subtree, or one of the file kinds (ADR-0031).
+///
+/// The kind is the first word of the entry's line in a serialized [`Tree`].
+/// [`Blob`](Self::Blob) and [`Tree`](Self::Tree) are the original two kinds and
+/// keep their original words, so a tree that uses only those has the same bytes
+/// and the same id it had before the others existed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EntryKind {
-    /// Points at a [`Blob`].
+    /// A regular, non-executable file. Points at a [`Blob`].
     Blob,
-    /// Points at a [`Tree`].
+    /// An executable file. Points at a [`Blob`].
+    Executable,
+    /// A symbolic link. Points at a [`Blob`] holding the raw link target, with
+    /// no trailing newline (as git stores it).
+    Symlink,
+    /// A directory. Points at a [`Tree`].
     Tree,
-    /// Points at a [`Object::Conflict`]: the path is a file with unresolved
-    /// conflicts. The entry says so, so finding conflicts never reads content.
+    /// A regular file with unresolved conflicts (ADR-0032). Points at an
+    /// [`Object::Conflict`]. The entry says so, so finding conflicts never
+    /// reads content.
     Conflict,
+    /// An executable file with unresolved conflicts. Points at an
+    /// [`Object::Conflict`].
+    ConflictExecutable,
 }
 
 impl EntryKind {
-    /// The word that names this kind in a serialized tree.
+    /// Every kind, for exhaustive checks.
+    pub const ALL: [Self; 6] = [
+        Self::Blob,
+        Self::Executable,
+        Self::Symlink,
+        Self::Tree,
+        Self::Conflict,
+        Self::ConflictExecutable,
+    ];
+
+    /// The word that names this kind in a serialized tree and in `omo cat`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            EntryKind::Blob => "blob",
-            EntryKind::Tree => "tree",
-            EntryKind::Conflict => "conflict",
+            Self::Blob => "blob",
+            Self::Executable => "exec",
+            Self::Symlink => "symlink",
+            Self::Tree => "tree",
+            Self::Conflict => "conflict",
+            Self::ConflictExecutable => "conflict-exec",
         }
     }
 
     fn parse(s: &str) -> Option<Self> {
-        match s {
-            "blob" => Some(EntryKind::Blob),
-            "tree" => Some(EntryKind::Tree),
-            "conflict" => Some(EntryKind::Conflict),
-            _ => None,
+        Self::ALL.into_iter().find(|kind| kind.as_str() == s)
+    }
+
+    /// Whether this is a file with content of its own (executable or not,
+    /// conflicted or not), as opposed to a symlink or a directory.
+    #[must_use]
+    pub const fn is_regular_file(self) -> bool {
+        !matches!(self, Self::Symlink | Self::Tree)
+    }
+
+    /// Whether this is an executable file.
+    #[must_use]
+    pub const fn is_executable(self) -> bool {
+        matches!(self, Self::Executable | Self::ConflictExecutable)
+    }
+
+    /// Whether the entry points at an [`Object::Conflict`].
+    #[must_use]
+    pub const fn is_conflicted(self) -> bool {
+        matches!(self, Self::Conflict | Self::ConflictExecutable)
+    }
+
+    /// The same file with or without conflicts. A symlink or a directory never
+    /// has any, so it stays what it is.
+    #[must_use]
+    pub const fn with_conflicts(self, conflicted: bool) -> Self {
+        match (self, conflicted) {
+            (Self::Blob | Self::Conflict, true) => Self::Conflict,
+            (Self::Blob | Self::Conflict, false) => Self::Blob,
+            (Self::Executable | Self::ConflictExecutable, true) => Self::ConflictExecutable,
+            (Self::Executable | Self::ConflictExecutable, false) => Self::Executable,
+            (Self::Symlink | Self::Tree, _) => self,
         }
     }
 }
@@ -223,7 +277,7 @@ impl EntryKind {
 pub struct TreeEntry {
     /// Entry name (a single path component).
     pub name: String,
-    /// What the entry points at.
+    /// What the entry is.
     pub kind: EntryKind,
     /// Content address of the referenced object.
     pub id: ObjectId,
@@ -418,7 +472,9 @@ fn parse_tree(payload: &[u8]) -> Result<Tree, ObjectError> {
         let name = parts
             .next()
             .ok_or(ObjectError::Corrupt("tree entry: no name"))?;
-        let kind = EntryKind::parse(kind_s).ok_or(ObjectError::Corrupt("tree entry: bad kind"))?;
+        let kind = EntryKind::parse(kind_s).ok_or(ObjectError::Corrupt(
+            "tree entry: unknown kind (written by a newer omo?)",
+        ))?;
         let id: ObjectId = id_s
             .parse()
             .map_err(|_| ObjectError::Corrupt("tree entry: bad id"))?;
@@ -552,6 +608,52 @@ mod tests {
         } else {
             panic!("expected tree");
         }
+    }
+
+    /// Trees written before ADR-0031 must keep their bytes and ids.
+    #[test]
+    fn plain_trees_keep_their_original_encoding() {
+        let id = sample_id(1);
+        let mut t = Tree::new();
+        t.insert("a file", EntryKind::Blob, id.clone()).unwrap();
+        t.insert("dir", EntryKind::Tree, id.clone()).unwrap();
+        let payload = format!("blob {id} a file\ntree {id} dir\n");
+        let expected = format!("tree {}\0{payload}", payload.len());
+        assert_eq!(Object::Tree(t).serialize(), expected.as_bytes());
+    }
+
+    #[test]
+    fn every_kind_round_trips_and_changes_the_tree_id() {
+        let mut ids = std::collections::BTreeSet::new();
+        for kind in EntryKind::ALL {
+            let mut t = Tree::new();
+            t.insert("x", kind, sample_id(1)).unwrap();
+            let obj = Object::Tree(t);
+            assert_eq!(Object::deserialize(&obj.serialize()).unwrap(), obj);
+            ids.insert(obj.id().to_string());
+        }
+        assert_eq!(ids.len(), EntryKind::ALL.len());
+    }
+
+    #[test]
+    fn conflicts_and_the_executable_bit_are_independent() {
+        for kind in EntryKind::ALL {
+            for conflicted in [false, true] {
+                let now = kind.with_conflicts(conflicted);
+                assert_eq!(now.is_executable(), kind.is_executable());
+                assert_eq!(now.is_regular_file(), kind.is_regular_file());
+                assert_eq!(now.is_conflicted(), conflicted && kind.is_regular_file());
+                assert_eq!(now.with_conflicts(kind.is_conflicted()), kind);
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_kind_is_refused() {
+        let payload = format!("gitlink {} x\n", sample_id(1));
+        let bytes = format!("tree {}\0{payload}", payload.len());
+        let err = Object::deserialize(bytes.as_bytes()).unwrap_err();
+        assert!(err.to_string().contains("unknown kind"), "{err}");
     }
 
     #[test]

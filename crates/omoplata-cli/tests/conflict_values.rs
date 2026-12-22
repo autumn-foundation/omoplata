@@ -397,3 +397,38 @@ fn a_conflict_survives_a_trip_through_git() {
     assert!(repo.read("merged", "lib.rs").contains("    3\n"));
     repo.run(&["git", "bridge", gp]).success();
 }
+
+#[cfg(unix)]
+#[test]
+fn a_conflicted_script_stays_executable_until_and_after_it_is_resolved() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let executable = |path: &Path| {
+        let mode = std::fs::metadata(path).unwrap().permissions().mode();
+        mode & 0o100 != 0
+    };
+    let r = Repo::new();
+    let base = r.wc("base");
+    std::fs::create_dir_all(&base).unwrap();
+    r.write("base", "run.sh", "echo hi\n");
+    let mode = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(base.join("run.sh"), mode).unwrap();
+    r.submit("base", &[]);
+    r.land("base", "trunk").success();
+    r.checkout("one", "trunk");
+    r.checkout("two", "trunk");
+    for (name, text) in [("one", "echo hello\n"), ("two", "echo hey\n")] {
+        r.write(name, "run.sh", text);
+        r.submit_change(name);
+        r.land(name, "trunk").success();
+    }
+    assert_eq!(r.carried("trunk").len(), 1);
+    r.checkout("see", "trunk");
+    assert!(executable(&r.wc("see").join("run.sh")));
+    assert!(r.read("see", "run.sh").contains("<<<<<<< "));
+
+    r.run(&["resolve", "apply", "run.sh", "--take", "mine"])
+        .success();
+    r.checkout("after", "trunk");
+    assert_eq!(r.read("after", "run.sh"), "echo hey\n");
+    assert!(executable(&r.wc("after").join("run.sh")));
+}

@@ -65,7 +65,9 @@ use omoplata_store::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::WorkError;
+use crate::file_kind::{refuse_symlink_at, write_file, KindReader, PROBE_PREFIX};
 use crate::oplog::{OpKind, OpLog};
+use crate::tree_files::{flatten_tree, read_term, term_object};
 
 /// Control-directory names that a snapshot never descends into and a checkout
 /// never removes: the omoplata store and any colocated git directory.
@@ -272,43 +274,58 @@ impl WorkspaceRegistry {
 /// directory-iteration order — the same working-copy content always yields the
 /// same commit id (content-addressed determinism).
 ///
-/// Symbolic links and other non-file, non-directory entries are skipped (v1 has
-/// no symlink object kind).
+/// Executable files and symlinks are recorded as such ([`EntryKind`], ADR-0031);
+/// a symlink is never followed. Sockets, devices and other special files are
+/// skipped.
+///
+/// Every file is taken as plain content. Use [`snapshot_onto`] for a working copy
+/// that has a previous tree, which may hold checked-out conflicts.
 ///
 /// # Errors
 ///
 /// [`WorkError::Io`] if the directory cannot be read or a file cannot be read,
 /// or [`WorkError::Store`] if an object cannot be written.
-///
-/// Every file is taken as plain content. For a working copy that may hold
-/// checked-out conflicts, use [`snapshot_onto`].
 pub fn snapshot(repo: &Repository, dir: &Path) -> Result<ObjectId, WorkError> {
-    snapshot_with(repo, dir, &PriorConflicts::default())
+    snapshot_onto(repo, dir, None)
 }
 
-/// [`snapshot`] a working copy that was checked out from (or last recorded as)
-/// `prior`, so conflicts `prior` carries stay conflicts.
+/// [`snapshot`] a working copy that was checked out from the tree `previous`.
 ///
-/// A checkout writes a conflict as a marker block. Only a file `prior` says is
-/// conflicted has its markers read back ([`FileTerm::reread`]); in every other
-/// file they are text. A conflicted file moved without edits is recognized at
-/// its new path by its content.
+/// A checkout writes a conflict as a marker block. Only a file `previous` says
+/// is conflicted has its markers read back ([`FileTerm::reread`]); in every
+/// other file they are text. A conflicted file moved without edits is
+/// recognized at its new path by its content.
+///
+/// Where the filesystem cannot represent an executable bit or a symlink (as on
+/// Windows), a file keeps the kind it has in `previous`, so a snapshot there
+/// does not strip kinds from files nobody touched.
 ///
 /// # Errors
 ///
-/// As [`snapshot`], plus [`WorkError::HalfResolved`] for a conflicted file
-/// whose markers no longer form blocks. Recording it as plain text would
-/// silently turn the conflict into content.
+/// As [`snapshot`], plus [`WorkError::Store`] if `previous` cannot be read, and
+/// [`WorkError::HalfResolved`] for a conflicted file whose markers no longer
+/// form blocks. Recording that one as plain text would silently turn the
+/// conflict into content.
 pub fn snapshot_onto(
     repo: &Repository,
     dir: &Path,
-    prior: Option<&ObjectId>,
+    previous: Option<&ObjectId>,
 ) -> Result<ObjectId, WorkError> {
-    let prior = match prior {
-        Some(tree) => PriorConflicts::load(repo, tree)?,
-        None => PriorConflicts::default(),
+    // Every blob and tree of the snapshot goes into one pack, published (and
+    // made durable) at once when the batch commits (ADR-0024).
+    let mut batch = repo.batch();
+    let scan = Scan {
+        repo,
+        kinds: KindReader::new(dir),
+        conflicts: match previous {
+            Some(tree) => PriorConflicts::load(repo, tree)?,
+            None => PriorConflicts::default(),
+        },
     };
-    snapshot_with(repo, dir, &prior)
+    let tree = scan.tree(&mut batch, dir, "", previous)?;
+    let id = batch.write(&Object::Tree(tree))?;
+    batch.commit()?;
+    Ok(id)
 }
 
 /// The conflicted files of the tree a working copy came from.
@@ -322,11 +339,11 @@ struct PriorConflicts {
 impl PriorConflicts {
     fn load(repo: &Repository, tree: &ObjectId) -> Result<Self, WorkError> {
         let mut out = Self::default();
-        for (path, file) in crate::tree_files::flatten(repo, tree)? {
-            if file.kind != EntryKind::Conflict {
+        for (path, file) in flatten_tree(repo, tree)? {
+            if !file.kind.is_conflicted() {
                 continue;
             }
-            if let Some(term) = crate::tree_files::read_term(repo, &file)? {
+            if let Some(term) = read_term(repo, &file)? {
                 out.by_rendering
                     .insert(term.render().into_bytes(), term.clone());
                 out.by_path.insert(path, term);
@@ -335,86 +352,94 @@ impl PriorConflicts {
         Ok(out)
     }
 
-    /// The object to store for a file found at `path` holding `bytes`.
-    fn object_for(&self, path: &str, bytes: Vec<u8>) -> Result<(EntryKind, Object), WorkError> {
-        if let Some(term) = self.by_rendering.get(&bytes) {
-            return Ok((EntryKind::Conflict, Object::Conflict(term.clone())));
-        }
-        if let Some(term) = self.by_path.get(path) {
-            if let Ok(text) = std::str::from_utf8(&bytes) {
+    /// The entry and object to store for a file of `kind` found at `path`
+    /// holding `bytes`.
+    fn object_for(
+        &self,
+        path: &str,
+        kind: EntryKind,
+        bytes: Vec<u8>,
+    ) -> Result<(EntryKind, Object), WorkError> {
+        if kind.is_regular_file() {
+            if let Some(term) = self.by_rendering.get(&bytes) {
+                return Ok(term_object(kind, term.clone()));
+            }
+            if let (Some(term), Ok(text)) = (self.by_path.get(path), std::str::from_utf8(&bytes)) {
                 let term = term.reread(text).map_err(|_| WorkError::HalfResolved {
                     path: path.to_owned(),
                 })?;
-                return Ok(crate::tree_files::term_object(term));
+                return Ok(term_object(kind, term));
             }
         }
-        Ok((EntryKind::Blob, Object::Blob(Blob::new(bytes))))
+        Ok((kind, Object::Blob(Blob::new(bytes))))
     }
 }
 
-fn snapshot_with(
-    repo: &Repository,
-    dir: &Path,
-    prior: &PriorConflicts,
-) -> Result<ObjectId, WorkError> {
-    // Every blob and tree of the snapshot goes into one pack, published (and
-    // made durable) at once when the batch commits (ADR-0024).
-    let mut batch = repo.batch();
-    let tree = snapshot_tree(&mut batch, dir, "", prior)?;
-    let id = batch.write(&Object::Tree(tree))?;
-    batch.commit()?;
-    Ok(id)
+/// One walk over a working directory.
+struct Scan<'a> {
+    repo: &'a Repository,
+    kinds: KindReader,
+    conflicts: PriorConflicts,
 }
 
-/// Build (but do not persist as the root) the [`Tree`] for one directory level,
-/// staging all contained blobs and subtrees in `batch`.
-fn snapshot_tree(
-    batch: &mut ObjectBatch<'_>,
-    dir: &Path,
-    prefix: &str,
-    prior: &PriorConflicts,
-) -> Result<Tree, WorkError> {
-    let mut tree = Tree::new();
-    let entries = std::fs::read_dir(dir).map_err(|source| WorkError::Io {
-        path: dir.to_path_buf(),
-        source,
-    })?;
-    for entry in entries {
-        let entry = entry.map_err(|source| WorkError::Io {
+impl Scan<'_> {
+    /// Build (but do not persist as the root) the [`Tree`] for one directory
+    /// level, staging all contained blobs and subtrees in `batch`. `prefix` is
+    /// the directory's path in the snapshot, empty or ending in `/`, and
+    /// `previous` the tree it was checked out from, if any.
+    fn tree(
+        &self,
+        batch: &mut ObjectBatch<'_>,
+        dir: &Path,
+        prefix: &str,
+        previous: Option<&ObjectId>,
+    ) -> Result<Tree, WorkError> {
+        let previous = match previous.map(|id| self.repo.read_object(id)).transpose()? {
+            Some(Object::Tree(tree)) => tree,
+            _ => Tree::new(),
+        };
+        let mut tree = Tree::new();
+        let entries = std::fs::read_dir(dir).map_err(|source| WorkError::Io {
             path: dir.to_path_buf(),
             source,
         })?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            // Non-UTF-8 names have no representable tree-entry name; skip them.
-            continue;
-        };
-        if CONTROL_NAMES.contains(&name) {
-            continue;
-        }
-        let path = entry.path();
-        let file_type = entry.file_type().map_err(|source| WorkError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        if file_type.is_dir() {
-            let subtree = snapshot_tree(batch, &path, &format!("{prefix}{name}/"), prior)?;
-            let id = batch.write(&Object::Tree(subtree))?;
-            tree.insert(name, EntryKind::Tree, id)
-                .map_err(|e| WorkError::Content(format!("invalid entry name {name:?}: {e}")))?;
-        } else if file_type.is_file() {
-            let bytes = std::fs::read(&path).map_err(|source| WorkError::Io {
+        for entry in entries {
+            let entry = entry.map_err(|source| WorkError::Io {
+                path: dir.to_path_buf(),
+                source,
+            })?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                // Non-UTF-8 names have no representable tree-entry name; skip them.
+                continue;
+            };
+            if CONTROL_NAMES.contains(&name) || name.starts_with(PROBE_PREFIX) {
+                continue;
+            }
+            let path = entry.path();
+            let file_type = entry.file_type().map_err(|source| WorkError::Io {
                 path: path.clone(),
                 source,
             })?;
-            let (kind, object) = prior.object_for(&format!("{prefix}{name}"), bytes)?;
-            let id = batch.write(&object)?;
+            let before = previous.get(name);
+            let (kind, id) = if file_type.is_dir() {
+                let before = before.filter(|e| e.kind == EntryKind::Tree).map(|e| &e.id);
+                let subtree = self.tree(batch, &path, &format!("{prefix}{name}/"), before)?;
+                (EntryKind::Tree, batch.write(&Object::Tree(subtree))?)
+            } else {
+                let before = before.map(|e| e.kind.with_conflicts(false));
+                let Some((kind, bytes)) = self.kinds.read(&path, file_type, before)? else {
+                    continue; // a socket or device: nothing to record
+                };
+                let path = format!("{prefix}{name}");
+                let (kind, object) = self.conflicts.object_for(&path, kind, bytes)?;
+                (kind, batch.write(&object)?)
+            };
             tree.insert(name, kind, id)
                 .map_err(|e| WorkError::Content(format!("invalid entry name {name:?}: {e}")))?;
         }
-        // else: symlink/device/etc. — skipped (no object kind in v1).
+        Ok(tree)
     }
-    Ok(tree)
 }
 
 /// **Materialize** (checkout) a snapshot tree into a working directory: remove
@@ -427,11 +452,14 @@ fn snapshot_tree(
 /// checkout, not a merge). `tree` is the [`ObjectId`] of a stored [`Tree`]
 /// object.
 ///
+/// Executable files get their executable bit and symlinks are created as
+/// symlinks (as text files holding the target where the platform has none).
+///
 /// # Errors
 ///
 /// [`WorkError::Store`] if the tree or a referenced object cannot be read,
-/// [`WorkError::Content`] if `tree` is not a tree object, or [`WorkError::Io`]
-/// on any filesystem failure.
+/// [`WorkError::Content`] if `tree` is not a tree object or holds an entry named
+/// like a control directory, or [`WorkError::Io`] on any filesystem failure.
 pub fn materialize(repo: &Repository, tree: &ObjectId, dir: &Path) -> Result<(), WorkError> {
     remove_working_content(dir)?;
     write_tree_into(repo, tree, dir)
@@ -466,11 +494,26 @@ fn remove_working_content(dir: &Path) -> Result<(), WorkError> {
         let result = if file_type.is_dir() {
             std::fs::remove_dir_all(&path)
         } else {
-            std::fs::remove_file(&path)
+            // Windows removes a link to a directory as a directory.
+            std::fs::remove_file(&path).or_else(|e| {
+                if cfg!(windows) && file_type.is_symlink() {
+                    std::fs::remove_dir(&path)
+                } else {
+                    Err(e)
+                }
+            })
         };
         result.map_err(|source| WorkError::Io { path, source })?;
     }
     Ok(())
+}
+
+/// Whether `name` could name a control directory on some filesystem: compared
+/// without case (macOS, Windows) and without trailing dots and spaces, which
+/// Windows drops.
+fn is_control_name(name: &str) -> bool {
+    let name = name.trim_end_matches(['.', ' ']);
+    CONTROL_NAMES.iter().any(|c| c.eq_ignore_ascii_case(name))
 }
 
 /// Write the [`Tree`] identified by `tree` into `dir`, creating files and
@@ -485,35 +528,39 @@ fn write_tree_into(repo: &Repository, tree: &ObjectId, dir: &Path) -> Result<(),
         source,
     })?;
     for entry in tree.entries() {
+        // A tree that came from elsewhere must not plant files where git or omo
+        // would trust them: an executable `.git/hooks/post-commit` would run.
+        if is_control_name(&entry.name) {
+            return Err(WorkError::Content(format!(
+                "refusing to check out {:?}: that name is reserved",
+                entry.name
+            )));
+        }
         let path = dir.join(&entry.name);
         match entry.kind {
-            EntryKind::Blob => {
+            EntryKind::Blob | EntryKind::Executable | EntryKind::Symlink => {
                 let object = repo.read_object(&entry.id)?;
                 let Object::Blob(blob) = object else {
                     return Err(WorkError::Content(format!(
-                        "entry {} claims blob but stored object is a tree",
-                        entry.name
+                        "entry {} claims {} but stored object is not a blob",
+                        entry.name,
+                        entry.kind.as_str()
                     )));
                 };
-                std::fs::write(&path, blob.bytes()).map_err(|source| WorkError::Io {
-                    path: path.clone(),
-                    source,
-                })?;
+                write_file(&path, entry.kind, blob.bytes())?;
             }
             EntryKind::Tree => {
+                refuse_symlink_at(&path)?;
                 write_tree_into(repo, &entry.id, &path)?;
             }
-            EntryKind::Conflict => {
+            EntryKind::Conflict | EntryKind::ConflictExecutable => {
                 let Object::Conflict(term) = repo.read_object(&entry.id)? else {
                     return Err(WorkError::Content(format!(
                         "entry {} claims a conflict but stored object is not one",
                         entry.name
                     )));
                 };
-                std::fs::write(&path, term.render()).map_err(|source| WorkError::Io {
-                    path: path.clone(),
-                    source,
-                })?;
+                write_file(&path, entry.kind, term.render().as_bytes())?;
             }
         }
     }
@@ -537,7 +584,7 @@ pub fn is_dirty(
     dir: &Path,
     expected: Option<&CommitId>,
 ) -> Result<(bool, CommitId), WorkError> {
-    let current = CommitId::new(snapshot_onto(repo, dir, tree_id(expected).as_ref())?.to_string());
+    let current = CommitId::new(snapshot_onto(repo, dir, tree_of(expected).as_ref())?.to_string());
     let expected = match expected {
         Some(tip) => tip.clone(),
         None => {
@@ -549,8 +596,8 @@ pub fn is_dirty(
     Ok((current != expected, current))
 }
 
-/// The tree a commit names, if it names one.
-fn tree_id(commit: Option<&CommitId>) -> Option<ObjectId> {
+/// The tree a commit id names (in omoplata a commit is its snapshot tree).
+fn tree_of(commit: Option<&CommitId>) -> Option<ObjectId> {
     commit.and_then(|c| c.as_str().parse().ok())
 }
 
@@ -614,7 +661,7 @@ mod tests {
         let mut files = std::collections::BTreeMap::new();
         files.insert(path.to_owned(), term);
         files.insert("fixture.md".to_owned(), FileTerm::from_text(MARKED));
-        crate::write_terms(repo, &files).unwrap()
+        crate::tree_files::write_terms(repo, &files).unwrap()
     }
 
     const MARKED: &str = "top\n<<<<<<< left\nx\n=======\ny\n>>>>>>> right\n";
@@ -736,6 +783,86 @@ mod tests {
         materialize(&repo, &first, &wc).unwrap();
         assert!(wc.join("first.txt").exists());
         assert!(!wc.join("second.txt").exists());
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path).unwrap().permissions().mode()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executables_and_symlinks_round_trip() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        let src = dir.path().join("src");
+        write(&src, "bin/run.sh", "#!/bin/sh\n");
+        write(&src, "plain.txt", "p");
+        std::fs::set_permissions(
+            src.join("bin/run.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        symlink("plain.txt", src.join("link")).unwrap();
+        symlink("no/such/file", src.join("dangling")).unwrap();
+        symlink("bin", src.join("dirlink")).unwrap();
+        let id = snapshot(&repo, &src).unwrap();
+
+        let dst = dir.path().join("dst");
+        materialize(&repo, &id, &dst).unwrap();
+        assert_ne!(mode_of(&dst.join("bin/run.sh")) & 0o100, 0);
+        assert_eq!(mode_of(&dst.join("plain.txt")) & 0o111, 0);
+        for (link, target) in [
+            ("link", "plain.txt"),
+            ("dangling", "no/such/file"),
+            ("dirlink", "bin"),
+        ] {
+            assert_eq!(
+                std::fs::read_link(dst.join(link)).unwrap(),
+                Path::new(target)
+            );
+        }
+        assert_eq!(snapshot(&repo, &dst).unwrap(), id);
+
+        // chmod and retargeting a link are changes like any other.
+        let tip = CommitId::new(id.to_string());
+        std::fs::set_permissions(
+            dst.join("plain.txt"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        assert!(is_dirty(&repo, &dst, Some(&tip)).unwrap().0);
+        materialize(&repo, &id, &dst).unwrap();
+        assert!(!is_dirty(&repo, &dst, Some(&tip)).unwrap().0);
+        std::fs::remove_file(dst.join("link")).unwrap();
+        symlink("elsewhere", dst.join("link")).unwrap();
+        assert!(is_dirty(&repo, &dst, Some(&tip)).unwrap().0);
+        // A checkout over a symlinked directory removes the link, not its target.
+        materialize(&repo, &id, &src).unwrap();
+        assert!(src.join("bin/run.sh").is_file());
+    }
+
+    #[test]
+    fn a_tree_cannot_plant_files_in_a_control_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        let hook = repo.write_blob(b"#!/bin/sh\n".to_vec()).unwrap();
+        for name in [".git", ".GIT", ".git.", ".omoplata"] {
+            let mut inner = Tree::new();
+            inner
+                .insert("post-commit", EntryKind::Executable, hook.clone())
+                .unwrap();
+            let inner = repo.write_object(&Object::Tree(inner)).unwrap();
+            let mut root = Tree::new();
+            root.insert(name, EntryKind::Tree, inner).unwrap();
+            let root = repo.write_object(&Object::Tree(root)).unwrap();
+            let wc = dir.path().join("wc");
+            let err = materialize(&repo, &root, &wc).unwrap_err();
+            assert!(err.to_string().contains("reserved"), "{err}");
+            assert!(!wc.join(name).exists());
+        }
     }
 
     #[test]

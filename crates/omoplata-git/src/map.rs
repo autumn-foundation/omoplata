@@ -154,6 +154,7 @@ impl GitMap {
     /// Git ids are content addresses and so are omoplata ids, so one git oid
     /// can only ever correspond to one omoplata id. An insert that disagrees
     /// with an existing entry is refused rather than silently replacing it.
+    /// ([`record_import`](Self::record_import) has the one exception.)
     ///
     /// # Errors
     /// [`GitError::Decode`] if `git` is already mapped to a different id.
@@ -172,22 +173,35 @@ impl GitMap {
 
     /// Merge every blob, tree and commit of `import` into the map.
     ///
+    /// A blob keeps its id forever. A tree or commit imported before ADR-0031
+    /// maps to an omoplata tree that lost its executable bits and symlinks, so
+    /// importing it again replaces the id.
+    ///
     /// # Errors
-    /// As [`insert`](Self::insert).
+    /// [`GitError::Decode`] if a blob is already mapped to a different id, or an
+    /// oid to a different kind.
     pub fn record_import(&mut self, import: &GitImport) -> Result<(), GitError> {
         for (git, omo) in &import.oid_map {
-            let kind = match import.git_objects.get(git) {
-                Some(crate::object::GitObject::Tree(_)) => MapKind::Tree,
-                _ => MapKind::Blob,
-            };
-            self.insert(*git, kind, omo.clone())?;
+            if let Some(crate::object::GitObject::Tree(_)) = import.git_objects.get(git) {
+                self.replace(*git, MapKind::Tree, omo.clone())?;
+            } else {
+                self.insert(*git, MapKind::Blob, omo.clone())?;
+            }
         }
         for commit in import.commit_dag.keys() {
             if let Some(omo) = import.omo_id_of_commit(*commit) {
-                self.insert(*commit, MapKind::Commit, omo.clone())?;
+                self.replace(*commit, MapKind::Commit, omo.clone())?;
             }
         }
         Ok(())
+    }
+
+    fn replace(&mut self, git: GitOid, kind: MapKind, omo: ObjectId) -> Result<(), GitError> {
+        if self.entries.get(&git).is_some_and(|e| e.kind == kind) {
+            self.entries.insert(git, MapEntry { kind, omo });
+            return Ok(());
+        }
+        self.insert(git, kind, omo)
     }
 
     /// Look up a git oid.

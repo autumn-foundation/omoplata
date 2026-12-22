@@ -34,7 +34,9 @@ hand, or read from an old repository, may not have one.
 ### The stored form
 
 A file with conflicts is an `Object::Conflict`, and its tree entry has the
-kind `conflict`. Each record is one line that starts with a tag:
+kind `conflict`, or `conflict-exec` for an executable file
+([ADR-0031](0031-executable-bits-and-symlinks.md) merges that bit on its own).
+Each record is one line that starts with a tag:
 
 ```text
  fn greeting() -> &'static str {
@@ -51,7 +53,7 @@ kind `conflict`. Each record is one line that starts with a tag:
 A space tags text; `<`, `|`, `=` and `>` are structure. Text can never be read
 as structure because it always follows a space. A file without conflicts is
 always an ordinary blob, so its id does not change, and a tree is free of
-conflicts exactly when it has no `conflict` entry. That is what a strict queue
+conflicts exactly when it has no entry of either kind. That is what a strict queue
 checks.
 
 ### Four boundaries where a value meets text
@@ -124,7 +126,7 @@ One of those tests lands this repository's own source on a strict queue.
 - Typing a marker block into a clean file does not create a conflict. Before,
   a strict queue refused such a file. A leftover marker is now a job for the
   queue's validator, like any other mistake in the text.
-- An older `omo` cannot read a tree that has a `conflict` entry. It can read
+- An older `omo` cannot read a tree that has a conflict entry. It can read
   every tree that has none.
 
 ## Limitations
@@ -136,6 +138,8 @@ One of those tests lands this repository's own source on a strict queue.
   so the inner one stays text inside the outer one's side.
 - `omo conflicts <file>`, `omo merge-file` and `omo rebase` work on loose files
   with no repository behind them, so they still read and write markers.
+- Only text can hold a conflict. A symlink or a binary file changed on both
+  sides still refuses the landing (ADR-0031).
 - `omo autorebase` stores single rendered files, not trees. They never reach a
   queue.
 

@@ -154,6 +154,11 @@ impl LegacyValues {
         Self { keys_by_path }
     }
 
+    /// The paths some record names.
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        self.keys_by_path.keys().map(String::as_str)
+    }
+
     /// Turn the recorded conflicts in `path`'s marker text into values. Every
     /// other file, and all other marker text, is returned as it is.
     #[must_use]

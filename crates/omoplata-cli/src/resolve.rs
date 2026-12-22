@@ -626,13 +626,15 @@ fn cmd_apply(repo: Option<PathBuf>, args: &ApplyArgs) -> anyhow::Result<i32> {
     // 1-2. Read the head and splice the resolution over one value.
     let found = locate(&repo, queue, path)?;
     let (index, value) = select(&found.values, &args.selector, path)?;
-    let mut files = omoplata_work::flatten(&repo, &found.head)?;
+    let mut files = omoplata_work::flatten_tree(&repo, &found.head)?;
     let resolved = resolve_value(&found.files[path], index, &args.resolution, args.allow)
         .with_context(|| format!("resolving {path} value {index}"))?;
-    let (kind, object) = omoplata_work::term_object(resolved);
-    let id = repo.write_object(&object)?;
-    files.insert(path.to_owned(), omoplata_work::TreeFile { kind, id });
-    let tree = omoplata_work::build(&repo, &files)?;
+    if let Some(file) = files.get_mut(path) {
+        let (kind, object) = omoplata_work::term_object(file.kind, resolved);
+        let id = repo.write_object(&object)?;
+        *file = omoplata_work::TreeFile { kind, id };
+    }
+    let tree = omoplata_work::build_tree(&repo, &files)?;
 
     // 3. Record the resolution, refusing if the head moved under us.
     let choice = choice_label(&args.resolution);
