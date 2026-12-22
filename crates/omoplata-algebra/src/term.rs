@@ -278,11 +278,78 @@ impl Open {
 }
 
 impl ConflictTerm {
-    /// Whether both sides are the same as `other`'s. The base is ignored: it
-    /// explains a value, it does not identify it.
+    /// Whether both sides are the same as `other`'s. Bases are ignored at
+    /// every depth: a base explains a value, it does not identify it.
     #[must_use]
     pub fn same_sides(&self, other: &Self) -> bool {
-        self.left == other.left && self.right == other.right
+        same_lines(&self.left, &other.left) && same_lines(&self.right, &other.right)
+    }
+}
+
+/// Whether two runs of lines are the same but for the bases of conflicts.
+#[must_use]
+pub fn same_lines(a: &[FileLine], b: &[FileLine]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|pair| match pair {
+            (FileLine::Text(a), FileLine::Text(b)) => a == b,
+            (FileLine::Conflict(a), FileLine::Conflict(b)) => a.same_sides(b),
+            _ => false,
+        })
+}
+
+/// The conflicts among `lines`, without those nested in them.
+fn conflicts_in(lines: &[FileLine]) -> impl Iterator<Item = &ConflictTerm> {
+    lines.iter().filter_map(|l| match l {
+        FileLine::Conflict(c) => Some(&**c),
+        FileLine::Text(_) => None,
+    })
+}
+
+/// Add `level` and every conflict nested in it to `out`.
+fn add_nested<'a>(level: &[&'a ConflictTerm], out: &mut Vec<&'a ConflictTerm>) {
+    for c in level {
+        out.push(c);
+        for lines in [Some(&c.left), Some(&c.right), c.base.as_ref()] {
+            let inner: Vec<_> = conflicts_in(lines.map_or(&[], Vec::as_slice)).collect();
+            add_nested(&inner, out);
+        }
+    }
+}
+
+/// Give every conflict in `lines` that lacks a base, at any depth, the base of
+/// the conflict it was read back from.
+///
+/// `level` holds the conflicts expected here, in order. A conflict that is not
+/// among them is looked up in `all`, since resolving a conflict to one side
+/// brings the conflicts nested in that side up a level. Failing that, it is an
+/// edited version of the one in its place, if `level` still lines up.
+fn restore_bases(lines: &mut [FileLine], level: &[&ConflictTerm], all: &[&ConflictTerm]) {
+    let aligned = conflicts_in(lines).count() == level.len();
+    let conflicts = lines.iter_mut().filter_map(|l| match l {
+        FileLine::Conflict(c) => Some(c),
+        FileLine::Text(_) => None,
+    });
+    for (i, c) in conflicts.enumerate() {
+        // Two conflicts may have equal sides and different bases, so the one
+        // in the same place comes first.
+        let here = level.get(i).filter(|_| aligned);
+        let source = here
+            .filter(|k| k.same_sides(c))
+            .or_else(|| level.iter().find(|k| k.same_sides(c)))
+            .or_else(|| all.iter().find(|k| k.base.is_some() && k.same_sides(c)))
+            .or(here);
+        let (left, right) = source.map_or_else(Default::default, |k| {
+            (
+                conflicts_in(&k.left).collect::<Vec<_>>(),
+                conflicts_in(&k.right).collect::<Vec<_>>(),
+            )
+        });
+        restore_bases(&mut c.left, &left, all);
+        restore_bases(&mut c.right, &right, all);
+        match &mut c.base {
+            Some(base) => restore_bases(base, &[], all),
+            None => c.base = source.and_then(|k| k.base.clone()),
+        }
     }
 }
 
@@ -311,10 +378,7 @@ impl FileTerm {
     /// The conflicts the file carries, in order. A conflict nested in another's
     /// side is part of that side, not a separate entry.
     pub fn conflicts(&self) -> impl Iterator<Item = &ConflictTerm> {
-        self.lines.iter().filter_map(|l| match l {
-            FileLine::Conflict(c) => Some(&**c),
-            FileLine::Text(_) => None,
-        })
+        conflicts_in(&self.lines)
     }
 
     /// Whether the file carries any conflict.
@@ -398,42 +462,19 @@ impl FileTerm {
                 _ => Lexed::Line(FileLine::Text(l.to_owned())),
             }))?,
         };
-        let same_count = out.conflicts().count() == self.conflicts().count();
-        let before: Vec<&ConflictTerm> = self.conflicts().collect();
-        out.restore_bases(|i, c| {
-            // Two conflicts may have equal sides and different bases, so the
-            // one in the same place comes first.
-            let here = before.get(i).filter(|_| same_count);
-            here.filter(|b| b.same_sides(c))
-                .or_else(|| before.iter().find(|b| b.same_sides(c)))
-                .or(here)
-                .and_then(|b| b.base.clone())
-        });
+        let level: Vec<&ConflictTerm> = self.conflicts().collect();
+        let mut all = Vec::new();
+        add_nested(&level, &mut all);
+        restore_bases(&mut out.lines, &level, &all);
         Ok(out)
     }
 
-    /// Fill in missing bases with `find(index, conflict)`.
-    fn restore_bases(&mut self, find: impl Fn(usize, &ConflictTerm) -> Option<Vec<FileLine>>) {
-        let conflicts = self.lines.iter_mut().filter_map(|l| match l {
-            FileLine::Conflict(c) => Some(c),
-            FileLine::Text(_) => None,
-        });
-        for (i, c) in conflicts.enumerate() {
-            if c.base.is_none() {
-                c.base = find(i, c);
-            }
-        }
-    }
-
-    /// Take the base of every conflict that lacks one from a conflict in
-    /// `known` with the same sides.
+    /// Take the base of every conflict that lacks one, at any depth, from a
+    /// conflict in `known`, or nested in one, with the same sides.
     pub fn adopt_bases(&mut self, known: &[&ConflictTerm]) {
-        self.restore_bases(|_, c| {
-            known
-                .iter()
-                .find(|k| k.base.is_some() && k.same_sides(c))
-                .and_then(|k| k.base.clone())
-        });
+        let mut all = Vec::new();
+        add_nested(known, &mut all);
+        restore_bases(&mut self.lines, &[], &all);
     }
 
     // -- exchange with merge drivers ----------------------------------------
@@ -712,6 +753,58 @@ mod tests {
         }
     }
 
+    /// A conflict whose left side is a conflict with its own base.
+    fn nested() -> (FileLine, FileLine) {
+        let inner = conflict(Some(&["ib"]), &["il"], &["ir"]);
+        let outer = FileLine::Conflict(Box::new(ConflictTerm {
+            base: Some(text(&["ob"])),
+            left: vec![inner.clone()],
+            right: text(&["or"]),
+        }));
+        (inner, outer)
+    }
+
+    #[test]
+    fn reread_keeps_the_bases_of_nested_conflicts() {
+        let (_, outer) = nested();
+        let f = file(vec![vec![outer.clone()], text(&["tail"])]);
+        let back = f.reread(&f.render().replace("tail", "new tail")).unwrap();
+        assert_eq!(back, file(vec![vec![outer.clone()], text(&["new tail"])]));
+        // An edit to the outer conflict leaves the inner one alone.
+        let back = f.reread(&f.render().replace("or", "edited")).unwrap();
+        let (FileLine::Conflict(was), FileLine::Conflict(now)) = (&outer, &back.lines()[0]) else {
+            panic!("the conflict is gone: {back:?}");
+        };
+        assert_eq!((&now.base, &now.left), (&was.base, &was.left));
+    }
+
+    #[test]
+    fn taking_the_side_of_a_nested_conflict_exposes_the_inner_one_whole() {
+        let (inner, outer) = nested();
+        let f = file(vec![vec![outer], text(&["tail"])]);
+        let taken = file(vec![vec![inner], text(&["tail"])]);
+        assert_eq!(f.reread(&taken.render()).unwrap(), taken);
+    }
+
+    #[test]
+    fn adopt_bases_reaches_nested_conflicts() {
+        let (inner, outer) = nested();
+        let f = file(vec![vec![outer]]);
+        let known: Vec<&ConflictTerm> = f.conflicts().collect();
+        let mut back = FileTerm::from_exchange(&f.to_exchange()).unwrap();
+        back.adopt_bases(&known);
+        assert_eq!(back, f);
+        // A carried conflict inside a fresh one is found as well.
+        let fresh = file(vec![vec![FileLine::Conflict(Box::new(ConflictTerm {
+            base: None,
+            left: text(&["new"]),
+            right: vec![inner.clone()],
+        }))]]);
+        let mut back = FileTerm::from_exchange(&fresh.to_exchange()).unwrap();
+        back.adopt_bases(&known);
+        assert_eq!(back, fresh);
+    }
+
     #[test]
     fn reread_keeps_the_base_of_an_edited_conflict() {
         let f = file(vec![vec![
@@ -884,7 +977,7 @@ mod tests {
 
         /// V5: an edit outside a conflict never disturbs it.
         #[test]
-        fn reread_survives_edits_elsewhere(ls in lines(1)) {
+        fn reread_survives_edits_elsewhere(ls in lines(2)) {
             let f = FileTerm::from_lines(ls);
             prop_assume!(f.is_conflicted());
             let back = f.reread(&format!("new first line\n{}", f.render())).unwrap();

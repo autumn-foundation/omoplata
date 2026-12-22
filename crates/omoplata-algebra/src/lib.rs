@@ -63,7 +63,7 @@ pub use rebase::{
     rebase, rebase_merge, rebase_stack, resolve, resolve_all, Rebased, REBASE_MINE, REBASE_ONTO,
     REBASE_SEP,
 };
-pub use term::{ConflictTerm, FileLine, FileTerm, TermError};
+pub use term::{same_lines, ConflictTerm, FileLine, FileTerm, TermError};
 pub use validation::{dynamic_validate, validate_admitted, Validated};
 
 #[cfg(test)]
