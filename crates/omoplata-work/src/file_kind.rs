@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use omoplata_store::EntryKind;
 
 use crate::error::WorkError;
+use crate::workspace::io_at;
 
 /// Prefix of the short-lived file [`KindReader`] creates to test the executable
 /// bit. A scan skips it, so a concurrent one never records it.
@@ -28,13 +29,6 @@ pub(crate) const PROBE_PREFIX: &str = ".omo-mode-probe-";
 /// Whether this platform's checkouts create real symlinks. Where they do not, a
 /// symlink is checked out as a text file holding its target.
 const LINKS_ON_DISK: bool = cfg!(unix);
-
-fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> WorkError + '_ {
-    move |source| WorkError::Io {
-        path: path.to_path_buf(),
-        source,
-    }
-}
 
 /// The kind to record for a regular file on disk.
 ///
@@ -72,8 +66,8 @@ impl KindReader {
         }
     }
 
-    /// The kind and content of the entry at `path`, or `None` for anything that
-    /// is neither a regular file nor a symlink (a socket, a device).
+    /// The kind and content of the regular file or symlink at `path`, which was
+    /// recorded as `previous` before.
     ///
     /// Symlinks are never followed: their content is the link target.
     pub(crate) fn read(
@@ -81,23 +75,20 @@ impl KindReader {
         path: &Path,
         file_type: FileType,
         previous: Option<EntryKind>,
-    ) -> Result<Option<(EntryKind, Vec<u8>)>, WorkError> {
+    ) -> Result<(EntryKind, Vec<u8>), WorkError> {
         if file_type.is_symlink() {
-            let target = std::fs::read_link(path).map_err(io_err(path))?;
-            return Ok(Some((EntryKind::Symlink, target_bytes(&target))));
+            let target = std::fs::read_link(path).map_err(io_at(path))?;
+            return Ok((EntryKind::Symlink, target_bytes(&target)));
         }
-        if !file_type.is_file() {
-            return Ok(None);
-        }
-        let mut file = File::open(path).map_err(io_err(path))?;
-        let shown = shown_executable(&file.metadata().map_err(io_err(path))?);
+        let mut file = File::open(path).map_err(io_at(path))?;
+        let shown = shown_executable(&file.metadata().map_err(io_at(path))?);
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).map_err(io_err(path))?;
+        file.read_to_end(&mut bytes).map_err(io_at(path))?;
         // Only a bit that would change what is recorded needs a trustworthy
         // filesystem, so an unchanged tree is scanned without a probe.
         let was_executable = previous == Some(EntryKind::Executable);
         let shown = shown.filter(|&bit| bit == was_executable || self.is_trusted());
-        Ok(Some((recorded_kind(shown, LINKS_ON_DISK, previous), bytes)))
+        Ok((recorded_kind(shown, LINKS_ON_DISK, previous), bytes))
     }
 
     fn is_trusted(&self) -> bool {
@@ -107,46 +98,31 @@ impl KindReader {
     }
 }
 
-/// Write `bytes` as a file of `kind` at `path`.
-///
-/// # Errors
-/// [`WorkError::Io`] on a filesystem failure, or [`WorkError::Content`] if a
-/// symlink is already at `path` (writing would go through it) or `kind` is a
-/// directory.
-pub(crate) fn write_file(path: &Path, kind: EntryKind, bytes: &[u8]) -> Result<(), WorkError> {
-    refuse_symlink_at(path)?;
-    match kind {
-        EntryKind::Blob => create(path, false, bytes),
-        EntryKind::Executable => create(path, true, bytes),
-        EntryKind::Symlink => create_symlink(bytes, path),
-        EntryKind::Tree => {
-            return Err(WorkError::Content(format!(
-                "{} is a directory, not a file",
-                path.display()
-            )))
-        }
+/// Write `bytes` as a file of `kind` at `path`, where nothing may exist yet: a
+/// write must never go through a symlink that is already there.
+pub(crate) fn write_file(path: &Path, kind: EntryKind, bytes: &[u8]) -> std::io::Result<()> {
+    if kind == EntryKind::Symlink {
+        create_symlink(bytes, path)
+    } else {
+        create(path, kind == EntryKind::Executable, bytes)
     }
-    .map_err(io_err(path))
 }
 
-/// Refuse to write at `path` if a symlink is there.
-///
-/// A checkout starts from an empty directory and a tree's names are unique, so
-/// this only happens when a case-insensitive filesystem folds two names
-/// together. Following the link would write outside the working directory.
-pub(crate) fn refuse_symlink_at(path: &Path) -> Result<(), WorkError> {
-    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(WorkError::Content(format!(
-            "{} is already a symlink (two names that differ only by case?)",
-            path.display()
-        )));
-    }
-    Ok(())
+/// Remove a file or symlink. Windows removes a link to a directory as a
+/// directory.
+pub(crate) fn remove_file(path: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(path).or_else(|e| {
+        if cfg!(windows) && path.is_symlink() {
+            std::fs::remove_dir(path)
+        } else {
+            Err(e)
+        }
+    })
 }
 
 fn create(path: &Path, executable: bool, bytes: &[u8]) -> std::io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -277,7 +253,7 @@ mod tests {
         let kind = |trusted: bool, previous| {
             let reader = KindReader::new(dir.path());
             reader.trusted.set(trusted).unwrap();
-            reader.read(&path, file_type, previous).unwrap().unwrap().0
+            reader.read(&path, file_type, previous).unwrap().0
         };
         assert_eq!(kind(true, Some(EntryKind::Blob)), EntryKind::Executable);
         assert_eq!(kind(false, Some(EntryKind::Blob)), EntryKind::Blob);

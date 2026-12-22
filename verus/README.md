@@ -374,3 +374,23 @@ fail. Which ids count as roots (every 64-hex run in a control file) is not model
 code (`crates/omoplata-work/src/{oplog,gc}.rs`, `crates/omoplata-store/src/collect.rs`) is guarded by
 unit tests, the `expire_changes_no_kept_answer` proptest (H1 against `OpLog`), and
 `crates/omoplata-cli/tests/gc.rs`.
+
+`omoplata_ignore_model.rs` — verified as **`14 verified, 0 errors`**, with no `assume` / `admit` /
+`external_body`. It models ignore rules in workspace snapshots (ADR-0030): a working copy and a tree
+are maps from path to content, and the patterns are an uninterpreted predicate on a path and whether
+it is a directory.
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **U1** an ignored file the change does not track never enters a snapshot | `u1_ignored_untracked_never_recorded` | fully proven |
+| **U2** every other file present is recorded with its current content | `u2_admitted_recorded_with_content` | fully proven |
+| **U3** the walk that skips ignored directories with no tracked file below records exactly the U1/U2 files | `u3_pruned_walk_is_exact` | fully proven |
+| **U4** over any history of edits and snapshots, a path that stays ignored and starts untracked is never recorded | `u4_never_enters_a_history` | fully proven |
+| **U5** a checkout holds the target, deletes only recorded files, and keeps an ignored untracked file unless the target needs its path | `u5_*` | fully proven |
+| **U6** a snapshot right after a checkout is the target, if the leftovers are still ignored | `u6_checkout_is_clean` | fully proven |
+
+Dropping the tracked-file exception from the walk makes U3 fail, and a checkout that wipes the whole
+directory makes U5 fail. Glob matching and empty directories are not modelled. The shipping code
+(`crates/omoplata-work/src/{ignore_rules,workspace}.rs`) is guarded by
+`crates/omoplata-work/tests/ignore_rules.rs`, which compares snapshots with `git add -A`, and by
+`crates/omoplata-cli/tests/ignored_files.rs`.

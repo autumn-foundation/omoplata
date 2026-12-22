@@ -14,7 +14,8 @@
 //! auto-snapshotted. Every repository mutation is an entry in the operation
 //! log."* — a workspace's working directory is snapshotted into a `tree` object
 //! and that tree *is* the commit ([`snapshot`]); every commit/switch is one
-//! op-log entry ([`OpKind::Commit`] / [`OpKind::Switch`]).
+//! op-log entry ([`OpKind::Commit`] / [`OpKind::Switch`]). Files `.gitignore`
+//! excludes stay out of it ([`snapshot_workspace`], ADR-0030).
 //!
 //! **§5.1 — Objects and snapshots:** *"Content-addressed blobs and trees,
 //! SHA-256 … Tree-at-time-T is O(path) as in git."* — [`snapshot`] and
@@ -63,7 +64,8 @@ use omoplata_store::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::WorkError;
-use crate::file_kind::{refuse_symlink_at, write_file, KindReader, PROBE_PREFIX};
+use crate::file_kind::{remove_file, write_file, KindReader, PROBE_PREFIX};
+use crate::ignore_rules::{by_file_type, Level, Treatment};
 use crate::oplog::{OpKind, OpLog};
 
 /// Control-directory names that a snapshot never descends into and a checkout
@@ -261,9 +263,13 @@ impl WorkspaceRegistry {
     }
 }
 
-/// Recursively **snapshot** a working directory into an omoplata [`Tree`],
-/// storing every blob and subtree in `repo`'s object store and returning the
-/// root tree's [`ObjectId`] (§5.1).
+/// Recursively **snapshot** a directory into an omoplata [`Tree`], storing every
+/// blob and subtree in `repo`'s object store and returning the root tree's
+/// [`ObjectId`] (§5.1).
+///
+/// This records every file, ignored or not, so it suits trees omoplata wrote
+/// itself (a reconciled or resolved head). For a user's working copy use
+/// [`snapshot_workspace`], which applies the ignore rules.
 ///
 /// The control directories (`.omoplata`, `.git`) are never descended into.
 /// Regular files become blobs; subdirectories become subtrees. Because
@@ -271,107 +277,145 @@ impl WorkspaceRegistry {
 /// directory-iteration order — the same working-copy content always yields the
 /// same commit id (content-addressed determinism).
 ///
-/// Executable files and symlinks are recorded as such ([`EntryKind`], ADR-0031);
-/// a symlink is never followed. Sockets, devices and other special files are
-/// skipped.
-///
-/// Use [`snapshot_onto`] for a working copy that has a previous tree.
+/// Executable files and symbolic links are recorded as such ([`EntryKind`],
+/// ADR-0031); a link is never followed. Sockets, devices and other special files
+/// are skipped.
 ///
 /// # Errors
 ///
 /// [`WorkError::Io`] if the directory cannot be read or a file cannot be read,
 /// or [`WorkError::Store`] if an object cannot be written.
 pub fn snapshot(repo: &Repository, dir: &Path) -> Result<ObjectId, WorkError> {
-    snapshot_onto(repo, dir, None)
+    snapshot_root(repo, dir, None)
 }
 
-/// [`snapshot`] a working copy that was checked out from the tree `previous`.
+/// **Snapshot** a workspace's working copy, leaving out ignored files
+/// (ADR-0030).
 ///
-/// Where the filesystem cannot represent an executable bit or a symlink (as on
-/// Windows), a file keeps the kind it has in `previous`, so a snapshot there
-/// does not strip kinds from files nobody touched.
+/// Works like [`snapshot`], except that a file excluded by a `.gitignore` in
+/// `dir` or below is left out unless `tracked` — the tip the working copy was
+/// last recorded as — already holds it. Pass `None` for a change with no tip.
+///
+/// Where the filesystem cannot represent an executable bit or a symbolic link
+/// (as on Windows), a file keeps the kind it has in `tracked` (ADR-0031).
 ///
 /// # Errors
 ///
-/// As [`snapshot`], and [`WorkError::Store`] if `previous` cannot be read.
-pub fn snapshot_onto(
+/// [`snapshot`]'s errors, plus [`WorkError::Content`] if `tracked` is not an
+/// object id and [`WorkError::Store`] if its tree cannot be read.
+pub fn snapshot_workspace(
     repo: &Repository,
     dir: &Path,
-    previous: Option<&ObjectId>,
+    tracked: Option<&CommitId>,
+) -> Result<ObjectId, WorkError> {
+    let level = Level::root(dir, tracked_tree(repo, tracked)?)?;
+    snapshot_root(repo, dir, Some(&level))
+}
+
+/// The tree a change's `tip` records, if it has one.
+fn tracked_tree(repo: &Repository, tip: Option<&CommitId>) -> Result<Option<Tree>, WorkError> {
+    let Some(tip) = tip else {
+        return Ok(None);
+    };
+    let id: ObjectId = tip
+        .as_str()
+        .parse()
+        .map_err(|_| WorkError::Content(format!("tip {tip} is not an object id")))?;
+    match repo.read_object(&id)? {
+        Object::Tree(tree) => Ok(Some(tree)),
+        // A change can also be a single text document (see `autorebase`),
+        // which tracks no paths.
+        Object::Blob(_) => Ok(None),
+    }
+}
+
+fn snapshot_root(
+    repo: &Repository,
+    dir: &Path,
+    level: Option<&Level<'_>>,
 ) -> Result<ObjectId, WorkError> {
     // Every blob and tree of the snapshot goes into one pack, published (and
     // made durable) at once when the batch commits (ADR-0024).
     let mut batch = repo.batch();
-    let scan = Scan {
-        repo,
-        kinds: KindReader::new(dir),
-    };
-    let tree = scan.tree(&mut batch, dir, previous)?;
+    let kinds = KindReader::new(dir);
+    let (tree, _) = snapshot_tree(repo, &mut batch, &kinds, dir, level)?;
     let id = batch.write(&Object::Tree(tree))?;
     batch.commit()?;
     Ok(id)
 }
 
-/// One walk over a working directory.
-struct Scan<'a> {
-    repo: &'a Repository,
-    kinds: KindReader,
-}
-
-impl Scan<'_> {
-    /// Build (but do not persist as the root) the [`Tree`] for one directory
-    /// level, staging all contained blobs and subtrees in `batch`. `previous` is
-    /// the tree this directory was checked out from, if any.
-    fn tree(
-        &self,
-        batch: &mut ObjectBatch<'_>,
-        dir: &Path,
-        previous: Option<&ObjectId>,
-    ) -> Result<Tree, WorkError> {
-        let previous = match previous.map(|id| self.repo.read_object(id)).transpose()? {
-            Some(Object::Tree(tree)) => tree,
-            _ => Tree::new(),
+/// Build (but do not persist as the root) the [`Tree`] for one directory level,
+/// staging all contained blobs and subtrees in `batch`. With a `level`, the
+/// ignore rules decide what is recorded; without one, everything is. Also
+/// returns whether anything below `dir` was withheld.
+fn snapshot_tree(
+    repo: &Repository,
+    batch: &mut ObjectBatch<'_>,
+    kinds: &KindReader,
+    dir: &Path,
+    level: Option<&Level<'_>>,
+) -> Result<(Tree, bool), WorkError> {
+    let mut tree = Tree::new();
+    let mut withheld = false;
+    for entry in read_entries(dir)? {
+        let name = entry.file_name();
+        let Some(name) = recordable_name(&name) else {
+            withheld = true;
+            continue;
         };
-        let mut tree = Tree::new();
-        let entries = std::fs::read_dir(dir).map_err(|source| WorkError::Io {
-            path: dir.to_path_buf(),
-            source,
-        })?;
-        for entry in entries {
-            let entry = entry.map_err(|source| WorkError::Io {
-                path: dir.to_path_buf(),
-                source,
-            })?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                // Non-UTF-8 names have no representable tree-entry name; skip them.
-                continue;
-            };
-            if CONTROL_NAMES.contains(&name) || name.starts_with(PROBE_PREFIX) {
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(io_at(&path))?;
+        let treatment = level.map_or_else(
+            || by_file_type(file_type),
+            |l| l.treatment(name, &entry, file_type),
+        );
+        let (kind, id) = match treatment {
+            Treatment::Withhold => {
+                withheld = true;
                 continue;
             }
-            let path = entry.path();
-            let file_type = entry.file_type().map_err(|source| WorkError::Io {
-                path: path.clone(),
-                source,
-            })?;
-            let before = previous.get(name);
-            let (kind, id) = if file_type.is_dir() {
-                let before = before.filter(|e| e.kind == EntryKind::Tree).map(|e| &e.id);
-                let subtree = self.tree(batch, &path, before)?;
+            Treatment::Dir => {
+                let below = level.map(|l| l.enter(repo, name, &path)).transpose()?;
+                let (subtree, sub_withheld) =
+                    snapshot_tree(repo, batch, kinds, &path, below.as_ref())?;
+                withheld |= sub_withheld;
+                if below.is_some_and(|l| l.drops(&subtree, sub_withheld)) {
+                    withheld = true;
+                    continue;
+                }
                 (EntryKind::Tree, batch.write(&Object::Tree(subtree))?)
-            } else {
-                let Some((kind, bytes)) =
-                    self.kinds.read(&path, file_type, before.map(|e| e.kind))?
-                else {
-                    continue; // a socket or device: nothing to record
-                };
+            }
+            Treatment::File => {
+                let previous = level.and_then(|l| l.tracked_entry(name)).map(|(k, _)| k);
+                let (kind, bytes) = kinds.read(&path, file_type, previous)?;
                 (kind, batch.write(&Object::Blob(Blob::new(bytes)))?)
-            };
-            tree.insert(name, kind, id)
-                .map_err(|e| WorkError::Content(format!("invalid entry name {name:?}: {e}")))?;
-        }
-        Ok(tree)
+            }
+        };
+        tree.insert(name, kind, id)
+            .map_err(|e| WorkError::Content(format!("invalid entry name {name:?}: {e}")))?;
+    }
+    Ok((tree, withheld))
+}
+
+/// The entries of `dir`.
+fn read_entries(dir: &Path) -> Result<Vec<std::fs::DirEntry>, WorkError> {
+    std::fs::read_dir(dir)
+        .and_then(Iterator::collect)
+        .map_err(io_at(dir))
+}
+
+/// `name` if a snapshot can record it: valid UTF-8 (a tree entry name is a
+/// string), not a control directory, and not a scan's own probe file.
+fn recordable_name(name: &std::ffi::OsStr) -> Option<&str> {
+    name.to_str()
+        .filter(|n| !CONTROL_NAMES.contains(n) && !n.starts_with(PROBE_PREFIX))
+}
+
+/// Attach `path` to an I/O error.
+pub(crate) fn io_at(path: &Path) -> impl Fn(std::io::Error) -> WorkError + '_ {
+    |source| WorkError::Io {
+        path: path.to_path_buf(),
+        source,
     }
 }
 
@@ -385,17 +429,101 @@ impl Scan<'_> {
 /// checkout, not a merge). `tree` is the [`ObjectId`] of a stored [`Tree`]
 /// object.
 ///
-/// Executable files get their executable bit and symlinks are created as
-/// symlinks (as text files holding the target where the platform has none).
+/// Executable files get their executable bit, and symbolic links are created as
+/// links (as text files holding the target where the platform has none).
 ///
 /// # Errors
 ///
 /// [`WorkError::Store`] if the tree or a referenced object cannot be read,
-/// [`WorkError::Content`] if `tree` is not a tree object or holds an entry named
-/// like a control directory, or [`WorkError::Io`] on any filesystem failure.
+/// [`WorkError::Content`] if `tree` is not a tree object or holds a reserved
+/// name (`.git`, `.omoplata`), or [`WorkError::Io`] on any filesystem failure.
 pub fn materialize(repo: &Repository, tree: &ObjectId, dir: &Path) -> Result<(), WorkError> {
+    check_target(repo, tree)?;
     remove_working_content(dir)?;
     write_tree_into(repo, tree, dir)
+}
+
+/// **Check out** `target` over a workspace whose working copy was last recorded
+/// as `tracked`, keeping the files a snapshot would leave out (ADR-0030).
+///
+/// Unlike [`materialize`], this deletes only what [`snapshot_workspace`]
+/// records, so build output and local configuration stay on disk.
+/// The exception is a leftover whose path `target` needs, which is replaced.
+///
+/// # Errors
+///
+/// [`materialize`]'s errors, plus [`WorkError::Content`] if `tracked` is not an
+/// object id.
+pub fn checkout(
+    repo: &Repository,
+    target: &ObjectId,
+    dir: &Path,
+    tracked: Option<&CommitId>,
+) -> Result<(), WorkError> {
+    // Read the target first, so a bad id leaves the working copy alone.
+    check_target(repo, target)?;
+    if dir.exists() {
+        let level = Level::root(dir, tracked_tree(repo, tracked)?)?;
+        remove_recorded(repo, dir, &level)?;
+    }
+    write_tree_into(repo, target, dir)
+}
+
+/// Check that `tree` can be checked out, before anything on disk is touched.
+///
+/// A tree that came from elsewhere must not put files where git or omo would
+/// trust them: an executable `.git/hooks/post-commit` would run.
+fn check_target(repo: &Repository, tree: &ObjectId) -> Result<(), WorkError> {
+    let Object::Tree(entries) = repo.read_object(tree)? else {
+        return Err(WorkError::Content(format!("{tree} is not a tree object")));
+    };
+    for entry in entries.entries() {
+        if is_control_name(&entry.name) {
+            return Err(WorkError::Content(format!(
+                "refusing to check out {:?}: that name is reserved",
+                entry.name
+            )));
+        }
+        if entry.kind == EntryKind::Tree {
+            check_target(repo, &entry.id)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `name` could name a control directory on some filesystem: compared
+/// without case (macOS, Windows) and without trailing dots and spaces, which
+/// Windows drops.
+fn is_control_name(name: &str) -> bool {
+    let name = name.trim_end_matches(['.', ' ']);
+    CONTROL_NAMES.iter().any(|c| c.eq_ignore_ascii_case(name))
+}
+
+/// Remove what a workspace snapshot of `dir` records, and the directories that
+/// leaves empty. Returns whether anything is left in `dir`.
+fn remove_recorded(repo: &Repository, dir: &Path, level: &Level<'_>) -> Result<bool, WorkError> {
+    let mut left = false;
+    for entry in read_entries(dir)? {
+        let name = entry.file_name();
+        let Some(name) = recordable_name(&name) else {
+            left = true;
+            continue;
+        };
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(io_at(&path))?;
+        match level.treatment(name, &entry, file_type) {
+            Treatment::Withhold => left = true,
+            Treatment::File => remove_file(&path).map_err(io_at(&path))?,
+            Treatment::Dir => {
+                if remove_recorded(repo, &path, &level.enter(repo, name, &path)?)? {
+                    left = true;
+                } else {
+                    std::fs::remove_dir(&path).map_err(io_at(&path))?;
+                }
+            }
+        }
+    }
+    Ok(left)
 }
 
 /// Remove every top-level entry of `dir` except the control directories.
@@ -427,26 +555,11 @@ fn remove_working_content(dir: &Path) -> Result<(), WorkError> {
         let result = if file_type.is_dir() {
             std::fs::remove_dir_all(&path)
         } else {
-            // Windows removes a link to a directory as a directory.
-            std::fs::remove_file(&path).or_else(|e| {
-                if cfg!(windows) && file_type.is_symlink() {
-                    std::fs::remove_dir(&path)
-                } else {
-                    Err(e)
-                }
-            })
+            remove_file(&path)
         };
         result.map_err(|source| WorkError::Io { path, source })?;
     }
     Ok(())
-}
-
-/// Whether `name` could name a control directory on some filesystem: compared
-/// without case (macOS, Windows) and without trailing dots and spaces, which
-/// Windows drops.
-fn is_control_name(name: &str) -> bool {
-    let name = name.trim_end_matches(['.', ' ']);
-    CONTROL_NAMES.iter().any(|c| c.eq_ignore_ascii_case(name))
 }
 
 /// Write the [`Tree`] identified by `tree` into `dir`, creating files and
@@ -461,15 +574,8 @@ fn write_tree_into(repo: &Repository, tree: &ObjectId, dir: &Path) -> Result<(),
         source,
     })?;
     for entry in tree.entries() {
-        // A tree that came from elsewhere must not plant files where git or omo
-        // would trust them: an executable `.git/hooks/post-commit` would run.
-        if is_control_name(&entry.name) {
-            return Err(WorkError::Content(format!(
-                "refusing to check out {:?}: that name is reserved",
-                entry.name
-            )));
-        }
         let path = dir.join(&entry.name);
+        clear_path(&path, entry.kind)?;
         match entry.kind {
             EntryKind::Blob | EntryKind::Executable | EntryKind::Symlink => {
                 let object = repo.read_object(&entry.id)?;
@@ -480,15 +586,30 @@ fn write_tree_into(repo: &Repository, tree: &ObjectId, dir: &Path) -> Result<(),
                         entry.kind.as_str()
                     )));
                 };
-                write_file(&path, entry.kind, blob.bytes())?;
+                write_file(&path, entry.kind, blob.bytes()).map_err(io_at(&path))?;
             }
             EntryKind::Tree => {
-                refuse_symlink_at(&path)?;
                 write_tree_into(repo, &entry.id, &path)?;
             }
         }
     }
     Ok(())
+}
+
+/// Make way for a tree entry at `path`: remove whatever a checkout left there,
+/// except a real directory where a directory goes. Writing through a leftover
+/// symbolic link would change a file outside the workspace.
+fn clear_path(path: &Path, kind: EntryKind) -> Result<(), WorkError> {
+    let is_dir = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta.is_dir(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => return Err(io_at(path)(source)),
+    };
+    match (is_dir, kind) {
+        (true, EntryKind::Tree) => Ok(()),
+        (true, _) => std::fs::remove_dir_all(path).map_err(io_at(path)),
+        (false, _) => remove_file(path).map_err(io_at(path)),
+    }
 }
 
 /// Whether a workspace's working directory has uncommitted changes relative to
@@ -498,17 +619,18 @@ fn write_tree_into(repo: &Repository, tree: &ObjectId, dir: &Path) -> Result<(),
 ///
 /// Returns the current snapshot's [`CommitId`] alongside the dirty verdict so a
 /// caller can report it. A directory is **clean** iff its snapshot equals the
-/// expected tip.
+/// expected tip. The snapshot follows the ignore rules, so an ignored file that
+/// `expected` does not track never makes a workspace dirty.
 ///
 /// # Errors
 ///
-/// Propagates [`snapshot`]'s errors.
+/// Propagates [`snapshot_workspace`]'s errors.
 pub fn is_dirty(
     repo: &Repository,
     dir: &Path,
     expected: Option<&CommitId>,
 ) -> Result<(bool, CommitId), WorkError> {
-    let current = CommitId::new(snapshot_onto(repo, dir, tree_of(expected).as_ref())?.to_string());
+    let current = CommitId::new(snapshot_workspace(repo, dir, expected)?.to_string());
     let expected = match expected {
         Some(tip) => tip.clone(),
         None => {
@@ -520,15 +642,11 @@ pub fn is_dirty(
     Ok((current != expected, current))
 }
 
-/// The tree a commit id names (in omoplata a commit is its snapshot tree).
-fn tree_of(commit: Option<&CommitId>) -> Option<ObjectId> {
-    commit.and_then(|c| c.as_str().parse().ok())
-}
-
 /// Auto-snapshot a workspace's working copy into a new commit if dirty (§5.1, P4).
 ///
 /// If the working directory has uncommitted changes compared to `ws.change`'s tip,
-/// snapshots the working directory into an omoplata tree commit, advances
+/// snapshots the working directory into an omoplata tree commit (leaving out
+/// ignored files, see [`snapshot_workspace`]), advances
 /// `ws.change`'s tip in the op log, and appends a `Commit` op. Returns `(CommitId, bool)`
 /// where `bool` is `true` if a new snapshot commit was created.
 pub fn auto_snapshot(
@@ -539,27 +657,19 @@ pub fn auto_snapshot(
     let current_tip = oplog.refs_now().get(ws.change.as_str()).cloned();
     let (dirty, current_commit) = is_dirty(repo, &ws.working_dir, current_tip.as_ref())?;
     if dirty {
-        let tree_id = snapshot_onto(
-            repo,
-            &ws.working_dir,
-            tree_of(current_tip.as_ref()).as_ref(),
-        )?;
-        let new_commit = CommitId::new(tree_id.to_string());
         let msg = format!("auto-snapshot workspace {}", ws.name);
         oplog.append(
             OpKind::Commit {
                 workspace: ws.name.clone(),
                 change: ws.change.clone(),
                 parent: current_tip,
-                tree: new_commit.clone(),
+                tree: current_commit.clone(),
                 message: Some(msg.clone()),
             },
             Some(msg),
         );
-        Ok((new_commit, true))
-    } else {
-        Ok((current_commit, false))
     }
+    Ok((current_commit, dirty))
 }
 
 #[cfg(test)]

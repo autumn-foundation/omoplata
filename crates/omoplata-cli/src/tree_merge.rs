@@ -28,7 +28,7 @@ use std::collections::BTreeSet;
 
 use omoplata_drivers::{GatedMerge, MergeInput, Verdict};
 use omoplata_store::{EntryKind, Object, ObjectId, Repository};
-use omoplata_work::{build_tree, flatten_tree, TreeFile, TreeFiles};
+use omoplata_work::{build_tree, flatten_tree, trivial_merge, TreeFile, TreeFiles};
 
 /// Why a path could not be merged.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,7 +149,7 @@ pub(crate) enum MergedContent {
     Gated(Box<GatedMerge>),
 }
 
-/// Merge one path that [`trivial`] did not decide. A missing `ours` (or
+/// Merge one path that [`trivial_merge`] did not decide. A missing `ours` (or
 /// `base`) reads as an empty plain file.
 ///
 /// The executable bit and the content are independent, so each is merged
@@ -183,7 +183,7 @@ pub(crate) fn merge_file(
 
     let id = |file: Option<&TreeFile>| file.map(|file| file.id.clone());
     let (base_id, ours_id) = (id(base), id(ours));
-    if let Some(Some(id)) = trivial(base_id.as_ref(), ours_id.as_ref(), Some(&theirs.id)) {
+    if let Some(Some(id)) = trivial_merge(base_id.as_ref(), ours_id.as_ref(), Some(&theirs.id)) {
         let content = MergedContent::Unchanged(id.clone());
         return Ok(Ok(MergedFile { kind, content }));
     }
@@ -247,24 +247,6 @@ pub(crate) fn restore_kinds(
     }
 }
 
-/// The per-path decision that does not need a merge, or `None`
-/// when both sides changed the path differently. `Some(None)` is a deletion.
-///
-/// This is `merge3` of the Verus model, path by path.
-pub(crate) fn trivial<'a, T: PartialEq>(
-    base: Option<&'a T>,
-    ours: Option<&'a T>,
-    theirs: Option<&'a T>,
-) -> Option<Option<&'a T>> {
-    if ours == theirs || theirs == base {
-        Some(ours)
-    } else if ours == base {
-        Some(theirs)
-    } else {
-        None
-    }
-}
-
 /// Three-way merge the trees `base`, `ours` and `theirs`. See the module docs.
 pub(crate) fn merge_trees(
     repo: &Repository,
@@ -286,7 +268,7 @@ pub(crate) fn merge_trees(
     let mut conflicts = Vec::new();
     for path in paths {
         let (b, o, t) = (base.get(path), ours.get(path), theirs.get(path));
-        if let Some(pick) = trivial(b, o, t) {
+        if let Some(pick) = trivial_merge(b, o, t) {
             if pick != o {
                 from_theirs.push(path.clone());
             }
@@ -518,15 +500,15 @@ mod tests {
         let b = repo.write_blob(b"b".to_vec()).unwrap();
         let c = repo.write_blob(b"c".to_vec()).unwrap();
         // Nobody changed it; both changed it the same way; one side changed it.
-        assert_eq!(trivial(Some(&a), Some(&a), Some(&a)), Some(Some(&a)));
-        assert_eq!(trivial(Some(&a), Some(&b), Some(&b)), Some(Some(&b)));
-        assert_eq!(trivial(Some(&a), Some(&b), Some(&a)), Some(Some(&b)));
-        assert_eq!(trivial(Some(&a), Some(&a), Some(&c)), Some(Some(&c)));
-        assert_eq!(trivial(Some(&a), Some(&a), None), Some(None));
-        assert_eq!(trivial(None, None, Some(&c)), Some(Some(&c)));
+        assert_eq!(trivial_merge(Some(&a), Some(&a), Some(&a)), Some(Some(&a)));
+        assert_eq!(trivial_merge(Some(&a), Some(&b), Some(&b)), Some(Some(&b)));
+        assert_eq!(trivial_merge(Some(&a), Some(&b), Some(&a)), Some(Some(&b)));
+        assert_eq!(trivial_merge(Some(&a), Some(&a), Some(&c)), Some(Some(&c)));
+        assert_eq!(trivial_merge(Some(&a), Some(&a), None), Some(None));
+        assert_eq!(trivial_merge(None, None, Some(&c)), Some(Some(&c)));
         // Both changed it differently: a driver must decide.
-        assert_eq!(trivial(Some(&a), Some(&b), Some(&c)), None);
-        assert_eq!(trivial(Some(&a), None, Some(&c)), None);
+        assert_eq!(trivial_merge(Some(&a), Some(&b), Some(&c)), None);
+        assert_eq!(trivial_merge(Some(&a), None, Some(&c)), None);
     }
 
     const PLAIN: EntryKind = EntryKind::Blob;

@@ -1577,7 +1577,9 @@ fn cmd_switch(
         .as_str()
         .parse::<ObjectId>()
         .map_err(|_| anyhow::anyhow!("target {change_id} tip {tip} is not a valid object id"))?;
-    omoplata_work::materialize(&repo, &oid, &ws.working_dir)?;
+    // Ignored files (build output, local configuration) are in no snapshot, so
+    // leave them on disk instead of wiping the directory (ADR-0030).
+    omoplata_work::checkout(&repo, &oid, &ws.working_dir, current_tip.as_ref())?;
 
     let name = ws.name.clone();
     let bind = change_id.clone();
@@ -2191,7 +2193,7 @@ fn reconcile_core(
             // changed, the result is exactly that side (byte for byte — a
             // resolution landing onto the head it resolved must not be
             // re-rendered).
-            let merged = match tree_merge::trivial(before, head, Some(version)) {
+            let merged = match omoplata_work::trivial_merge(before, head, Some(version)) {
                 Some(Some(file)) => file.clone(),
                 Some(None) => continue, // unchanged here, deleted from the head
                 None => match tree_merge::merge_file(repo, path, before, head, version)? {
