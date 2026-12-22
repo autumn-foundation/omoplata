@@ -88,8 +88,8 @@ flowchart LR
    accepts it.
 4. **Git.** Git has no conflict entry, so the bridge writes marker blocks. The
    git id of such a file is not recorded as equal to the omoplata object. On
-   import, an unchanged file gets its value back, and an edited one is read
-   like a working copy.
+   import, the text is read back by the same rules as a working copy
+   (`PriorConflicts`), so an unchanged, edited or renamed file keeps its value.
 
 ### Repositories written before this change
 

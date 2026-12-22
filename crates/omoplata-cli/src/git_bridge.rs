@@ -34,7 +34,7 @@ use omoplata_git::{
 };
 use omoplata_identity::{CommitId, Submission};
 use omoplata_store::{ObjectId, Repository};
-use omoplata_work::{flatten_tree, OpKind, OpLog, QueueRegistry, TreeFiles};
+use omoplata_work::{flatten_tree, flatten_values, OpKind, OpLog, QueueRegistry, TreeFiles};
 use serde::{Deserialize, Serialize};
 
 use crate::tree_merge::{merge_trees, restore_kinds};
@@ -562,7 +562,7 @@ fn with_restored_kinds(
     import: &GitImport,
     trunk: &ObjectId,
 ) -> anyhow::Result<TreeFiles> {
-    let mut files = flatten_tree(repo, trunk)?;
+    let mut files = flatten_values(repo, trunk)?;
     let merged = state
         .merges
         .values()

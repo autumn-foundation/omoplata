@@ -154,6 +154,12 @@ impl LegacyValues {
         Self { keys_by_path }
     }
 
+    /// Whether some record names `path`.
+    #[must_use]
+    pub fn names(&self, path: &str) -> bool {
+        self.keys_by_path.contains_key(path)
+    }
+
     /// The paths some record names.
     pub fn paths(&self) -> impl Iterator<Item = &str> {
         self.keys_by_path.keys().map(String::as_str)

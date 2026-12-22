@@ -52,6 +52,7 @@ mod keyring;
 mod landed_ref;
 mod landing;
 mod oplog;
+mod prior_conflicts;
 mod provenance;
 mod push_admission;
 mod queue;
@@ -76,6 +77,7 @@ pub use landing::{
     ProcessedEntry, HISTORY_LIMIT,
 };
 pub use oplog::{safe_horizon, AuthoredBase, Checkpoint, ExpireStats, OpKind, OpLog, Operation};
+pub use prior_conflicts::PriorConflicts;
 pub use provenance::{
     load_provenance, provenance_dir, save_provenance, value_key, ConflictProvenance, LegacyValues,
 };

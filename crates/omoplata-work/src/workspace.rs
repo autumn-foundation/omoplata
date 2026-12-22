@@ -55,10 +55,8 @@
 //! [`atomic_write`]: omoplata_store::atomic_write
 //! [`Repository::lock`]: omoplata_store::Repository::lock
 
-use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use omoplata_algebra::FileTerm;
 use omoplata_identity::{ChangeId, CommitId};
 use omoplata_store::{
     atomic_write, Blob, EntryKind, Object, ObjectBatch, ObjectId, Repository, Tree,
@@ -69,8 +67,8 @@ use crate::error::WorkError;
 use crate::file_kind::{remove_file, write_file, KindReader, PROBE_PREFIX};
 use crate::ignore_rules::{by_file_type, Level, Treatment};
 use crate::oplog::{OpKind, OpLog};
-use crate::provenance::LegacyValues;
-use crate::tree_files::{flatten_tree, read_term, term_object, TreeFiles};
+use crate::prior_conflicts::PriorConflicts;
+use crate::tree_files::{flatten_tree, term_object};
 
 /// Control-directory names that a snapshot never descends into and a checkout
 /// never removes: the omoplata store and any colocated git directory.
@@ -307,7 +305,7 @@ pub fn snapshot(repo: &Repository, dir: &Path) -> Result<ObjectId, WorkError> {
 /// (as on Windows), a file keeps the kind it has in `tracked` (ADR-0031).
 ///
 /// A checkout writes a conflict as a marker block. Only a file `tracked` says is
-/// conflicted has its markers read back ([`FileTerm::reread`]); in every other
+/// conflicted has its markers read back ([`omoplata_algebra::FileTerm::reread`]); in every other
 /// file they are text. A conflicted file moved without edits is recognized at
 /// its new path by its content, once its old path is gone (ADR-0032).
 ///
@@ -324,7 +322,11 @@ pub fn snapshot_workspace(
     tracked: Option<&CommitId>,
 ) -> Result<ObjectId, WorkError> {
     let (conflicts, tracked) = match tracked_tree(repo, tracked)? {
-        Some((id, tree)) => (PriorConflicts::load(repo, dir, &id)?, Some(tree)),
+        Some((id, tree)) => {
+            let is_gone = |path: &str| std::fs::symlink_metadata(dir.join(path)).is_err();
+            let conflicts = PriorConflicts::new(repo, flatten_tree(repo, &id)?, is_gone)?;
+            (conflicts, Some(tree))
+        }
         None => (PriorConflicts::default(), None),
     };
     let level = Level::root(dir, tracked)?;
@@ -371,73 +373,6 @@ fn snapshot_root(
     Ok(id)
 }
 
-/// The conflicts of the tree a working copy came from.
-#[derive(Default)]
-struct PriorConflicts {
-    /// Every file of that tree, as recorded.
-    files: TreeFiles,
-    by_path: HashMap<String, FileTerm>,
-    /// Conflicted files that are gone from the working copy, by the bytes a
-    /// checkout wrote for them: a new file with those bytes is one, moved.
-    gone: HashMap<Vec<u8>, FileTerm>,
-}
-
-impl PriorConflicts {
-    fn load(repo: &Repository, dir: &Path, tree: &ObjectId) -> Result<Self, WorkError> {
-        let legacy = LegacyValues::load(repo);
-        let old: HashSet<&str> = legacy.paths().collect();
-        let mut out = Self {
-            files: flatten_tree(repo, tree)?,
-            ..Self::default()
-        };
-        for (path, file) in &out.files {
-            if !file.kind.is_conflicted() && !old.contains(path.as_str()) {
-                continue;
-            }
-            let term = read_term(repo, file)?.map(|term| legacy.lift(path, term));
-            let Some(term) = term.filter(FileTerm::is_conflicted) else {
-                continue;
-            };
-            if std::fs::symlink_metadata(dir.join(path)).is_err() {
-                out.gone.insert(term.render().into_bytes(), term.clone());
-            }
-            out.by_path.insert(path.clone(), term);
-        }
-        Ok(out)
-    }
-
-    /// The entry and object to store for a file of `kind` found at `path`
-    /// holding `bytes`.
-    fn object_for(
-        &self,
-        path: &str,
-        kind: EntryKind,
-        bytes: Vec<u8>,
-    ) -> Result<(EntryKind, Object), WorkError> {
-        let blob = Blob::new(bytes);
-        let plain = Object::Blob(blob.clone());
-        if !kind.is_regular_file() || self.by_path.is_empty() {
-            return Ok((kind, plain));
-        }
-        // An untouched file is what it was, whatever it looks like. That also
-        // keeps a checkout of a tree older than ADR-0032 from looking edited.
-        if self.files.get(path).is_some_and(|f| f.id == plain.id()) {
-            return Ok((kind, plain));
-        }
-        if let Some(term) = self.gone.get(blob.bytes()) {
-            return Ok(term_object(kind, term.clone()));
-        }
-        if let (Some(term), Ok(text)) = (self.by_path.get(path), std::str::from_utf8(blob.bytes()))
-        {
-            let term = term.reread(text).map_err(|_| WorkError::HalfResolved {
-                path: path.to_owned(),
-            })?;
-            return Ok(term_object(kind, term));
-        }
-        Ok((kind, plain))
-    }
-}
-
 /// One walk over a working directory.
 struct Scan<'a> {
     repo: &'a Repository,
@@ -446,6 +381,27 @@ struct Scan<'a> {
 }
 
 impl Scan<'_> {
+    /// Stage the file of `kind` found at `path` in the snapshot, holding
+    /// `bytes`.
+    fn file(
+        &self,
+        batch: &mut ObjectBatch<'_>,
+        path: &str,
+        kind: EntryKind,
+        bytes: Vec<u8>,
+    ) -> Result<(EntryKind, ObjectId), WorkError> {
+        let blob = Blob::new(bytes);
+        let plain = Object::Blob(blob.clone());
+        if kind.is_regular_file() {
+            let text = || Ok(std::str::from_utf8(blob.bytes()).ok().map(str::to_owned));
+            if let Some(term) = self.conflicts.recognize(path, &plain.id(), text)? {
+                let (kind, object) = term_object(kind, term);
+                return Ok((kind, batch.write(&object)?));
+            }
+        }
+        Ok((kind, batch.write(&plain)?))
+    }
+
     /// Build (but do not persist as the root) the [`Tree`] for one directory level,
     /// staging all contained blobs and subtrees in `batch`. `prefix` is the
     /// directory's path in the snapshot, empty or ending in `/`. With a `level`,
@@ -493,8 +449,7 @@ impl Scan<'_> {
                     let previous = previous.map(|kind| kind.with_conflicts(false));
                     let (kind, bytes) = self.kinds.read(&path, file_type, previous)?;
                     let path = format!("{prefix}{name}");
-                    let (kind, object) = self.conflicts.object_for(&path, kind, bytes)?;
-                    (kind, batch.write(&object)?)
+                    self.file(batch, &path, kind, bytes)?
                 }
             };
             tree.insert(name, kind, id)
@@ -791,6 +746,7 @@ pub fn auto_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use omoplata_algebra::FileTerm;
 
     fn write(dir: &Path, rel: &str, content: &str) {
         let path = dir.join(rel);
