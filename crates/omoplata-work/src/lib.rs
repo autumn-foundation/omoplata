@@ -44,6 +44,7 @@
 //! executable unit tests. No `unwrap`/`expect`/`panic` appears in non-test code.
 
 mod autorebase;
+mod changes;
 mod error;
 mod file_kind;
 mod gc;
@@ -64,6 +65,7 @@ mod tree_files;
 mod workspace;
 
 pub use autorebase::{ChangeHistory, RebaseEngine, RebaseOutcome, RebaseRecord, StackItem};
+pub use changes::{diff_trees, workspace_changes, FileChange, FileVersion, WorkspaceChanges};
 pub use error::WorkError;
 pub use gc::{collect_garbage, mark, roots, scan_ids, GcReport};
 pub use keyring::{AttestedReviewers, ReviewerKeyring};

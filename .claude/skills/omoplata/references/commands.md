@@ -26,7 +26,7 @@ outcomes go to **stderr**.
 | Command | What it does |
 |---|---|
 | `omo init [path]` | Create a repository (a `.omoplata/` control dir). |
-| `omo status [path]` | Report whether a directory is an initialized repo. |
+| `omo status [path] [--workspace WS] [--queue Q]` | List what each workspace added (`A`), modified (`M`) or deleted (`D`) against its landing base, snapshotted or not. Takes the repo positionally, not as `--repo`. Records nothing in the op log. |
 | `omo hash [--repo DIR] <path>` | Store a file as a blob, print its `sha256:` id (`-` = stdin). |
 | `omo cat [--repo DIR] <id>` | Print a stored object: blob bytes or a tree listing. Ids need the `sha256:` prefix. |
 
@@ -37,6 +37,7 @@ outcomes go to **stderr**.
 | `omo workspace add <name> <dir> [--repo DIR]` | Register a working directory + mint its change `ws/<name>`. Creates the dir if absent. |
 | `omo workspace list [--repo DIR]` | List workspaces: `name  <dir>  change=<id>  tip=<commit>`. |
 | `omo workspace remove <name> [--repo DIR]` | Unregister a workspace (op-log history is kept). |
+| `omo diff [--workspace WS] [--queue Q] [--repo DIR]` | Line diffs of the same changes `omo status` lists. |
 | `omo stack [--workspace WS] [--repo DIR]` | View the workspace's change stack; **auto-snapshots** a dirty working copy into a tree commit (P4). Files a `.gitignore` in the workspace excludes are left out unless the change already tracks them, and `omo switch` leaves them on disk. |
 | `omo switch <target> [--workspace WS] [--force] [--repo DIR]` | Repoint a workspace at another change — a teammate's workspace (`ws/<name>` or bare `<name>`), a change id, a landed change, or a fetched remote change (`<remote>/<change>`) — and materialize its live tip into the working dir. Reads shared refs, so it also pulls in whatever landed since; refuses to clobber uncommitted edits unless `--force`. |
 | `omo remote add <name> <target> [--token T] [--repo DIR]` | Register another omoplata repo as a named remote (ADR-0010): a filesystem path (local-path transport) or an `http://host:port` URL of an `omo serve` daemon. `--token` supplies the bearer token for an authenticated daemon (else the client falls back to `OMO_TOKEN`). `omo remote list` / `omo remote remove <name>` manage them. |

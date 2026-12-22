@@ -428,3 +428,19 @@ list of text lines and conflicts whose sides are files again, written with one t
 
 The shipping code (`crates/omoplata-algebra/src/term.rs`, `crates/omoplata-drivers/src/terms.rs`) is
 guarded by unit and property tests and `crates/omoplata-cli/tests/conflict_values.rs`.
+
+`omoplata_changes_model.rs` — verified as **`9 verified, 0 errors`**, with no `assume` / `admit` /
+`external_body`. It models what `omo status` and `omo diff` report for a workspace (ADR-0033): a tree
+is a map from path to content, compared with the change's landing base.
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **Y1** nothing is reported exactly when the working copy equals the base, up to base files the workspace never held | `y1_*` | fully proven |
+| **Y2** applying the report to the base, and dropping the never-held files, gives the working copy | `y2_report_rebuilds_the_working_copy` | fully proven |
+| **Y3** skipping a directory whose two subtrees have one id loses no change | `y3_equal_subtrees_hide_no_change` | fully proven, given that equal ids mean equal content |
+| **Y4** a missing base file is reported as deleted or counted as never held, exactly one of the two | `y4_*` | fully proven |
+| **Y5** right after a landing the report is empty, and after one edit it is exactly that edit | `y5_*` | fully proven |
+
+Reporting every missing base file as deleted makes Y4 fail. Empty directories are not modelled. The
+shipping code (`crates/omoplata-work/src/changes.rs`) is guarded by its property tests, which check
+Y1, Y2 and Y4 on generated trees, and by `crates/omoplata-cli/tests/status_diff.rs`.

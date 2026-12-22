@@ -9,6 +9,7 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 
 mod attest;
+mod changes;
 mod exit;
 mod git_bridge;
 mod landq;
@@ -17,7 +18,7 @@ mod resolve;
 pub mod sync;
 mod tree_merge;
 use omoplata_algebra::{
-    diff, kernel, merge3, rebase, validate_admitted, Admission, Conflict, Doc, Validated,
+    kernel, merge3, rebase, validate_admitted, Admission, Conflict, Doc, Validated,
 };
 use omoplata_drivers::{Evidence, MergeInput, Verdict};
 use omoplata_git::{
@@ -63,10 +64,22 @@ enum Command {
         /// Directory to initialize (defaults to the current directory).
         path: Option<PathBuf>,
     },
-    /// Show the status of an omoplata repository.
+    /// Show which files each workspace changed against its base (ADR-0033).
+    ///
+    /// The base is what `omo land` would merge the change from: its last landing
+    /// on the queue, or else the queue's merged head when the change was
+    /// started. `A` is added, `M` modified, `D` deleted. Shows one workspace if
+    /// `--workspace` or the current directory picks it, otherwise all of them.
+    /// Records nothing in the op log.
     Status {
         /// Repository directory (defaults to the current directory).
         path: Option<PathBuf>,
+        /// Show only this workspace.
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Queue whose landed state is the base (defaults to `trunk`).
+        #[arg(long, default_value = "trunk")]
+        queue: String,
     },
     /// Hash a file's contents into the object store as a blob and print its id.
     #[command(alias = "hash-object")]
@@ -120,12 +133,27 @@ enum Command {
         #[arg(long)]
         repo: Option<PathBuf>,
     },
-    /// Show the line diff turning `base` into `target`, in unified-ish form.
+    /// Show a workspace's changes as line diffs, or compare two files.
+    ///
+    /// With no files, diffs the workspace's working copy against the same base
+    /// as `omo status` (ADR-0033), snapshotted or not. With two files, shows the
+    /// line diff turning `base` into `target`; no repository is needed.
     Diff {
         /// The base file.
-        base: PathBuf,
+        #[arg(requires = "target", conflicts_with_all = ["workspace", "queue", "repo"])]
+        base: Option<PathBuf>,
         /// The target file.
-        target: PathBuf,
+        target: Option<PathBuf>,
+        /// Workspace to diff (defaults to the only one, or the one containing
+        /// the current directory).
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Queue whose landed state is the base (defaults to `trunk`).
+        #[arg(long)]
+        queue: Option<String>,
+        /// Repository directory (defaults to the current directory).
+        #[arg(long)]
+        repo: Option<PathBuf>,
     },
     /// Three-way merge `left` and `right` against their common `base`.
     ///
@@ -1109,7 +1137,11 @@ pub fn main() -> ! {
 fn run() -> anyhow::Result<i32> {
     match Cli::parse().command {
         Command::Init { path } => cmd_init(path).map(|()| 0),
-        Command::Status { path } => cmd_status(path).map(|()| 0),
+        Command::Status {
+            path,
+            workspace,
+            queue,
+        } => changes::cmd_status(path, workspace.as_deref(), &queue).map(|()| 0),
         Command::Hash { path, repo } => cmd_hash(repo, path).map(|()| 0),
         Command::Cat { id, repo } => cmd_cat(repo, id).map(|()| 0),
         Command::Repack { loose, repo } => cmd_repack(repo, loose).map(|()| 0),
@@ -1118,7 +1150,22 @@ fn run() -> anyhow::Result<i32> {
             dry_run,
             repo,
         } => cmd_gc(repo, grace, dry_run).map(|()| 0),
-        Command::Diff { base, target } => cmd_diff(base, target).map(|()| 0),
+        Command::Diff {
+            base: Some(base),
+            target: Some(target),
+            ..
+        } => changes::cmd_diff_files(&base, &target).map(|()| 0),
+        Command::Diff {
+            workspace,
+            queue,
+            repo,
+            ..
+        } => changes::cmd_diff_workspace(
+            repo,
+            workspace.as_deref(),
+            queue.as_deref().unwrap_or(omoplata_work::TRUNK),
+        )
+        .map(|()| 0),
         Command::Merge { base, left, right } => cmd_merge(base, left, right),
         Command::MergeFile {
             base,
@@ -1344,26 +1391,27 @@ fn resolve_workspace<'a>(
             .get(name)
             .with_context(|| format!("no workspace named {name:?} (see `omo workspace list`)"));
     }
-    match reg.workspaces() {
-        [] => anyhow::bail!("no workspaces registered; run `omo workspace add <name> <path>`"),
-        [only] => Ok(only),
-        many => {
-            // Disambiguate by the current directory living under a working dir.
-            let cwd = std::env::current_dir().context("determining the current directory")?;
-            let cwd = cwd.canonicalize().unwrap_or(cwd);
-            let hit = many.iter().find(|w| {
-                w.working_dir
-                    .canonicalize()
-                    .map(|d| cwd.starts_with(&d))
-                    .unwrap_or(false)
-            });
-            hit.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "multiple workspaces registered; pass --workspace <name> to choose one"
-                )
-            })
-        }
+    if reg.workspaces().is_empty() {
+        anyhow::bail!("no workspaces registered; run `omo workspace add <name> <path>`");
     }
+    implied_workspace(reg)?.ok_or_else(|| {
+        anyhow::anyhow!("multiple workspaces registered; pass --workspace <name> to choose one")
+    })
+}
+
+/// The workspace a command means when none is named: the only one, or the one
+/// whose working directory contains the current directory.
+fn implied_workspace(reg: &WorkspaceRegistry) -> anyhow::Result<Option<&Workspace>> {
+    if let [only] = reg.workspaces() {
+        return Ok(Some(only));
+    }
+    let cwd = std::env::current_dir().context("determining the current directory")?;
+    let cwd = cwd.canonicalize().unwrap_or(cwd);
+    Ok(reg.workspaces().iter().find(|w| {
+        w.working_dir
+            .canonicalize()
+            .is_ok_and(|d| cwd.starts_with(d))
+    }))
 }
 
 /// `omo workspace add <name> <path>` — register a workspace + fresh change.
@@ -3745,21 +3793,6 @@ fn cmd_init(path: Option<PathBuf>) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn cmd_status(path: Option<PathBuf>) -> anyhow::Result<()> {
-    let root = resolve(path)?;
-    if Repository::exists(&root) {
-        let repo = Repository::open(&root)?;
-        println!("On omoplata repository at {}", repo.root().display());
-        println!("No working changes tracked yet (scaffold).");
-    } else {
-        println!(
-            "{} is not an omoplata repository (run `omo init`).",
-            root.display()
-        );
-    }
-    Ok(())
-}
-
 /// `omo hash <path>` — store a file as a blob and print its id.
 fn cmd_hash(repo: Option<PathBuf>, path: PathBuf) -> anyhow::Result<()> {
     let repo = Repository::open(resolve(repo)?)?;
@@ -4299,40 +4332,6 @@ fn read_doc(path: &Path) -> anyhow::Result<Doc> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     Ok(Doc::from_str(&text))
-}
-
-fn cmd_diff(base: PathBuf, target: PathBuf) -> anyhow::Result<()> {
-    let base_doc = read_doc(&base)?;
-    let target_doc = read_doc(&target)?;
-    let patch = diff(&base_doc, &target_doc);
-
-    // Track the target-side start line so headers read like a unified diff.
-    let mut new_line = 1usize;
-    let mut base_line = 1usize;
-    for hunk in patch.hunks() {
-        // Advance past the unchanged base lines preceding this hunk.
-        let skipped = hunk.base_start + 1 - base_line;
-        new_line += skipped;
-        base_line = hunk.base_start + 1;
-
-        println!(
-            "@@ -{},{} +{},{} @@",
-            hunk.base_start + 1,
-            hunk.remove.len(),
-            new_line,
-            hunk.insert.len()
-        );
-        for line in &hunk.remove {
-            println!("-{line}");
-        }
-        for line in &hunk.insert {
-            println!("+{line}");
-        }
-
-        base_line += hunk.remove.len();
-        new_line += hunk.insert.len();
-    }
-    Ok(())
 }
 
 fn cmd_merge(base: PathBuf, left: PathBuf, right: PathBuf) -> anyhow::Result<i32> {

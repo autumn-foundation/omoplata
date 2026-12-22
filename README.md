@@ -76,7 +76,7 @@ directory); `init`/`status` take a positional path.
 | Command | Description | Example |
 |---------|-------------|---------|
 | `omo init [path]` | Create a new omoplata repository (a `.omoplata/` control dir). | `omo init myrepo` |
-| `omo status [path]` | Show whether a directory is an initialized repository. | `omo status myrepo` |
+| `omo status [path] [--workspace WS] [--queue Q]` | List the files each workspace added (`A`), modified (`M`) or deleted (`D`) against its base: the change's last landing on the queue, or the queue's head when the change was started (ADR-0033). Ignored files are left out. | `omo status myrepo` |
 | `omo hash [--repo DIR] <path>` | Store a file as a blob and print its `sha256:` id (`-` reads stdin). | `omo hash README.md` |
 | `omo cat [--repo DIR] <id>` | Print a stored object: blob bytes, or a tree listing. | `omo cat sha256:…` |
 | `omo repack [--loose] [--repo DIR]` | Fold loose objects and packs into one compressed pack and print its stored and uncompressed sizes (ADR-0024, ADR-0027; also migrates a repository from before packs or before compression). `--loose` writes every packed object back as a loose file, for an older `omo`. | `omo repack` |
@@ -89,6 +89,7 @@ directory); `init`/`status` take a positional path.
 | `omo workspace add <name> <dir> [--from <target>]` | Register a working copy directory for an agent/user workspace; `--from trunk` starts it on trunk's merged head (e.g. an imported git history). | `omo workspace add w1 ./wc --from trunk` |
 | `omo workspace list` | List all active registered workspaces and their working directories. | `omo workspace list` |
 | `omo workspace remove <name>` | Unregister a workspace. | `omo workspace remove w1` |
+| `omo diff [--workspace WS] [--queue Q]` | Show a workspace's changes against the same base as `omo status`, as line diffs (ADR-0033). | `omo diff --workspace w1` |
 | `omo stack [--workspace WS]` | View linear change stack; auto-snapshots working copy modifications into tree commits (P4), leaving out files `.gitignore` excludes unless they are already tracked (ADR-0030). | `omo stack --workspace w1` |
 | `omo switch <target> [--workspace WS] [--force]` | Repoint a workspace at another change (a teammate's `ws/<name>`, a change id, or a landed change) and materialize its live tip into the working dir — the one-liner to switch to someone's work and pull in what landed since. Refuses to clobber uncommitted edits unless `--force`; ignored files stay on disk. | `omo switch ws/agent-2 --workspace agent-1` |
 | `omo absorb <change...>` | Auto-route working copy edits to stack changes by definition identity. | `omo absorb c1 c2` |
