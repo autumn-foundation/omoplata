@@ -229,7 +229,27 @@ what `omo land` merges your change from: the change's last landing, or trunk whe
 you started it. So the list is what you have not landed yet, and work that others
 landed in the meantime is not in it. `--queue <name>` compares with another queue.
 
-A deleted file is listed with `D`, but landing does not remove it from trunk yet.
+#### Deleting files
+
+Delete or rename a file in the workspace and land. `omo status` lists it with `D`,
+and the landing takes it off trunk and says so:
+
+```console
+$ omo land sub-1
+landed submission sub-1: Submission sub-1 landed in queue trunk
+reconciled/trunk: 12 file(s) merged clean, 0 carrying 0 conflict value(s)
+reconciled/trunk: 1 file(s) deleted: old.txt
+```
+
+Only a file the workspace had when you started it or last landed it counts as
+deleted. A workspace added without `--from` starts empty, so the trunk files it
+never had stay on trunk (ADR-0034).
+
+If someone else changed the file you deleted, or deleted the file you changed,
+the landing is refused with `modify/delete` and nothing lands. To delete the new
+version, copy it into your workspace, land, then delete it and land again.
+
+`omo push` does not carry deletions: the remote keeps the file and `omo` warns you.
 
 ### Stack surgery: `absorb` and `reorder`
 
