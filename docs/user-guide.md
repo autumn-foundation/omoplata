@@ -1240,7 +1240,8 @@ resolves it (ADR-0032). In practice:
 - If you remove only some of a block's markers, `omo submit` and `omo land` stop
   and name the file, so a half-finished resolution cannot land.
 - If the file's own text contains seven-character markers, the real conflict is
-  written with longer ones, such as `<<<<<<<< left`.
+  written with longer ones, such as `<<<<<<<< left`. They stay that long in
+  this working copy even if you delete that text.
 - Marker lines you type into a file that has no conflict are only text.
 
 ### Finding and resolving carried values: `omo conflicts` and `omo resolve` (ADR-0011)

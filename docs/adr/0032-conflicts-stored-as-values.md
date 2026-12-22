@@ -72,7 +72,10 @@ flowchart LR
    blocks, as before. If the file's own text already has a marker of seven
    characters, the real ones are written longer. When the workspace is
    snapshotted, only files that were conflicted in its last tip are read for
-   markers, and only markers of that length count. Removing a block resolves
+   markers, and only markers of that length count. The stored value records
+   that length when its text no longer needs it (#68): otherwise deleting the
+   marker-like text would hide the conflict from the next snapshot of the same
+   working copy. Removing a block resolves
    it. A block with missing or misplaced markers is a half-finished resolution:
    `omo submit` and `omo land` refuse it (exit 2) and name the file, and
    `omo switch --force` can still discard it.
@@ -97,7 +100,10 @@ Their landed conflicts are marker text in blobs. The provenance record that
 `omo resolve` uses for bases (ADR-0011) already lists each one by path and
 content. A block that matches a record is lifted into a value when the tree is
 read; other marker text is text. Nothing is rewritten in place, and the next
-landing stores the new form.
+landing stores the new form. Their markers always have seven characters. If
+such a file has other marker-like text and someone edits a side of its
+conflict, nothing tells the two apart, so `omo submit` and `omo land` refuse
+the file until the block is removed.
 
 ## Invariants
 
@@ -111,7 +117,7 @@ landing stores the new form.
 - **V4** the token that stands for a value in a line merge names that value for
   as long as the table grows.
 - **V5** the chosen marker length is one no text line has, so every line of a
-  working copy reads back as what it was.
+  working copy reads back as what it was, however often it is read.
 - **V6** a file is stored as a conflict object exactly when it carries a
   conflict, and a strict queue admits a tree exactly when no file does.
 

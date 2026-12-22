@@ -423,7 +423,7 @@ list of text lines and conflicts whose sides are files again, written with one t
 | **V2** an escaped line is never a marker, and a file made from text carries no conflict | `v2_escaped_is_no_marker`, `v2_text_carries_nothing`, `v2_text_has_no_structure` | fully proven |
 | **V3** a written file reads back as itself, so one file has one stored form | `v3_round_trip`, `v3_injective` | fully proven |
 | **V4** a value's token names that value for as long as the table grows | `v4_token_names_its_value`, `v4_tokens_are_stable` | fully proven |
-| **V5** the chosen marker length is one no text line has, so rendered lines read back as what they were | `v5_marker_length_is_free`, `v5_lines_read_back` | fully proven |
+| **V5** the chosen marker length is one no text line has, so rendered lines read back as what they were; reading the same copy again gives the same lines | `v5_marker_length_is_free`, `v5_lines_read_back`, `v5_rereading_is_stable` | fully proven |
 | **V6** a file is stored as a conflict object exactly when it carries a conflict, and a strict queue admits a tree exactly when no file does | `v6_storage_is_canonical`, `v6_strict_gate_is_exact` | fully proven |
 
 The shipping code (`crates/omoplata-algebra/src/term.rs`, `crates/omoplata-drivers/src/terms.rs`) is
