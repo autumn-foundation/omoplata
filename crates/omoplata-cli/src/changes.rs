@@ -8,7 +8,7 @@ use anyhow::Context;
 use omoplata_algebra::{diff, Doc, Patch};
 use omoplata_store::{EntryKind, Object, ObjectId, Repository};
 use omoplata_work::{
-    workspace_changes, AuthoredBase, ChangeBase, FileChange, FileVersion, OpKind, OpLog,
+    workspace_changes, AuthoredBase, ChangeBase, FileChange, FileVersion, FirstSnapshot, OpLog,
     QueueRegistry, Workspace, WorkspaceChanges, WorkspaceRegistry,
 };
 
@@ -76,19 +76,14 @@ impl<'a> Bases<'a> {
                     .to_owned(),
             ),
         };
-        let first = self.log.operations().iter().find_map(|op| match &op.kind {
-            OpKind::Commit { change, tree, .. } if *change == ws.change => Some(tree),
-            _ => None,
-        });
-        Ok(Base {
-            tree,
-            held: first
-                .map(|tree| parse_id(tree.as_str()))
-                .transpose()?
-                .into_iter()
-                .collect(),
-            label,
-        })
+        let held = match self.log.first_snapshot(ws.change.as_str()) {
+            FirstSnapshot::At(first) => vec![parse_id(first.as_str())?],
+            FirstSnapshot::Unrecorded => Vec::new(),
+            // Which files the workspace held is lost. Listing one too many as
+            // deleted is better than hiding a real deletion.
+            FirstSnapshot::Expired => tree.iter().cloned().collect(),
+        };
+        Ok(Base { tree, held, label })
     }
 
     /// The queue's merged content under `refs`: its `reconciled/` head, or the

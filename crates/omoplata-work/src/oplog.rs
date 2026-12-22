@@ -326,6 +326,11 @@ pub struct Checkpoint {
     /// view does not keep every old snapshot alive.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub views: BTreeMap<u64, BTreeMap<String, CommitId>>,
+    /// The tree each change in `authored` first recorded, for those that still
+    /// had a ref at the horizon (ADR-0033). Missing in checkpoints written
+    /// before it was kept.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub first: BTreeMap<String, CommitId>,
 }
 
 /// The first line of an expired log's file: `{"checkpoint": {...}}`.
@@ -344,6 +349,17 @@ pub enum AuthoredBase {
     Unrecorded,
     /// The change's first snapshot was folded into a checkpoint that kept no
     /// view of that time.
+    Expired,
+}
+
+/// The tree a change first recorded: what [`OpLog::first_snapshot`] returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstSnapshot<'a> {
+    /// The tree of the change's first snapshot.
+    At(&'a CommitId),
+    /// The change has no snapshot in the log.
+    Unrecorded,
+    /// The first snapshot was folded into a checkpoint that did not keep it.
     Expired,
 }
 
@@ -612,6 +628,32 @@ impl OpLog {
         }
     }
 
+    /// The tree of `change`'s first snapshot (`Commit` or `Resolve`), the one
+    /// [`authored_refs`](Self::authored_refs) takes its time from.
+    #[must_use]
+    pub fn first_snapshot(&self, change: &str) -> FirstSnapshot<'_> {
+        if let Some(c) = &self.checkpoint {
+            if c.authored.contains_key(change) {
+                return c
+                    .first
+                    .get(change)
+                    .map_or(FirstSnapshot::Expired, FirstSnapshot::At);
+            }
+        }
+        self.ops
+            .iter()
+            .find_map(|op| match &op.kind {
+                OpKind::Commit {
+                    change: c, tree, ..
+                }
+                | OpKind::Resolve {
+                    change: c, tree, ..
+                } if c.as_str() == change => Some(tree),
+                _ => None,
+            })
+            .map_or(FirstSnapshot::Unrecorded, FirstSnapshot::At)
+    }
+
     /// Fold every operation below transaction time `before` into the log's
     /// [`Checkpoint`], keeping the rest (ADR-0029, `omo op expire`).
     ///
@@ -646,11 +688,22 @@ impl OpLog {
             .as_ref()
             .map(|c| c.authored.clone())
             .unwrap_or_default();
+        let mut first = self
+            .checkpoint
+            .as_ref()
+            .map(|c| c.first.clone())
+            .unwrap_or_default();
         for op in self.ops.iter().take_while(|op| op.seq < to) {
-            if let OpKind::Commit { change, .. } | OpKind::Resolve { change, .. } = &op.kind {
-                authored.entry(change.to_string()).or_insert(op.seq);
+            if let OpKind::Commit { change, tree, .. } | OpKind::Resolve { change, tree, .. } =
+                &op.kind
+            {
+                authored.entry(change.to_string()).or_insert_with(|| {
+                    first.insert(change.to_string(), tree.clone());
+                    op.seq
+                });
             }
         }
+        first.retain(|change, _| refs.contains_key(change));
         let mut views = BTreeMap::new();
         for (change, seq) in &authored {
             if !refs.contains_key(change) || views.contains_key(seq) {
@@ -675,6 +728,7 @@ impl OpLog {
             refs,
             authored,
             views,
+            first,
         });
         ExpireStats {
             from,
@@ -1270,6 +1324,10 @@ mod tests {
             other => panic!("{other:?}"),
         };
         log.expire(5, u64::MAX);
+        let first = commit("a1");
+        assert_eq!(log.first_snapshot("ws/a"), FirstSnapshot::At(&first));
+        assert_eq!(log.first_snapshot("ws/gone"), FirstSnapshot::Expired);
+        assert_eq!(log.first_snapshot("ws/never"), FirstSnapshot::Unrecorded);
         let cp = log.checkpoint().unwrap();
         assert_eq!(cp.authored.get("ws/a"), Some(&1));
         // A change with no ref at the horizon keeps its first seq but no view:

@@ -34,6 +34,9 @@ workspace reverted.
    bury the real changes. A missing file counts as deleted only if the change's
    first snapshot, its tip or its landed tree has it. `omo status` counts the
    others in one line.
+   `omo op expire` keeps each live change's first tree in the checkpoint
+   (`first`) for this. A checkpoint written before that lacks it, and then every
+   missing base file is listed as deleted: hiding a real deletion would be worse.
 
 4. **If the authoring base has expired** (ADR-0029), the last snapshot is the
    base, and `omo status` says so. Landing refuses such a change, but a report

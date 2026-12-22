@@ -378,3 +378,24 @@ fn without_a_merged_head_the_landed_changes_are_the_base() {
     write(&wc, "new.txt", "new\n");
     assert_eq!(changed(&status(dir2.path(), &[])), ["A new.txt"]);
 }
+
+#[test]
+fn a_recorded_deletion_survives_op_log_expiry() {
+    let (dir, wc) = repo_on_trunk();
+    std::fs::remove_file(wc.join("old.txt")).unwrap();
+    omo(dir.path(), &["stack"]);
+    for _ in 0..2 {
+        omo(dir.path(), &["op", "expire", "--keep", "0"]);
+        omo(dir.path(), &["gc", "--grace", "0"]);
+        assert_eq!(changed(&status(dir.path(), &[])), ["D old.txt"]);
+    }
+
+    // A checkpoint from before first snapshots were kept cannot say what the
+    // workspace held, so the missing file is still listed.
+    let log = dir.path().join(".omoplata/oplog.jsonl");
+    let text = std::fs::read_to_string(&log).unwrap();
+    let mut line: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    line["checkpoint"].as_object_mut().unwrap().remove("first");
+    std::fs::write(&log, format!("{line}\n")).unwrap();
+    assert_eq!(changed(&status(dir.path(), &[])), ["D old.txt"]);
+}
