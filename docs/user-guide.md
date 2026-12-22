@@ -172,6 +172,31 @@ workspace: w1 (change: ws/w1)
   stack changes: [ws/w1]
 ```
 
+#### Ignored files
+
+A snapshot leaves out files that a `.gitignore` in the workspace excludes, so
+build output such as `target/` never lands. The patterns work as in git,
+including `.gitignore` files in subdirectories. Your global git excludes file is
+not read, so everyone's snapshot of the same files is the same.
+
+A file the change already tracks stays tracked, even if a pattern matches it. To
+stop tracking one, delete it, run `omo stack`, and create it again. To record a
+file a pattern excludes, add a `!pattern` line for it.
+
+#### Executable files and symlinks
+
+A snapshot records whether a file is executable and records a symlink as a link,
+without following it. Both survive landing and `omo git bridge`. If two people
+change the same symlink or binary file differently, the second landing is refused.
+
+On Windows, a symlink is checked out as a text file holding its target, and a
+file keeps the executable bit it had.
+
+An `omo` from before this was recorded cannot read a repository that uses it, so
+upgrade every machine that shares one. If an older `omo` imported your git
+repository, run `omo git import` again to bring the executable bits and symlinks
+back to `trunk`.
+
 ### Stack surgery: `absorb` and `reorder`
 
 Instead of interactive rebasing, `omo` provides Sapling/jj-style stack surgery:
@@ -615,6 +640,11 @@ which keeps them on your current change) or pass `--force` to discard them:
 $ omo switch ws/agent-2 --workspace agent-1
 error: workspace agent-1 has uncommitted edits — snapshot them with `omo stack` (they stay on change ws/agent-1) or pass --force to discard and switch
 ```
+
+Ignored files are not edits, so they never block a switch, and they stay on disk
+across it: your build cache and local configuration survive. The one exception is
+an ignored file whose path the target change tracks; the tracked version replaces
+it.
 
 Once switched, the workspace *tracks* that change: a later `omo stack` snapshots
 onto it, which is exactly how two people collaborate on one change. To inspect
@@ -1078,8 +1108,9 @@ reconciled/trunk: 3 file(s) merged clean, 0 carrying 0 conflict value(s)
 
 **Bridge the landing back into git.** `omo git bridge` writes one git commit per
 new trunk state since the last run, parented on the commit trunk came from, and
-fast-forwards `omo/trunk` (or `--branch <name>`) in the git repository. File
-modes and unchanged directories are carried over from the parent commit. The
+fast-forwards `omo/trunk` (or `--branch <name>`) in the git repository.
+Executable files and symlinks are written as such, and unchanged directories are
+reused from the parent commit. The
 commit subject is the submission title:
 
 ```console

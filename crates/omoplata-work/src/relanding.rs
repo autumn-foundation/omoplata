@@ -55,42 +55,28 @@ pub fn change_base<'a>(
     })
 }
 
-/// What the trivial three-way step decided for one file ([`trivial_merge`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrivialMerge {
-    /// The result is the change's version, byte for byte.
-    TakeChange,
-    /// The change did not touch the file relative to its base: keep the head.
-    KeepHead,
-}
-
-/// The three-way merge of one file when at most one side changed, or `None`
-/// when both sides changed differently and a merge driver must decide.
+/// The three-way merge of one file when at most one side changed it, or `None`
+/// when both sides changed it differently and it must really be merged. A side
+/// without the file is `None`, so `Some(None)` says the result has no such file.
 ///
-/// If `head` equals `base`, or both sides agree, the result is the change's
-/// version byte for byte (so a resolution landing onto the head it resolved is
-/// not re-rendered); if `change` equals `base`, the change did not touch the
-/// file and the head is kept. This is the step that makes a re-land of
+/// The result is always one side unchanged, so a resolution landing onto the
+/// head it resolved is not re-rendered. This is the step that makes a re-land of
 /// unchanged content a no-op (model E1) and a re-land of an edit exactly that
-/// edit (model E2), given a [`ChangeBase::PriorLanding`] base.
+/// edit (model E2), given a [`ChangeBase::PriorLanding`] base; it is also
+/// `merge3` of `verus/omoplata_git_bridge_model.rs` (T1-T3), path by path.
 #[must_use]
-pub fn trivial_merge(base: &str, head: &str, change: &str) -> Option<TrivialMerge> {
-    if head == base || head == change {
-        Some(TrivialMerge::TakeChange)
-    } else if change == base {
-        Some(TrivialMerge::KeepHead)
+pub fn trivial_merge<'a, T: PartialEq + ?Sized>(
+    base: Option<&'a T>,
+    head: Option<&'a T>,
+    change: Option<&'a T>,
+) -> Option<Option<&'a T>> {
+    if head == change || change == base {
+        Some(head)
+    } else if head == base {
+        Some(change)
     } else {
         None
     }
-}
-
-/// The merged text [`trivial_merge`] decides on, or `None` for a driver merge.
-#[must_use]
-pub fn trivial_three_way<'a>(base: &str, head: &'a str, change: &'a str) -> Option<&'a str> {
-    trivial_merge(base, head, change).map(|t| match t {
-        TrivialMerge::TakeChange => change,
-        TrivialMerge::KeepHead => head,
-    })
 }
 
 #[cfg(test)]
@@ -100,6 +86,10 @@ mod tests {
 
     fn reg<'a>(names: &'a [&'a str]) -> impl Fn(&str) -> bool + 'a {
         move |q| names.contains(&q)
+    }
+
+    fn trivial_three_way<'a>(base: &'a str, head: &'a str, change: &'a str) -> Option<&'a str> {
+        trivial_merge(Some(base), Some(head), Some(change)).flatten()
     }
 
     fn refs(pairs: &[(&str, &str)]) -> BTreeMap<String, CommitId> {
@@ -163,8 +153,8 @@ mod tests {
     fn regression_authoring_base_makes_a_reland_conflict() {
         // The bug: a change landed `v1` onto an empty trunk, then edited to
         // `v2`. From the authoring base (empty) both sides "added" the file.
-        let (authored, landed, head, edited) = ("", "v1", "v1", "v2");
-        assert_eq!(trivial_three_way(authored, head, edited), None);
+        let (landed, head, edited) = ("v1", "v1", "v2");
+        assert_eq!(trivial_merge(None, Some(head), Some(edited)), None);
         // From its landed tip, the edit applies as is.
         assert_eq!(trivial_three_way(landed, head, edited), Some("v2"));
     }

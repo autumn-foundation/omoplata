@@ -47,6 +47,7 @@ mod autorebase;
 mod error;
 mod file_kind;
 mod gc;
+mod ignore_rules;
 mod keyring;
 mod landed_ref;
 mod landing;
@@ -84,7 +85,7 @@ pub use queue::{
     ApprovalShortfall, BatchGates, LandResult, QueueGates, QueuePolicy, QueueRegistry,
     WHOLE_FILE_SUPPORT,
 };
-pub use relanding::{change_base, trivial_merge, trivial_three_way, ChangeBase, TrivialMerge};
+pub use relanding::{change_base, trivial_merge, ChangeBase};
 pub use remote::{copy_closure, Remote, RemoteRegistry};
 pub use revset::{eval, parse, query, MapContext, RevExpr, RevsetContext};
 pub use stack::{absorb, Stack};
@@ -93,5 +94,6 @@ pub use tree_files::{
     TreeFiles,
 };
 pub use workspace::{
-    auto_snapshot, is_dirty, materialize, snapshot, snapshot_onto, Workspace, WorkspaceRegistry,
+    auto_snapshot, checkout, is_dirty, materialize, snapshot, snapshot_workspace, Workspace,
+    WorkspaceRegistry,
 };

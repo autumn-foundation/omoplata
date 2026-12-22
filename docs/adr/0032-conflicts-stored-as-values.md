@@ -35,7 +35,7 @@ hand, or read from an old repository, may not have one.
 
 A file with conflicts is an `Object::Conflict`, and its tree entry has the
 kind `conflict`, or `conflict-exec` for an executable file
-(ADR-0031 merges that bit on its own).
+([ADR-0031](0031-file-kinds-in-trees.md) merges that bit on its own).
 Each record is one line that starts with a tag:
 
 ```text

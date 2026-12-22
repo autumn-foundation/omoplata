@@ -375,6 +375,44 @@ code (`crates/omoplata-work/src/{oplog,gc}.rs`, `crates/omoplata-store/src/colle
 unit tests, the `expire_changes_no_kept_answer` proptest (H1 against `OpLog`), and
 `crates/omoplata-cli/tests/gc.rs`.
 
+`omoplata_ignore_model.rs` — verified as **`14 verified, 0 errors`**, with no `assume` / `admit` /
+`external_body`. It models ignore rules in workspace snapshots (ADR-0030): a working copy and a tree
+are maps from path to content, and the patterns are an uninterpreted predicate on a path and whether
+it is a directory.
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **U1** an ignored file the change does not track never enters a snapshot | `u1_ignored_untracked_never_recorded` | fully proven |
+| **U2** every other file present is recorded with its current content | `u2_admitted_recorded_with_content` | fully proven |
+| **U3** the walk that skips ignored directories with no tracked file below records exactly the U1/U2 files | `u3_pruned_walk_is_exact` | fully proven |
+| **U4** over any history of edits and snapshots, a path that stays ignored and starts untracked is never recorded | `u4_never_enters_a_history` | fully proven |
+| **U5** a checkout holds the target, deletes only recorded files, and keeps an ignored untracked file unless the target needs its path | `u5_*` | fully proven |
+| **U6** a snapshot right after a checkout is the target, if the leftovers are still ignored | `u6_checkout_is_clean` | fully proven |
+
+Dropping the tracked-file exception from the walk makes U3 fail, and a checkout that wipes the whole
+directory makes U5 fail. Glob matching and empty directories are not modelled. The shipping code
+(`crates/omoplata-work/src/{ignore_rules,workspace}.rs`) is guarded by
+`crates/omoplata-work/tests/ignore_rules.rs`, which compares snapshots with `git add -A`, and by
+`crates/omoplata-cli/tests/ignored_files.rs`.
+
+`omoplata_file_kind_model.rs` — verified as **`17 verified, 0 errors`**, with no `assume` / `admit` /
+`external_body`. It models file kinds in trees (ADR-0031): plain, executable, symlink or directory,
+through encoding, merging, scan and checkout, and the git bridge.
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **X1** kind words and git modes read back as written; a tree of plain files and directories keeps its old bytes | `x1_*` | fully proven |
+| **X2** a merge keeps every one-sided change to the executable bit and to the content | `x2_one_sided_changes_survive`, `x2_chmod_meets_edit` | fully proven |
+| **X3** the executable bit always merges, and swapping the sides changes nothing | `x3_bit_always_merges` | fully proven |
+| **X4** a scan right after a checkout records the tree's kinds on every filesystem; one that shows kinds is believed | `x4_*` | fully proven |
+| **X5** the bridge writes the kind's git mode; only a mode the parent's record lost is inherited | `x5_*` | fully proven |
+| **X6** restoring kinds from a fresh import repairs exactly the files whose kind was lost | `x6_*` | fully proven |
+
+Always keeping our side's bit makes X2, X3 and X6 fail; ignoring the previous kind of a symlink in the
+scan makes X4 fail; always inheriting the parent's mode makes X5 fail. The model takes one parent and
+one path at a time, and merging text is left to the kernel models. The shipping code is guarded by its
+unit tests and by `crates/omoplata-cli/tests/file_kinds.rs`.
+
 `omoplata_conflict_term_model.rs` — verified as **`25 verified, 0 errors`**, with no `assume` /
 `admit` / `external_body`. It models files that hold conflicts as values (ADR-0032): a file is a
 list of text lines and conflicts whose sides are files again, written with one tag per line.

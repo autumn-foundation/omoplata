@@ -571,8 +571,7 @@ fn diverged_trunk_merges_and_bridges_a_two_parent_commit() {
     assert_eq!(git(&clone, &["rev-parse", "omo/trunk^1^"]), fork);
     // The script git added keeps its executable bit through the merge.
     assert!(git(&clone, &["ls-tree", "omo/trunk", "tool.sh"]).starts_with("100755"));
-    // A mode-only change on the git side survives too (omo trees hold no
-    // modes; the bridge merges them against the merge base).
+    // A mode-only change on the git side survives too.
     assert!(git(&clone, &["ls-tree", "omo/trunk", "main.rs"]).starts_with("100755"));
     assert!(git(&clone, &["ls-tree", "omo/trunk^1", "main.rs"]).starts_with("100644"));
     git(&clone, &["fsck", "--no-dangling"]);
