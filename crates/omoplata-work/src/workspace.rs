@@ -54,7 +54,7 @@
 //! [`atomic_write`]: omoplata_store::atomic_write
 //! [`Repository::lock`]: omoplata_store::Repository::lock
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use omoplata_algebra::FileTerm;
@@ -67,7 +67,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::WorkError;
 use crate::file_kind::{refuse_symlink_at, write_file, KindReader, PROBE_PREFIX};
 use crate::oplog::{OpKind, OpLog};
-use crate::tree_files::{flatten_tree, read_term, term_object};
+use crate::provenance::LegacyValues;
+use crate::tree_files::{flatten_tree, read_term, term_object, TreeFiles};
 
 /// Control-directory names that a snapshot never descends into and a checkout
 /// never removes: the omoplata store and any colocated git directory.
@@ -294,7 +295,7 @@ pub fn snapshot(repo: &Repository, dir: &Path) -> Result<ObjectId, WorkError> {
 /// A checkout writes a conflict as a marker block. Only a file `previous` says
 /// is conflicted has its markers read back ([`FileTerm::reread`]); in every
 /// other file they are text. A conflicted file moved without edits is
-/// recognized at its new path by its content.
+/// recognized at its new path by its content, once its old path is gone.
 ///
 /// Where the filesystem cannot represent an executable bit or a symlink (as on
 /// Windows), a file keeps the kind it has in `previous`, so a snapshot there
@@ -318,7 +319,7 @@ pub fn snapshot_onto(
         repo,
         kinds: KindReader::new(dir),
         conflicts: match previous {
-            Some(tree) => PriorConflicts::load(repo, tree)?,
+            Some(tree) => PriorConflicts::load(repo, dir, tree)?,
             None => PriorConflicts::default(),
         },
     };
@@ -328,26 +329,37 @@ pub fn snapshot_onto(
     Ok(id)
 }
 
-/// The conflicted files of the tree a working copy came from.
+/// The conflicts of the tree a working copy came from.
 #[derive(Default)]
 struct PriorConflicts {
+    /// Every file of that tree, as recorded.
+    files: TreeFiles,
     by_path: HashMap<String, FileTerm>,
-    /// The same files by the bytes a checkout wrote for them.
-    by_rendering: HashMap<Vec<u8>, FileTerm>,
+    /// Conflicted files that are gone from the working copy, by the bytes a
+    /// checkout wrote for them: a new file with those bytes is one, moved.
+    gone: HashMap<Vec<u8>, FileTerm>,
 }
 
 impl PriorConflicts {
-    fn load(repo: &Repository, tree: &ObjectId) -> Result<Self, WorkError> {
-        let mut out = Self::default();
-        for (path, file) in flatten_tree(repo, tree)? {
-            if !file.kind.is_conflicted() {
+    fn load(repo: &Repository, dir: &Path, tree: &ObjectId) -> Result<Self, WorkError> {
+        let legacy = LegacyValues::load(repo);
+        let old: HashSet<&str> = legacy.paths().collect();
+        let mut out = Self {
+            files: flatten_tree(repo, tree)?,
+            ..Self::default()
+        };
+        for (path, file) in &out.files {
+            if !file.kind.is_conflicted() && !old.contains(path.as_str()) {
                 continue;
             }
-            if let Some(term) = read_term(repo, &file)? {
-                out.by_rendering
-                    .insert(term.render().into_bytes(), term.clone());
-                out.by_path.insert(path, term);
+            let term = read_term(repo, file)?.map(|term| legacy.lift(path, term));
+            let Some(term) = term.filter(FileTerm::is_conflicted) else {
+                continue;
+            };
+            if std::fs::symlink_metadata(dir.join(path)).is_err() {
+                out.gone.insert(term.render().into_bytes(), term.clone());
             }
+            out.by_path.insert(path.clone(), term);
         }
         Ok(out)
     }
@@ -360,18 +372,27 @@ impl PriorConflicts {
         kind: EntryKind,
         bytes: Vec<u8>,
     ) -> Result<(EntryKind, Object), WorkError> {
-        if kind.is_regular_file() {
-            if let Some(term) = self.by_rendering.get(&bytes) {
-                return Ok(term_object(kind, term.clone()));
-            }
-            if let (Some(term), Ok(text)) = (self.by_path.get(path), std::str::from_utf8(&bytes)) {
-                let term = term.reread(text).map_err(|_| WorkError::HalfResolved {
-                    path: path.to_owned(),
-                })?;
-                return Ok(term_object(kind, term));
-            }
+        let blob = Blob::new(bytes);
+        let plain = Object::Blob(blob.clone());
+        if !kind.is_regular_file() || self.by_path.is_empty() {
+            return Ok((kind, plain));
         }
-        Ok((kind, Object::Blob(Blob::new(bytes))))
+        // An untouched file is what it was, whatever it looks like. That also
+        // keeps a checkout of a tree older than ADR-0032 from looking edited.
+        if self.files.get(path).is_some_and(|f| f.id == plain.id()) {
+            return Ok((kind, plain));
+        }
+        if let Some(term) = self.gone.get(blob.bytes()) {
+            return Ok(term_object(kind, term.clone()));
+        }
+        if let (Some(term), Ok(text)) = (self.by_path.get(path), std::str::from_utf8(blob.bytes()))
+        {
+            let term = term.reread(text).map_err(|_| WorkError::HalfResolved {
+                path: path.to_owned(),
+            })?;
+            return Ok(term_object(kind, term));
+        }
+        Ok((kind, plain))
     }
 }
 
@@ -695,6 +716,64 @@ mod tests {
         write(&wc, "moved.rs", "top\na\n");
         let resolved = snapshot_onto(&repo, &wc, Some(&moved)).unwrap();
         assert!(!crate::read_terms(&repo, &resolved).unwrap()["moved.rs"].is_conflicted());
+    }
+
+    #[test]
+    fn a_clean_file_that_equals_a_rendered_conflict_stays_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        let wc = dir.path().join("wc");
+        materialize(&repo, &conflicted(&repo, "lib.rs"), &wc).unwrap();
+        let text = std::fs::read_to_string(wc.join("lib.rs")).unwrap();
+        let mut files = crate::read_terms(&repo, &conflicted(&repo, "lib.rs")).unwrap();
+        files.insert("same.md".to_owned(), FileTerm::from_text(&text));
+        let tree = crate::tree_files::write_terms(&repo, &files).unwrap();
+        write(&wc, "same.md", &text);
+        assert_eq!(snapshot_onto(&repo, &wc, Some(&tree)).unwrap(), tree);
+        // Not even a new copy, while the conflict is still in its place, or
+        // the untouched file once the conflict is deleted.
+        write(&wc, "copy.md", &text);
+        let next = snapshot_onto(&repo, &wc, Some(&tree)).unwrap();
+        assert!(!crate::read_terms(&repo, &next).unwrap()["copy.md"].is_conflicted());
+        std::fs::remove_file(wc.join("copy.md")).unwrap();
+        std::fs::remove_file(wc.join("lib.rs")).unwrap();
+        let next = snapshot_onto(&repo, &wc, Some(&tree)).unwrap();
+        assert!(!crate::read_terms(&repo, &next).unwrap()["same.md"].is_conflicted());
+    }
+
+    #[test]
+    fn a_conflict_from_an_older_version_survives_edits_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        let old = "{\n    <<<<<<< left\na\n=======\nb\n>>>>>>> right\n}\n";
+        let files = [("lib.rs".to_owned(), FileTerm::from_text(old))].into();
+        let tree = crate::tree_files::write_terms(&repo, &files).unwrap();
+        let record = crate::provenance::ConflictProvenance {
+            queue: "trunk".into(),
+            path: "lib.rs".into(),
+            definition: None,
+            change: "ws/a".into(),
+            base: None,
+            onto: vec!["a".into()],
+            mine: vec!["b".into()],
+            in_tree: false,
+        };
+        crate::provenance::save_provenance(&repo, &record).unwrap();
+        let wc = dir.path().join("wc");
+        materialize(&repo, &tree, &wc).unwrap();
+        // Untouched, it is not an edit.
+        assert_eq!(snapshot_onto(&repo, &wc, Some(&tree)).unwrap(), tree);
+        write(&wc, "lib.rs", &old.replace("\na\n", "\na2\n"));
+        let next = snapshot_onto(&repo, &wc, Some(&tree)).unwrap();
+        let read = crate::read_terms(&repo, &next).unwrap();
+        assert_eq!(
+            read["lib.rs"].render(),
+            "{\n<<<<<<< left\n    a2\n=======\n    b\n>>>>>>> right\n}\n"
+        );
+        assert!(read["lib.rs"].is_conflicted());
+        write(&wc, "lib.rs", &old.replace("=======\n", ""));
+        let err = snapshot_onto(&repo, &wc, Some(&tree)).unwrap_err();
+        assert!(matches!(err, WorkError::HalfResolved { .. }));
     }
 
     #[test]

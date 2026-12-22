@@ -134,6 +134,9 @@ One of those tests lands this repository's own source on a strict queue.
 - A value is recognized in a working copy through the workspace's last tip. If
   a conflicted file is renamed **and** edited in one snapshot, its markers
   become text. A rename alone is recognized.
+- In an old repository, a file can hold both a real conflict and its own
+  seven-character markers. Editing that file turns the conflict into text;
+  `omo resolve` still resolves it as a value.
 - In an old repository, a conflict nested in another's side was never recorded,
   so the inner one stays text inside the outer one's side.
 - `omo conflicts <file>`, `omo merge-file` and `omo rebase` work on loose files

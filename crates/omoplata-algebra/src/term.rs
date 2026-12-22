@@ -263,7 +263,9 @@ impl Open {
                 Some(&mut self.right),
             ] {
                 if let Some(FileLine::Text(first)) = side.and_then(|s| s.first_mut()) {
-                    first.insert_str(0, &self.indent);
+                    if !first.starts_with(char::is_whitespace) {
+                        first.insert_str(0, &self.indent);
+                    }
                 }
             }
         }
@@ -387,9 +389,11 @@ impl FileTerm {
         let len = self.marker_len();
         let mut out = Self {
             lines: read_blocks(edited.split('\n').map(|l| match marker_shape(l) {
+                // `render` never indents a marker; versions before ADR-0032
+                // left the indentation of a side's first line on it.
                 Some((kind, n)) if n == len => Lexed::Marker {
                     kind,
-                    indent: String::new(),
+                    indent: l[..l.len() - l.trim_start().len()].to_owned(),
                 },
                 _ => Lexed::Line(FileLine::Text(l.to_owned())),
             }))?,
@@ -397,10 +401,12 @@ impl FileTerm {
         let same_count = out.conflicts().count() == self.conflicts().count();
         let before: Vec<&ConflictTerm> = self.conflicts().collect();
         out.restore_bases(|i, c| {
-            before
-                .iter()
-                .find(|b| b.same_sides(c))
-                .or_else(|| before.get(i).filter(|_| same_count))
+            // Two conflicts may have equal sides and different bases, so the
+            // one in the same place comes first.
+            let here = before.get(i).filter(|_| same_count);
+            here.filter(|b| b.same_sides(c))
+                .or_else(|| before.iter().find(|b| b.same_sides(c)))
+                .or(here)
                 .and_then(|b| b.base.clone())
         });
         Ok(out)
