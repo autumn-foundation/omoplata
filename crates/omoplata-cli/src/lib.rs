@@ -33,10 +33,11 @@ use omoplata_sem::{
 };
 use omoplata_store::{EntryKind, Object, ObjectId, Repository};
 use omoplata_work::{
-    absorb, auto_snapshot, land_submission_in_queue, AuthoredBase, BatchGates, LandingQueue,
-    MapContext, OpKind, OpLog, QueueGates, QueuePolicy, QueueRegistry, RebaseEngine,
-    RemoteRegistry, Stack, Workspace, WorkspaceRegistry,
+    absorb, auto_snapshot, build_tree, flatten_tree, land_submission_in_queue, AuthoredBase,
+    BatchGates, LandingQueue, MapContext, OpKind, OpLog, QueueGates, QueuePolicy, QueueRegistry,
+    RebaseEngine, RemoteRegistry, Stack, TreeFile, TreeFiles, Workspace, WorkspaceRegistry,
 };
+use tree_merge::{ConflictKind, MergedContent, MergedFile};
 
 /// omoplata: a version control system with a verified merge kernel.
 #[derive(Debug, Parser)]
@@ -2123,225 +2124,179 @@ fn reconcile_core(
     subs: &[Submission],
     base_queues: &std::collections::BTreeMap<ChangeId, String>,
 ) -> anyhow::Result<Reconciliation> {
-    let scratch = repo
-        .control_dir()
-        .join("tmp")
-        .join(format!("reconcile-{}", std::process::id()));
-    let base_dir = scratch.join("out");
-    std::fs::create_dir_all(&base_dir)
-        .with_context(|| format!("creating {}", base_dir.display()))?;
+    let refs_now = log.refs_now();
 
-    let run = || -> anyhow::Result<Reconciliation> {
-        let refs_now = log.refs_now();
+    // The accumulator starts at the queue's *current* merged trunk — the
+    // `reconciled/<queue>` head each change is being reconciled onto.
+    let mut acc = trunk_files(repo, registry, &refs_now, &policy.name)?;
+    let mut conflicted: BTreeSet<String> = BTreeSet::new();
+    let mut unmergeable: std::collections::BTreeMap<String, ConflictKind> =
+        std::collections::BTreeMap::new();
 
-        // The accumulator starts at the queue's *current* merged trunk — the
-        // `reconciled/<queue>` head each change is being reconciled onto.
-        let mut acc = materialize_trunk(
-            repo,
-            registry,
-            &refs_now,
-            &policy.name,
-            &scratch.join("head"),
-        )?;
+    // Fold each change onto the head using *its own* base — the queue's
+    // landed state as of when the change was authored (cross-time, ADR-0010).
+    // `merge(base_C, left = head, right = change)` is a valid three-way
+    // because the head descends from `base_C` (trunk only advances), so
+    // intervening lands and the change's edit combine, and a change built
+    // against an older trunk no longer looks like it reverted what landed
+    // since. For simultaneous work `base_C` equals the head, collapsing to
+    // the previous behavior.
+    for change_id in subs.iter().flat_map(|sub| &sub.changes) {
+        let Some(tip) = refs_now.get(change_id.as_str()) else {
+            continue;
+        };
+        let Ok(oid) = tip.as_str().parse::<ObjectId>() else {
+            continue;
+        };
+        let content = flatten_tree(repo, &oid)?;
 
-        let mut conflicted: BTreeSet<String> = BTreeSet::new();
-
-        // Fold each change onto the head using *its own* base — the queue's
-        // landed state as of when the change was authored (cross-time, ADR-0010).
-        // `merge(base_C, left = head, right = change)` is a valid three-way
-        // because the head descends from `base_C` (trunk only advances), so
-        // intervening lands and the change's edit combine, and a change built
-        // against an older trunk no longer looks like it reverted what landed
-        // since. For simultaneous work `base_C` equals the head, collapsing to
-        // the previous behavior.
-        let mut change_seq = 0usize;
-        for sub in subs {
-            for change_id in &sub.changes {
-                let Some(tip) = refs_now.get(change_id.as_str()) else {
-                    continue;
-                };
-                let Ok(oid) = tip.as_str().parse::<ObjectId>() else {
-                    continue;
-                };
-
-                // The change's content.
-                let content_dir = scratch.join(format!("change-{change_seq}"));
-                std::fs::create_dir_all(&content_dir)?;
-                omoplata_work::materialize(repo, &oid, &content_dir)?;
-                let content = read_tree_files(&content_dir);
-
-                // The change's true base (ADR-0023). A change already landed
-                // on this queue diffs from its own landed tip: that content is
-                // in the head now, so only the edit since is new. Otherwise it
-                // is the queue's landed state as of its first snapshot (its
-                // authoring time), or the current head for a change with no
-                // recorded commit. A backport names the *source* queue it was
-                // authored against instead, so the three-way is a cherry-pick
-                // onto the target head (#36).
-                let base_queue = base_queues.get(change_id).unwrap_or(&policy.name);
-                let change_base_dir = scratch.join(format!("base-{change_seq}"));
-                let is_registered = |q: &str| registry.get(q).is_some();
-                let base = match omoplata_work::change_base(
-                    &refs_now,
-                    &policy.name,
-                    change_id,
-                    is_registered,
-                ) {
-                    omoplata_work::ChangeBase::PriorLanding(landed) => {
-                        let landed: ObjectId = landed.as_str().parse().map_err(|_| {
-                            anyhow::anyhow!(
-                                "change {change_id} landed tip {landed} is not a valid object id"
-                            )
-                        })?;
-                        std::fs::create_dir_all(&change_base_dir)
-                            .with_context(|| format!("creating {}", change_base_dir.display()))?;
-                        omoplata_work::materialize(repo, &landed, &change_base_dir)?;
-                        read_tree_files(&change_base_dir)
-                    }
-                    omoplata_work::ChangeBase::Authored => {
-                        match log.authored_refs(change_id.as_str()) {
-                            AuthoredBase::At(refs) => materialize_trunk(
-                                repo,
-                                registry,
-                                &refs,
-                                base_queue,
-                                &change_base_dir,
-                            )?,
-                            AuthoredBase::Unrecorded => acc.clone(),
-                            // Guessing a later base could silently revert
-                            // other work, so refuse instead (ADR-0029).
-                            AuthoredBase::Expired => anyhow::bail!(
-                                "change {change_id} was authored before the op-log horizon \
-                                 and its authoring base was not kept; snapshot it again \
-                                 to give it a new base"
-                            ),
-                        }
-                    }
-                };
-                change_seq += 1;
-
-                for (path, version) in &content {
-                    let base_text = base.get(path).map_or("", String::as_str);
-                    let left = acc.get(path).map_or("", String::as_str);
-                    // Trivial three-way cases need no driver: when only one
-                    // side changed, the result is exactly that side (byte for
-                    // byte — a resolution landing onto the head it resolved
-                    // must not be re-rendered).
-                    match omoplata_work::trivial_merge(base_text, left, version) {
-                        Some(omoplata_work::TrivialMerge::TakeChange) => {
-                            acc.insert(path.clone(), version.clone());
-                            continue;
-                        }
-                        Some(omoplata_work::TrivialMerge::KeepHead) => continue,
-                        None => {}
-                    }
-                    // Every merge that reaches the reconciled trunk passes the
-                    // kernel's admission gate (I8): a driver proposal the
-                    // kernel cannot check is replaced by the kernel's own merge
-                    // or becomes a carried conflict value, never landed as is.
-                    let gated = omoplata_drivers::admitted_merge(&MergeInput {
-                        base: base_text,
-                        left,
-                        right: version,
-                        path,
+        // The change's true base (ADR-0023). A change already landed
+        // on this queue diffs from its own landed tip: that content is
+        // in the head now, so only the edit since is new. Otherwise it
+        // is the queue's landed state as of its first snapshot (its
+        // authoring time), or the current head for a change with no
+        // recorded commit. A backport names the *source* queue it was
+        // authored against instead, so the three-way is a cherry-pick
+        // onto the target head (#36).
+        let base_queue = base_queues.get(change_id).unwrap_or(&policy.name);
+        let is_registered = |q: &str| registry.get(q).is_some();
+        let base =
+            match omoplata_work::change_base(&refs_now, &policy.name, change_id, is_registered) {
+                omoplata_work::ChangeBase::PriorLanding(landed) => {
+                    let landed: ObjectId = landed.as_str().parse().map_err(|_| {
+                        anyhow::anyhow!(
+                            "change {change_id} landed tip {landed} is not a valid object id"
+                        )
                     })?;
-                    if let Verdict::Replaced { reason } | Verdict::Downgraded { reason } =
-                        &gated.verdict
-                    {
-                        eprintln!(
-                            "kernel: {path}: {} proposal not admitted ({reason})",
-                            gated.proposer
-                        );
-                    }
-                    let out = gated.output;
-                    if !out.conflicts.is_empty() {
-                        conflicted.insert(path.clone());
-                        // Remember base/onto/mine for `omo resolve show`.
-                        resolve::record_provenance(
-                            repo,
-                            &policy.name,
-                            change_id,
-                            path,
-                            base_text,
-                            left,
-                            &out.merged,
-                        );
-                    }
-                    acc.insert(path.clone(), out.merged);
+                    flatten_tree(repo, &landed)?
                 }
-            }
-        }
+                omoplata_work::ChangeBase::Authored => {
+                    match log.authored_refs(change_id.as_str()) {
+                        AuthoredBase::At(refs) => trunk_files(repo, registry, &refs, base_queue)?,
+                        AuthoredBase::Unrecorded => acc.clone(),
+                        // Guessing a later base could silently revert
+                        // other work, so refuse instead (ADR-0029).
+                        AuthoredBase::Expired => anyhow::bail!(
+                            "change {change_id} was authored before the op-log horizon \
+                     and its authoring base was not kept; snapshot it again \
+                     to give it a new base"
+                        ),
+                    }
+                }
+            };
 
-        // Materialize the reconciled content and snapshot it into a tree.
-        for (path, text) in &acc {
-            let p = base_dir.join(path);
-            if let Some(parent) = p.parent() {
-                std::fs::create_dir_all(parent)?;
+        for (path, version) in &content {
+            let (before, head) = (base.get(path), acc.get(path));
+            // Trivial three-way cases need no merge: when only one side
+            // changed, the result is exactly that side (byte for byte — a
+            // resolution landing onto the head it resolved must not be
+            // re-rendered).
+            let merged = match tree_merge::trivial(before, head, Some(version)) {
+                Some(Some(file)) => file.clone(),
+                Some(None) => continue, // unchanged here, deleted from the head
+                None => match tree_merge::merge_file(repo, path, before, head, version)? {
+                    Ok(MergedFile { kind, content }) => {
+                        let id = match content {
+                            MergedContent::Unchanged(id) => id,
+                            MergedContent::Gated(gated) => {
+                                let out = gated.output;
+                                if !out.conflicts.is_empty() {
+                                    conflicted.insert(path.clone());
+                                    // Remember base/onto/mine for `omo resolve show`.
+                                    let text = |file: Option<&TreeFile>| {
+                                        file.map_or_else(
+                                            || Ok(None),
+                                            |f| tree_merge::file_text(repo, f),
+                                        )
+                                    };
+                                    resolve::record_provenance(
+                                        repo,
+                                        &policy.name,
+                                        change_id,
+                                        path,
+                                        &text(before)?.unwrap_or_default(),
+                                        &text(head)?.unwrap_or_default(),
+                                        &out.merged,
+                                    );
+                                }
+                                repo.write_blob(out.merged.into_bytes())?
+                            }
+                        };
+                        TreeFile { kind, id }
+                    }
+                    Err(kind) => {
+                        unmergeable.insert(path.clone(), kind);
+                        continue;
+                    }
+                },
+            };
+            if head.is_none() && !tree_merge::make_room(&mut acc, &base, &content, path) {
+                unmergeable.insert(path.clone(), ConflictKind::FileDirectory);
+                continue;
             }
-            std::fs::write(&p, text)?;
+            acc.insert(path.clone(), merged);
         }
-        let tip = omoplata_work::snapshot(repo, &base_dir)?;
+    }
 
-        // Every file type counts (#36): a line-driver conflict in a `.txt`
-        // is as much a carried value as a structural one in a `.rs`.
-        let carried: usize = acc
+    // Only text can carry a conflict value (§5.4), so these cannot land at all.
+    if !unmergeable.is_empty() {
+        let paths: Vec<String> = unmergeable
             .iter()
-            .map(|(path, text)| omoplata_drivers::carried_value_count(path, text))
-            .sum();
-        Ok(Reconciliation {
-            tip,
-            files: acc.len(),
-            carried,
-            conflicted: conflicted.into_iter().collect(),
-        })
-    };
+            .map(|(path, kind)| format!("{path} ({})", kind.as_str()))
+            .collect();
+        anyhow::bail!(
+            "queue {}: {} path(s) changed on both sides and cannot be merged or carried as a \
+             conflict value: {}; nothing landed — make them match the queue's head, or land the \
+             rest without them",
+            policy.name,
+            paths.len(),
+            paths.join(", ")
+        );
+    }
 
-    let out = run();
-    let _ = std::fs::remove_dir_all(&scratch);
-    out
+    let tip = build_tree(repo, &acc)?;
+    Ok(Reconciliation {
+        tip,
+        files: acc.len(),
+        carried: carried_values_in(repo, &acc)?,
+        conflicted: conflicted.into_iter().collect(),
+    })
+}
+
+/// How many conflict values (§5.4) `files` carry. Every text file counts (#36):
+/// a line-driver conflict in a `.txt` is as much a carried value as a structural
+/// one in a `.rs`.
+fn carried_values_in(repo: &Repository, files: &TreeFiles) -> anyhow::Result<usize> {
+    let mut carried = 0;
+    for (path, file) in files {
+        if let Some(text) = tree_merge::file_text(repo, file)? {
+            carried += omoplata_drivers::carried_value_count(path, &text);
+        }
+    }
+    Ok(carried)
 }
 
 /// The queue's **merged trunk** content, keyed by path: the maintained
 /// `reconciled/<queue>` head if one exists (a true structural merge of
 /// concurrent same-file work), otherwise the per-change ref overlay
-/// ([`materialize_queue_base`]).
+/// ([`queue_base_files`]).
 ///
 /// Preferring the reconciled head matters: the overlay is last-wins per file, so
 /// when two landed changes touch one file it silently keeps only one — the very
 /// bug reconciliation exists to fix. Folding onto the reconciled head (and using
 /// it as the historical base via `refs_at`) keeps the merge correct across time.
-fn materialize_trunk(
+fn trunk_files(
     repo: &Repository,
     registry: &QueueRegistry,
     refs: &std::collections::BTreeMap<String, CommitId>,
     queue: &str,
-    into: &Path,
-) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+) -> anyhow::Result<TreeFiles> {
     if let Some(tip) = refs.get(&format!("reconciled/{queue}")) {
         if let Ok(oid) = tip.as_str().parse::<ObjectId>() {
-            std::fs::create_dir_all(into)
-                .with_context(|| format!("creating {}", into.display()))?;
-            omoplata_work::materialize(repo, &oid, into)?;
-            return Ok(read_tree_files(into));
+            return Ok(flatten_tree(repo, &oid)?);
         }
     }
-    materialize_queue_base(repo, registry, refs, queue, into, None)
-}
-
-/// Read a materialized tree directory into `tree-relative path -> content`.
-fn read_tree_files(dir: &Path) -> std::collections::BTreeMap<String, String> {
-    let mut files = std::collections::BTreeMap::new();
-    for file in files_under(dir) {
-        if let Ok(text) = std::fs::read_to_string(&file) {
-            let rel = file
-                .strip_prefix(dir)
-                .unwrap_or(&file)
-                .to_string_lossy()
-                .into_owned();
-            files.insert(rel, text);
-        }
-    }
-    files
+    queue_base_files(repo, registry, refs, queue, None)
 }
 
 /// Point `reconciled/<queue>` at a merged tree, appending a `SetRef` op.
@@ -2638,94 +2593,94 @@ fn commutation_witness(
     reviewed: &ObjectId,
     current: &ObjectId,
 ) -> anyhow::Result<Result<String, Vec<String>>> {
-    let scratch = repo
-        .control_dir()
-        .join("tmp")
-        .join(format!("backport-{}", std::process::id()));
-    std::fs::create_dir_all(&scratch).with_context(|| format!("creating {}", scratch.display()))?;
+    let reviewed_map = flatten_tree(repo, reviewed)?;
+    let current_map = flatten_tree(repo, current)?;
+    // The change's own authored support is recovered against the source
+    // queue *minus this change's own landed ref* — so what remains is the
+    // definition text the review contributed on top of everything else.
+    // `Ssrc`: the source queue's landed truth with this change's own ref
+    // removed, so a definition that `current` shares with it can only have
+    // come from an intervening landing (not from this change).
+    let ssrc = queue_base_files(repo, registry, refs, source_queue, Some(change.as_str()))?;
 
-    let run = || -> anyhow::Result<Result<String, Vec<String>>> {
-        let reviewed_map = materialize_commit_map(repo, reviewed, &scratch.join("reviewed"))?;
-        let current_map = materialize_commit_map(repo, current, &scratch.join("current"))?;
-        // The change's own authored support is recovered against the source
-        // queue *minus this change's own landed ref* — so what remains is the
-        // definition text the review contributed on top of everything else.
-        // `Ssrc`: the source queue's landed truth with this change's own ref
-        // removed, so a definition that `current` shares with it can only have
-        // come from an intervening landing (not from this change).
-        let ssrc = materialize_queue_base(
-            repo,
-            registry,
-            refs,
-            source_queue,
-            &scratch.join("ssrc"),
-            Some(change.as_str()),
-        )?;
+    let mut files: BTreeSet<&String> = BTreeSet::new();
+    files.extend(reviewed_map.keys());
+    files.extend(current_map.keys());
 
-        let mut files: BTreeSet<&String> = BTreeSet::new();
-        files.extend(reviewed_map.keys());
-        files.extend(current_map.keys());
-
-        let mut moved_defs: Vec<String> = Vec::new();
-        let mut disturbed: Vec<String> = Vec::new();
-        for file in files {
-            let reviewed_text = reviewed_map.get(file).map_or("", String::as_str);
-            let current_text = current_map.get(file).map_or("", String::as_str);
-            if reviewed_text == current_text {
-                continue; // the move left this file untouched
-            }
-            let ssrc_text = ssrc.get(file).map_or("", String::as_str);
-            let is_rs = file.ends_with(".rs");
-            let moved = support_of(reviewed_text, current_text, is_rs);
-            let novel = support_of(ssrc_text, current_text, is_rs);
-            // A moved definition that also differs from the source queue's
-            // landed truth is content the move invented — unreviewed, and not
-            // from any intervening landing. That breaks the carry.
-            for def in moved.intersection(&novel) {
-                disturbed.push(format!("{file} ({})", pretty_def(def)));
-            }
-            for def in &moved {
-                moved_defs.push(format!("{file} ({})", pretty_def(def)));
-            }
+    let mut moved_defs: Vec<String> = Vec::new();
+    let mut disturbed: Vec<String> = Vec::new();
+    for file in files {
+        let (reviewed, current) = (reviewed_map.get(file), current_map.get(file));
+        if reviewed == current {
+            continue; // the move left this file untouched
         }
-
-        if !disturbed.is_empty() {
-            disturbed.sort();
-            disturbed.dedup();
-            return Ok(Err(disturbed));
+        let moved = support_of(repo, file, reviewed, current)?;
+        let novel = support_of(repo, file, ssrc.get(file), current)?;
+        // A moved definition that also differs from the source queue's
+        // landed truth is content the move invented — unreviewed, and not
+        // from any intervening landing. That breaks the carry.
+        for def in moved.intersection(&novel) {
+            disturbed.push(format!("{file} ({})", pretty_def(def)));
         }
-        moved_defs.sort();
-        moved_defs.dedup();
-        let detail = if moved_defs.is_empty() {
-            "no definitions moved".to_owned()
-        } else {
-            moved_defs.join(", ")
-        };
-        Ok(Ok(format!(
-            "commutation (Tier-0 disjoint support, I10): the move rebased past {} definition(s) \
-             [{detail}], each matching {source_queue}'s landed history — no definition the review \
-             approved was altered",
-            moved_defs.len()
-        )))
+        for def in &moved {
+            moved_defs.push(format!("{file} ({})", pretty_def(def)));
+        }
+    }
+
+    if !disturbed.is_empty() {
+        disturbed.sort();
+        disturbed.dedup();
+        return Ok(Err(disturbed));
+    }
+    moved_defs.sort();
+    moved_defs.dedup();
+    let detail = if moved_defs.is_empty() {
+        "no definitions moved".to_owned()
+    } else {
+        moved_defs.join(", ")
     };
-
-    let out = run();
-    let _ = std::fs::remove_dir_all(&scratch);
-    out
+    Ok(Ok(format!(
+        "commutation (Tier-0 disjoint support, I10): the move rebased past {} definition(s) \
+         [{detail}], each matching {source_queue}'s landed history — no definition the review \
+         approved was altered",
+        moved_defs.len()
+    )))
 }
+
+/// The support key of a file's kind: executable, symlink or plain (ADR-0031).
+const KIND_SUPPORT: &str = "<file kind>";
 
 /// The support of a `base → new` edit at definition granularity, matching the
 /// Tier-0 batch check: no support if unchanged, `rust_support` for `.rs` files
-/// (whole-file token if unparseable), the whole-file token otherwise.
-fn support_of(base: &str, new: &str, is_rs: bool) -> BTreeSet<String> {
-    if base == new {
-        return BTreeSet::new();
+/// (whole-file token if unparseable), the whole-file token otherwise. A changed
+/// file kind is support of its own, so a `chmod +x` is never invisible.
+fn support_of(
+    repo: &Repository,
+    path: &str,
+    base: Option<&TreeFile>,
+    new: Option<&TreeFile>,
+) -> anyhow::Result<BTreeSet<String>> {
+    let mut support = BTreeSet::new();
+    if base.map(|f| &f.id) != new.map(|f| &f.id) {
+        let text = |file: Option<&TreeFile>| {
+            file.map_or_else(
+                || Ok(Some(String::new())),
+                |f| tree_merge::file_text(repo, f),
+            )
+        };
+        let by_definition = match (text(base)?, text(new)?) {
+            (Some(base), Some(new)) if base == new => Some(BTreeSet::new()),
+            (Some(base), Some(new)) if path.ends_with(".rs") => {
+                omoplata_work::rust_support(&base, &new)
+            }
+            _ => None,
+        };
+        support = by_definition.unwrap_or_else(whole_file_support);
     }
-    if is_rs {
-        omoplata_work::rust_support(base, new).unwrap_or_else(whole_file_support)
-    } else {
-        whole_file_support()
+    if base.map(|f| f.kind) != new.map(|f| f.kind) {
+        support.insert(KIND_SUPPORT.to_owned());
     }
+    Ok(support)
 }
 
 /// A human-readable definition label — the opaque whole-file token renders as
@@ -2733,32 +2688,11 @@ fn support_of(base: &str, new: &str, is_rs: bool) -> BTreeSet<String> {
 fn pretty_def(key: &str) -> String {
     if key == omoplata_work::WHOLE_FILE_SUPPORT {
         "whole file".to_owned()
+    } else if key == KIND_SUPPORT {
+        "file kind".to_owned()
     } else {
         key.to_owned()
     }
-}
-
-/// Materialize a commit's tree into `into` and read it back as
-/// `tree-relative path -> content`.
-fn materialize_commit_map(
-    repo: &Repository,
-    oid: &ObjectId,
-    into: &Path,
-) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
-    std::fs::create_dir_all(into).with_context(|| format!("creating {}", into.display()))?;
-    omoplata_work::materialize(repo, oid, into)?;
-    let mut map = std::collections::BTreeMap::new();
-    for file in files_under(into) {
-        if let Ok(text) = std::fs::read_to_string(&file) {
-            let rel = file
-                .strip_prefix(into)
-                .unwrap_or(&file)
-                .to_string_lossy()
-                .into_owned();
-            map.insert(rel, text);
-        }
-    }
-    Ok(map)
 }
 
 /// Find the queue (and landed tip) a change is already landed in, if any:
@@ -2820,63 +2754,43 @@ fn observe_batch_gates(
     let observe = || -> anyhow::Result<BatchGates> {
         // 1. Base overlay: the target queue's currently-landed content, keyed
         //    by tree-relative path (later landed refs overlay earlier).
-        let base =
-            materialize_queue_base(repo, registry, refs, queue, &scratch.join("base"), None)?;
+        let base = queue_base_files(repo, registry, refs, queue, None)?;
 
-        // 2. Per submission: the support of each file relative to base.
+        // 2. Per submission: the support of each file relative to base, and the
+        //    conflict values its content carries.
         let mut manifests = Vec::new();
+        let mut carried_values = 0usize;
         for (sid, tips) in sub_tips {
-            let sub_dir =
-                content_dir.join(format!("sub-{}", sid.as_str().replace(['/', '\\'], "_")));
-            let mut files: std::collections::BTreeMap<String, String> =
-                std::collections::BTreeMap::new();
+            let mut files = TreeFiles::new();
             for (i, tip) in tips.iter().enumerate() {
-                let dir = sub_dir.join(format!("change-{i}"));
-                std::fs::create_dir_all(&dir)?;
-                omoplata_work::materialize(repo, tip, &dir)?;
-                for file in files_under(&dir) {
-                    if let Ok(text) = std::fs::read_to_string(&file) {
-                        let rel = file
-                            .strip_prefix(&dir)
-                            .unwrap_or(&file)
-                            .to_string_lossy()
-                            .into_owned();
-                        files.insert(rel, text);
-                    }
+                let change = flatten_tree(repo, tip)?;
+                carried_values += carried_values_in(repo, &change)?;
+                files.extend(change);
+                if policy.validate.is_some() {
+                    let sub = sid.as_str().replace(['/', '\\'], "_");
+                    let dir = content_dir.join(format!("sub-{sub}/change-{i}"));
+                    omoplata_work::materialize(repo, tip, &dir)?;
                 }
             }
 
             let mut manifest: std::collections::BTreeMap<String, BTreeSet<String>> =
                 std::collections::BTreeMap::new();
-            for (rel, text) in &files {
-                let base_text = base.get(rel).map_or("", String::as_str);
-                if base_text == text {
-                    continue; // unchanged file touches nothing
+            for (path, file) in &files {
+                let before = base.get(path);
+                let mut support = support_of(repo, path, before, Some(file))?;
+                // Two submissions may add definitions to one new file; that it
+                // is new to both is not an overlap.
+                if before.is_none() && file.kind == EntryKind::Blob {
+                    support.remove(KIND_SUPPORT);
                 }
-                let support: BTreeSet<String> = if rel.ends_with(".rs") {
-                    omoplata_work::rust_support(base_text, text).unwrap_or_else(whole_file_support)
-                } else {
-                    whole_file_support()
-                };
                 if !support.is_empty() {
-                    manifest.insert(rel.clone(), support);
+                    manifest.insert(path.clone(), support);
                 }
             }
             manifests.push((sid.clone(), manifest));
         }
 
-        // 3. Carried values and validation over the submission content only
-        //    (not the base overlay).
-        //    Every file type counts (#36), not only Rust; non-UTF-8 files
-        //    cannot hold text markers and are skipped.
-        let mut carried_values = 0usize;
-        for file in files_under(&content_dir) {
-            let Ok(text) = std::fs::read_to_string(&file) else {
-                continue;
-            };
-            carried_values += omoplata_drivers::carried_value_count(&file.to_string_lossy(), &text);
-        }
-
+        // 3. Validation over the submission content only (not the base overlay).
         let validated = match &policy.validate {
             None => None,
             Some(cmd) => Some(run_dir_validator(cmd, &content_dir)?),
@@ -2903,8 +2817,7 @@ fn whole_file_support() -> BTreeSet<String> {
     std::iter::once(omoplata_work::WHOLE_FILE_SUPPORT.to_owned()).collect()
 }
 
-/// Materialize the target queue's currently-landed content into `into` and
-/// return it as `tree-relative path -> content` (ADR-0009 base for support).
+/// The target queue's currently-landed content (ADR-0009 base for support).
 ///
 /// The landings that count are [`omoplata_work::landed_on`]'s (ADR-0022): every
 /// queue's `public/<queue>/<change>` refs plus, for `trunk`, the pre-ADR-0022
@@ -2912,62 +2825,25 @@ fn whole_file_support() -> BTreeSet<String> {
 /// change-id order. `exclude_change` drops one change's landing, so callers can
 /// recover the *rest* of the queue as a base (backport uses it to find a
 /// change's own authored support).
-fn materialize_queue_base(
+fn queue_base_files(
     repo: &Repository,
     registry: &QueueRegistry,
     refs: &std::collections::BTreeMap<String, CommitId>,
     queue: &str,
-    into: &Path,
     exclude_change: Option<&str>,
-) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
-    let mut base: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+) -> anyhow::Result<TreeFiles> {
+    let mut base = TreeFiles::new();
     // Overlay in change-id order (`landed_on` is keyed by change), whatever
     // each ref's layout, so a mix of old and new refs overlays as before.
     let landings = omoplata_work::landed_on(refs, queue, |q| registry.get(q).is_some())
         .into_iter()
-        .filter(|(change, _)| exclude_change != Some(*change))
-        .map(|(_, l)| (l.ref_name, l.tip));
-    for (name, commit) in landings {
-        let Ok(oid) = commit.as_str().parse::<ObjectId>() else {
-            continue;
-        };
-        let dir = into.join(name.replace(['/', '\\'], "_"));
-        std::fs::create_dir_all(&dir)?;
-        omoplata_work::materialize(repo, &oid, &dir)?;
-        for file in files_under(&dir) {
-            if let Ok(text) = std::fs::read_to_string(&file) {
-                let rel = file
-                    .strip_prefix(&dir)
-                    .unwrap_or(&file)
-                    .to_string_lossy()
-                    .into_owned();
-                base.insert(rel, text);
-            }
+        .filter(|(change, _)| exclude_change != Some(*change));
+    for (_, landing) in landings {
+        if let Ok(oid) = landing.tip.as_str().parse::<ObjectId>() {
+            base.extend(flatten_tree(repo, &oid)?);
         }
     }
     Ok(base)
-}
-
-/// Every file under `dir`, recursively (control dirs are not present in
-/// materialized trees, so no filtering is needed).
-fn files_under(dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&d) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else {
-                out.push(path);
-            }
-        }
-    }
-    out.sort();
-    out
 }
 
 /// Run a queue's P9 validator command against a materialized content
@@ -4061,11 +3937,7 @@ fn cmd_cat(repo: Option<PathBuf>, id: String) -> anyhow::Result<()> {
         }
         Object::Tree(t) => {
             for e in t.entries() {
-                let kind = match e.kind {
-                    EntryKind::Blob => "blob",
-                    EntryKind::Tree => "tree",
-                };
-                println!("{kind} {} {}", e.id, e.name);
+                println!("{} {} {}", e.kind.as_str(), e.id, e.name);
             }
         }
     }
@@ -4174,6 +4046,10 @@ fn print_import_record(record: &git_bridge::ImportRecord) -> i32 {
         ),
         git_bridge::TrunkOutcome::Advanced { git_ref, commit } => println!(
             "trunk: fast-forwarded to {git_ref} (git {})",
+            short(&commit.hex())
+        ),
+        git_bridge::TrunkOutcome::KindsRestored { git_ref, commit } => println!(
+            "trunk: re-recorded from {git_ref} (git {}) with its executable bits and symlinks",
             short(&commit.hex())
         ),
         git_bridge::TrunkOutcome::Unchanged => println!("trunk: already at the imported tip"),

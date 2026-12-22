@@ -8,14 +8,14 @@
 //! incoming change (*mine*). This module lists those values without a
 //! workspace, shows the three versions behind one of them, and resolves it:
 //!
-//! 1. materialize `reconciled/<queue>` into a scratch directory;
+//! 1. read `reconciled/<queue>` from the object store;
 //! 2. splice the chosen resolution over exactly that value
 //!    ([`omoplata_drivers::resolve::resolve_value`], Verus model R1-R4);
 //! 3. snapshot the result and record an [`OpKind::Resolve`] operation that
 //!    makes it the tip of a fresh `resolve/<queue>/<seq>` change — refused if
 //!    the head moved since step 1;
 //! 4. submit that change and land it through the queue's normal gates;
-//! 5. re-materialize the new head from the object store and check the value is
+//! 5. read the new head back from the object store and check the value is
 //!    gone.
 
 use std::collections::BTreeMap;
@@ -28,12 +28,14 @@ use omoplata_drivers::rust::ConflictValue;
 use omoplata_identity::{ChangeId, CommitId, Submission, SubmissionId};
 use omoplata_store::{ObjectId, Repository};
 use omoplata_work::{
-    load_provenance, save_provenance, value_key, ConflictProvenance, OpKind, OpLog, QueueRegistry,
+    build_tree, flatten_tree, load_provenance, save_provenance, value_key, ConflictProvenance,
+    OpKind, OpLog, QueueRegistry, TreeFiles,
 };
 use serde::Serialize;
 
 use crate::report::{self, MalformedJson, ValueJson, ValuesJson};
-use crate::{exit, land_core, oplog_path, read_tree_files, save_submission};
+use crate::tree_merge::file_text;
+use crate::{exit, land_core, oplog_path, save_submission};
 
 /// `omo resolve …` subcommands.
 #[derive(Debug, Subcommand)]
@@ -187,16 +189,6 @@ pub(crate) fn run(action: ResolveCommand) -> anyhow::Result<i32> {
 // Scanning
 // ---------------------------------------------------------------------------
 
-/// A scratch directory under `.omoplata/tmp/`, removed on drop.
-fn scratch(repo: &Repository) -> anyhow::Result<tempfile::TempDir> {
-    let tmp = repo.control_dir().join("tmp");
-    std::fs::create_dir_all(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-    tempfile::Builder::new()
-        .prefix("resolve-")
-        .tempdir_in(&tmp)
-        .context("creating a scratch directory")
-}
-
 /// The `reconciled/<queue>` heads in `refs`, as `queue -> tree`, optionally
 /// restricted to one queue.
 fn reconciled_heads(
@@ -220,15 +212,15 @@ fn reconciled_heads(
     Ok(heads)
 }
 
-/// Materialize `tree` into a fresh scratch directory and read its text files.
-fn materialize_files(
-    repo: &Repository,
-    tree: &ObjectId,
-) -> anyhow::Result<(tempfile::TempDir, BTreeMap<String, String>)> {
-    let dir = scratch(repo)?;
-    omoplata_work::materialize(repo, tree, dir.path())?;
-    let files = read_tree_files(dir.path());
-    Ok((dir, files))
+/// The text files of `tree`, by path.
+fn text_files(repo: &Repository, tree: &ObjectId) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut texts = BTreeMap::new();
+    for (path, file) in flatten_tree(repo, tree)? {
+        if let Some(text) = file_text(repo, &file)? {
+            texts.insert(path, text);
+        }
+    }
+    Ok(texts)
 }
 
 /// Every value carried by the landed queue heads, plus the files whose
@@ -256,7 +248,7 @@ fn scan_repo(
     let mut values = Vec::new();
     let mut malformed = Vec::new();
     for (queue, tree) in &heads {
-        let (_dir, files) = materialize_files(repo, tree)?;
+        let files = text_files(repo, tree)?;
         for (path, text) in &files {
             if only_path.is_some_and(|p| p != path) {
                 continue;
@@ -470,7 +462,7 @@ fn select<'a>(
 /// The reconciled head of `queue` and the text of `path` in it.
 struct Located {
     head: ObjectId,
-    dir: tempfile::TempDir,
+    files: TreeFiles,
     text: String,
     values: Vec<ConflictValue>,
 }
@@ -482,16 +474,18 @@ fn locate(repo: &Repository, queue: &str, path: &str) -> anyhow::Result<Located>
         .get(queue)
         .cloned()
         .with_context(|| format!("queue {queue} has no reconciled head (nothing landed yet)"))?;
-    let dir = scratch(repo)?;
-    omoplata_work::materialize(repo, &head, dir.path())?;
-    let file = dir.path().join(path);
-    let text = std::fs::read_to_string(&file)
+    let files = flatten_tree(repo, &head)?;
+    let text = files
+        .get(path)
+        .map(|file| file_text(repo, file))
+        .transpose()?
+        .flatten()
         .with_context(|| format!("reconciled/{queue} has no text file {path}"))?;
     let values = carried_values(path, &text)
         .with_context(|| format!("{path} in reconciled/{queue}: malformed conflict markers"))?;
     Ok(Located {
         head,
-        dir,
+        files,
         text,
         values,
     })
@@ -620,7 +614,7 @@ fn choice_label(resolution: &Resolution) -> &'static str {
     }
 }
 
-/// Re-materialize `reconciled/<queue>` from the object store and check that
+/// Read `reconciled/<queue>` back from the object store and check that
 /// `value` is gone from `path`. Returns the head that was checked.
 fn verify_cleared(
     repo: &Repository,
@@ -633,7 +627,7 @@ fn verify_cleared(
     let new_head = reconciled_heads(&log.refs_now(), Some(queue))?
         .remove(queue)
         .with_context(|| format!("{head_ref} vanished after landing"))?;
-    let (_fresh, files) = materialize_files(repo, &new_head)?;
+    let files = text_files(repo, &new_head)?;
     let still = files.get(path).map_or(Ok(Vec::new()), |text| {
         carried_values(path, text)
             .with_context(|| format!("{path} in the new {head_ref}: malformed conflict markers"))
@@ -653,14 +647,15 @@ fn cmd_apply(repo: Option<PathBuf>, args: &ApplyArgs) -> anyhow::Result<i32> {
     // Fail early on an unknown queue.
     QueueRegistry::load(QueueRegistry::path_in(&repo))?.resolve(queue)?;
 
-    // 1-2. Materialize the head and splice the resolution over one value.
-    let found = locate(&repo, queue, path)?;
+    // 1-2. Read the head and splice the resolution over one value.
+    let mut found = locate(&repo, queue, path)?;
     let (index, value) = select(&found.values, &args.selector, path)?;
     let resolved = resolve_value(&found.text, index, &args.resolution, args.allow_delete)
         .with_context(|| format!("resolving {path} value {index}"))?;
-    std::fs::write(found.dir.path().join(path), &resolved)
-        .with_context(|| format!("writing the resolved {path}"))?;
-    let tree = omoplata_work::snapshot(&repo, found.dir.path())?;
+    if let Some(file) = found.files.get_mut(path) {
+        file.id = repo.write_blob(resolved.into_bytes())?;
+    }
+    let tree = build_tree(&repo, &found.files)?;
 
     // 3. Record the resolution, refusing if the head moved under us.
     let choice = choice_label(&args.resolution);

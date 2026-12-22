@@ -63,6 +63,7 @@ use omoplata_store::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::WorkError;
+use crate::file_kind::{refuse_symlink_at, write_file, KindReader, PROBE_PREFIX};
 use crate::oplog::{OpKind, OpLog};
 
 /// Control-directory names that a snapshot never descends into and a checkout
@@ -270,66 +271,108 @@ impl WorkspaceRegistry {
 /// directory-iteration order — the same working-copy content always yields the
 /// same commit id (content-addressed determinism).
 ///
-/// Symbolic links and other non-file, non-directory entries are skipped (v1 has
-/// no symlink object kind).
+/// Executable files and symlinks are recorded as such ([`EntryKind`], ADR-0031);
+/// a symlink is never followed. Sockets, devices and other special files are
+/// skipped.
+///
+/// Use [`snapshot_onto`] for a working copy that has a previous tree.
 ///
 /// # Errors
 ///
 /// [`WorkError::Io`] if the directory cannot be read or a file cannot be read,
 /// or [`WorkError::Store`] if an object cannot be written.
 pub fn snapshot(repo: &Repository, dir: &Path) -> Result<ObjectId, WorkError> {
+    snapshot_onto(repo, dir, None)
+}
+
+/// [`snapshot`] a working copy that was checked out from the tree `previous`.
+///
+/// Where the filesystem cannot represent an executable bit or a symlink (as on
+/// Windows), a file keeps the kind it has in `previous`, so a snapshot there
+/// does not strip kinds from files nobody touched.
+///
+/// # Errors
+///
+/// As [`snapshot`], and [`WorkError::Store`] if `previous` cannot be read.
+pub fn snapshot_onto(
+    repo: &Repository,
+    dir: &Path,
+    previous: Option<&ObjectId>,
+) -> Result<ObjectId, WorkError> {
     // Every blob and tree of the snapshot goes into one pack, published (and
     // made durable) at once when the batch commits (ADR-0024).
     let mut batch = repo.batch();
-    let tree = snapshot_tree(&mut batch, dir)?;
+    let scan = Scan {
+        repo,
+        kinds: KindReader::new(dir),
+    };
+    let tree = scan.tree(&mut batch, dir, previous)?;
     let id = batch.write(&Object::Tree(tree))?;
     batch.commit()?;
     Ok(id)
 }
 
-/// Build (but do not persist as the root) the [`Tree`] for one directory level,
-/// staging all contained blobs and subtrees in `batch`.
-fn snapshot_tree(batch: &mut ObjectBatch<'_>, dir: &Path) -> Result<Tree, WorkError> {
-    let mut tree = Tree::new();
-    let entries = std::fs::read_dir(dir).map_err(|source| WorkError::Io {
-        path: dir.to_path_buf(),
-        source,
-    })?;
-    for entry in entries {
-        let entry = entry.map_err(|source| WorkError::Io {
+/// One walk over a working directory.
+struct Scan<'a> {
+    repo: &'a Repository,
+    kinds: KindReader,
+}
+
+impl Scan<'_> {
+    /// Build (but do not persist as the root) the [`Tree`] for one directory
+    /// level, staging all contained blobs and subtrees in `batch`. `previous` is
+    /// the tree this directory was checked out from, if any.
+    fn tree(
+        &self,
+        batch: &mut ObjectBatch<'_>,
+        dir: &Path,
+        previous: Option<&ObjectId>,
+    ) -> Result<Tree, WorkError> {
+        let previous = match previous.map(|id| self.repo.read_object(id)).transpose()? {
+            Some(Object::Tree(tree)) => tree,
+            _ => Tree::new(),
+        };
+        let mut tree = Tree::new();
+        let entries = std::fs::read_dir(dir).map_err(|source| WorkError::Io {
             path: dir.to_path_buf(),
             source,
         })?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            // Non-UTF-8 names have no representable tree-entry name; skip them.
-            continue;
-        };
-        if CONTROL_NAMES.contains(&name) {
-            continue;
-        }
-        let path = entry.path();
-        let file_type = entry.file_type().map_err(|source| WorkError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        if file_type.is_dir() {
-            let subtree = snapshot_tree(batch, &path)?;
-            let id = batch.write(&Object::Tree(subtree))?;
-            tree.insert(name, EntryKind::Tree, id)
-                .map_err(|e| WorkError::Content(format!("invalid entry name {name:?}: {e}")))?;
-        } else if file_type.is_file() {
-            let bytes = std::fs::read(&path).map_err(|source| WorkError::Io {
+        for entry in entries {
+            let entry = entry.map_err(|source| WorkError::Io {
+                path: dir.to_path_buf(),
+                source,
+            })?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                // Non-UTF-8 names have no representable tree-entry name; skip them.
+                continue;
+            };
+            if CONTROL_NAMES.contains(&name) || name.starts_with(PROBE_PREFIX) {
+                continue;
+            }
+            let path = entry.path();
+            let file_type = entry.file_type().map_err(|source| WorkError::Io {
                 path: path.clone(),
                 source,
             })?;
-            let id = batch.write(&Object::Blob(Blob::new(bytes)))?;
-            tree.insert(name, EntryKind::Blob, id)
+            let before = previous.get(name);
+            let (kind, id) = if file_type.is_dir() {
+                let before = before.filter(|e| e.kind == EntryKind::Tree).map(|e| &e.id);
+                let subtree = self.tree(batch, &path, before)?;
+                (EntryKind::Tree, batch.write(&Object::Tree(subtree))?)
+            } else {
+                let Some((kind, bytes)) =
+                    self.kinds.read(&path, file_type, before.map(|e| e.kind))?
+                else {
+                    continue; // a socket or device: nothing to record
+                };
+                (kind, batch.write(&Object::Blob(Blob::new(bytes)))?)
+            };
+            tree.insert(name, kind, id)
                 .map_err(|e| WorkError::Content(format!("invalid entry name {name:?}: {e}")))?;
         }
-        // else: symlink/device/etc. — skipped (no object kind in v1).
+        Ok(tree)
     }
-    Ok(tree)
 }
 
 /// **Materialize** (checkout) a snapshot tree into a working directory: remove
@@ -342,11 +385,14 @@ fn snapshot_tree(batch: &mut ObjectBatch<'_>, dir: &Path) -> Result<Tree, WorkEr
 /// checkout, not a merge). `tree` is the [`ObjectId`] of a stored [`Tree`]
 /// object.
 ///
+/// Executable files get their executable bit and symlinks are created as
+/// symlinks (as text files holding the target where the platform has none).
+///
 /// # Errors
 ///
 /// [`WorkError::Store`] if the tree or a referenced object cannot be read,
-/// [`WorkError::Content`] if `tree` is not a tree object, or [`WorkError::Io`]
-/// on any filesystem failure.
+/// [`WorkError::Content`] if `tree` is not a tree object or holds an entry named
+/// like a control directory, or [`WorkError::Io`] on any filesystem failure.
 pub fn materialize(repo: &Repository, tree: &ObjectId, dir: &Path) -> Result<(), WorkError> {
     remove_working_content(dir)?;
     write_tree_into(repo, tree, dir)
@@ -381,11 +427,26 @@ fn remove_working_content(dir: &Path) -> Result<(), WorkError> {
         let result = if file_type.is_dir() {
             std::fs::remove_dir_all(&path)
         } else {
-            std::fs::remove_file(&path)
+            // Windows removes a link to a directory as a directory.
+            std::fs::remove_file(&path).or_else(|e| {
+                if cfg!(windows) && file_type.is_symlink() {
+                    std::fs::remove_dir(&path)
+                } else {
+                    Err(e)
+                }
+            })
         };
         result.map_err(|source| WorkError::Io { path, source })?;
     }
     Ok(())
+}
+
+/// Whether `name` could name a control directory on some filesystem: compared
+/// without case (macOS, Windows) and without trailing dots and spaces, which
+/// Windows drops.
+fn is_control_name(name: &str) -> bool {
+    let name = name.trim_end_matches(['.', ' ']);
+    CONTROL_NAMES.iter().any(|c| c.eq_ignore_ascii_case(name))
 }
 
 /// Write the [`Tree`] identified by `tree` into `dir`, creating files and
@@ -400,22 +461,29 @@ fn write_tree_into(repo: &Repository, tree: &ObjectId, dir: &Path) -> Result<(),
         source,
     })?;
     for entry in tree.entries() {
+        // A tree that came from elsewhere must not plant files where git or omo
+        // would trust them: an executable `.git/hooks/post-commit` would run.
+        if is_control_name(&entry.name) {
+            return Err(WorkError::Content(format!(
+                "refusing to check out {:?}: that name is reserved",
+                entry.name
+            )));
+        }
         let path = dir.join(&entry.name);
         match entry.kind {
-            EntryKind::Blob => {
+            EntryKind::Blob | EntryKind::Executable | EntryKind::Symlink => {
                 let object = repo.read_object(&entry.id)?;
                 let Object::Blob(blob) = object else {
                     return Err(WorkError::Content(format!(
-                        "entry {} claims blob but stored object is a tree",
-                        entry.name
+                        "entry {} claims {} but stored object is a tree",
+                        entry.name,
+                        entry.kind.as_str()
                     )));
                 };
-                std::fs::write(&path, blob.bytes()).map_err(|source| WorkError::Io {
-                    path: path.clone(),
-                    source,
-                })?;
+                write_file(&path, entry.kind, blob.bytes())?;
             }
             EntryKind::Tree => {
+                refuse_symlink_at(&path)?;
                 write_tree_into(repo, &entry.id, &path)?;
             }
         }
@@ -440,7 +508,7 @@ pub fn is_dirty(
     dir: &Path,
     expected: Option<&CommitId>,
 ) -> Result<(bool, CommitId), WorkError> {
-    let current = CommitId::new(snapshot(repo, dir)?.to_string());
+    let current = CommitId::new(snapshot_onto(repo, dir, tree_of(expected).as_ref())?.to_string());
     let expected = match expected {
         Some(tip) => tip.clone(),
         None => {
@@ -450,6 +518,11 @@ pub fn is_dirty(
         }
     };
     Ok((current != expected, current))
+}
+
+/// The tree a commit id names (in omoplata a commit is its snapshot tree).
+fn tree_of(commit: Option<&CommitId>) -> Option<ObjectId> {
+    commit.and_then(|c| c.as_str().parse().ok())
 }
 
 /// Auto-snapshot a workspace's working copy into a new commit if dirty (§5.1, P4).
@@ -466,7 +539,11 @@ pub fn auto_snapshot(
     let current_tip = oplog.refs_now().get(ws.change.as_str()).cloned();
     let (dirty, current_commit) = is_dirty(repo, &ws.working_dir, current_tip.as_ref())?;
     if dirty {
-        let tree_id = snapshot(repo, &ws.working_dir)?;
+        let tree_id = snapshot_onto(
+            repo,
+            &ws.working_dir,
+            tree_of(current_tip.as_ref()).as_ref(),
+        )?;
         let new_commit = CommitId::new(tree_id.to_string());
         let msg = format!("auto-snapshot workspace {}", ws.name);
         oplog.append(
@@ -569,6 +646,86 @@ mod tests {
         materialize(&repo, &first, &wc).unwrap();
         assert!(wc.join("first.txt").exists());
         assert!(!wc.join("second.txt").exists());
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path).unwrap().permissions().mode()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executables_and_symlinks_round_trip() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        let src = dir.path().join("src");
+        write(&src, "bin/run.sh", "#!/bin/sh\n");
+        write(&src, "plain.txt", "p");
+        std::fs::set_permissions(
+            src.join("bin/run.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        symlink("plain.txt", src.join("link")).unwrap();
+        symlink("no/such/file", src.join("dangling")).unwrap();
+        symlink("bin", src.join("dirlink")).unwrap();
+        let id = snapshot(&repo, &src).unwrap();
+
+        let dst = dir.path().join("dst");
+        materialize(&repo, &id, &dst).unwrap();
+        assert_ne!(mode_of(&dst.join("bin/run.sh")) & 0o100, 0);
+        assert_eq!(mode_of(&dst.join("plain.txt")) & 0o111, 0);
+        for (link, target) in [
+            ("link", "plain.txt"),
+            ("dangling", "no/such/file"),
+            ("dirlink", "bin"),
+        ] {
+            assert_eq!(
+                std::fs::read_link(dst.join(link)).unwrap(),
+                Path::new(target)
+            );
+        }
+        assert_eq!(snapshot(&repo, &dst).unwrap(), id);
+
+        // chmod and retargeting a link are changes like any other.
+        let tip = CommitId::new(id.to_string());
+        std::fs::set_permissions(
+            dst.join("plain.txt"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        assert!(is_dirty(&repo, &dst, Some(&tip)).unwrap().0);
+        materialize(&repo, &id, &dst).unwrap();
+        assert!(!is_dirty(&repo, &dst, Some(&tip)).unwrap().0);
+        std::fs::remove_file(dst.join("link")).unwrap();
+        symlink("elsewhere", dst.join("link")).unwrap();
+        assert!(is_dirty(&repo, &dst, Some(&tip)).unwrap().0);
+        // A checkout over a symlinked directory removes the link, not its target.
+        materialize(&repo, &id, &src).unwrap();
+        assert!(src.join("bin/run.sh").is_file());
+    }
+
+    #[test]
+    fn a_tree_cannot_plant_files_in_a_control_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        let hook = repo.write_blob(b"#!/bin/sh\n".to_vec()).unwrap();
+        for name in [".git", ".GIT", ".git.", ".omoplata"] {
+            let mut inner = Tree::new();
+            inner
+                .insert("post-commit", EntryKind::Executable, hook.clone())
+                .unwrap();
+            let inner = repo.write_object(&Object::Tree(inner)).unwrap();
+            let mut root = Tree::new();
+            root.insert(name, EntryKind::Tree, inner).unwrap();
+            let root = repo.write_object(&Object::Tree(root)).unwrap();
+            let wc = dir.path().join("wc");
+            let err = materialize(&repo, &root, &wc).unwrap_err();
+            assert!(err.to_string().contains("reserved"), "{err}");
+            assert!(!wc.join(name).exists());
+        }
     }
 
     #[test]

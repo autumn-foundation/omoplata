@@ -10,16 +10,13 @@
 //! byte-identical) before it is accepted; an object that does not round-trip
 //! refuses the whole import.
 //!
-//! ## Fidelity caveat (git ↔ omoplata tree mapping)
-//! The omoplata tree model distinguishes only [`EntryKind::Blob`] vs
-//! [`EntryKind::Tree`], whereas git carries a full octal mode per entry. Git
-//! modes `100644` (regular), `100755` (executable), and `120000` (symlink) all
-//! collapse to [`EntryKind::Blob`], so the executable bit and symlink-ness are
-//! **not** recoverable from the omoplata tree alone. Exact git export therefore
-//! consults the git-side record, which [`GitImport`] keeps authoritative in
-//! [`GitImport::git_objects`] (the decoded [`GitObject`]s keyed by their original
-//! oid) — [`crate::export::export_repo`] reconstructs from those, not from the
-//! omoplata trees.
+//! ## Tree mapping
+//! Git's modes map one to one onto [`EntryKind`]s ([`mode_to_kind`],
+//! [`kind_to_mode`]; ADR-0031): `100644` is a plain file, `100755` executable,
+//! `120000` a symlink, `40000` a tree. Git also accepts a zero-padded `040000`,
+//! which an omoplata tree does not keep apart, so exact git export
+//! ([`crate::export::export_repo`]) still reconstructs from the git-side record
+//! in [`GitImport::git_objects`], not from the omoplata trees.
 //!
 //! ## Shallow clones (issue #30)
 //! A commit listed in `<git-dir>/shallow` is a **boundary**: its parents were
@@ -63,7 +60,7 @@ pub struct GitImport {
     /// omoplata objects in v1); the commit DAG lives in [`Self::commit_dag`].
     pub oid_map: HashMap<GitOid, ObjectId>,
     /// Every reachable git object keyed by oid — the authoritative git-side
-    /// record used for exact export (see the module-level fidelity caveat).
+    /// record used for exact export (see "Tree mapping" in the module docs).
     pub git_objects: HashMap<GitOid, GitObject>,
     /// The commit DAG: each reachable commit's oid mapped to its parsed
     /// [`GitCommit`] (`tree`, `parents`, `author`, `committer`, `message`).
@@ -187,17 +184,28 @@ impl GitImport {
 
 /// Map a git tree-entry mode to an omoplata [`EntryKind`].
 ///
-/// `40000` (or the zero-padded `040000`) → [`EntryKind::Tree`]; `100644`,
-/// `100755`, and `120000` → [`EntryKind::Blob`]. Any other mode (e.g. `160000`
-/// gitlinks / submodules) is unsupported in v1.
-///
 /// # Errors
-/// Returns [`GitError::UnsupportedMode`] for any unrecognized mode.
+/// Returns [`GitError::UnsupportedMode`] for any unrecognized mode, such as
+/// `160000` (a submodule).
 pub fn mode_to_kind(mode: &str) -> Result<EntryKind, GitError> {
     match mode {
         "40000" | "040000" => Ok(EntryKind::Tree),
-        "100644" | "100755" | "120000" => Ok(EntryKind::Blob),
+        "100644" => Ok(EntryKind::Blob),
+        "100755" => Ok(EntryKind::Executable),
+        "120000" => Ok(EntryKind::Symlink),
         other => Err(GitError::UnsupportedMode(other.to_owned())),
+    }
+}
+
+/// The git tree-entry mode for an omoplata [`EntryKind`]: the inverse of
+/// [`mode_to_kind`].
+#[must_use]
+pub const fn kind_to_mode(kind: EntryKind) -> &'static str {
+    match kind {
+        EntryKind::Tree => "40000",
+        EntryKind::Blob => "100644",
+        EntryKind::Executable => "100755",
+        EntryKind::Symlink => "120000",
     }
 }
 
@@ -425,11 +433,10 @@ mod tests {
 
     #[test]
     fn mode_mapping() {
-        assert_eq!(mode_to_kind("40000").unwrap(), EntryKind::Tree);
+        for kind in EntryKind::ALL {
+            assert_eq!(mode_to_kind(kind_to_mode(kind)).unwrap(), kind);
+        }
         assert_eq!(mode_to_kind("040000").unwrap(), EntryKind::Tree);
-        assert_eq!(mode_to_kind("100644").unwrap(), EntryKind::Blob);
-        assert_eq!(mode_to_kind("100755").unwrap(), EntryKind::Blob);
-        assert_eq!(mode_to_kind("120000").unwrap(), EntryKind::Blob);
         assert!(mode_to_kind("160000").is_err());
     }
 }

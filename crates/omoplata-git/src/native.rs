@@ -7,13 +7,15 @@
 //! directory, and moves a branch to it with a compare-and-swap.
 //!
 //! ## Modes and reuse
-//! An omoplata tree records only blob-or-tree per entry, so it cannot say
-//! whether a file was executable or a symlink. Conversion therefore takes a
-//! **base** git tree (the parent commit's tree): a path that exists in the base
-//! keeps the base's mode, and a subtree whose omoplata id equals the base
-//! subtree's mapped id is reused by git oid without being rewritten. New paths
-//! get mode `100644`. For an unchanged subtree the output is the original git
-//! tree, bit for bit.
+//! An omoplata tree records whether each file is executable or a symlink
+//! (ADR-0031), so an entry's git mode follows from its kind. Trees written
+//! before that recorded every file as plain. Conversion therefore takes each
+//! **parent** as a pair, the git tree and the omoplata tree it was recorded as
+//! ([`ParentTree`]): where the two disagree the bit was lost, not removed, and a
+//! file that is still plain inherits the parent's git mode.
+//!
+//! A subtree equal to a parent's is reused by git oid without being rewritten,
+//! so for an unchanged subtree the output is the original git tree, bit for bit.
 //!
 //! ## Branch updates
 //! [`update_branch`] only moves a branch from the value the caller expects, and
@@ -25,9 +27,10 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use omoplata_store::{EntryKind, Object, ObjectId, Repository};
+use omoplata_store::{EntryKind, Object, ObjectId, Repository, Tree, TreeEntry};
 
 use crate::error::GitError;
+use crate::import::kind_to_mode;
 use crate::loose::{loose_path, read_loose, write_loose};
 use crate::map::{GitMap, MapKind};
 use crate::object::{oid, GitCommit, GitObject, GitOid, GitTreeEntry};
@@ -145,12 +148,87 @@ pub struct WriteStats {
     pub reused: usize,
 }
 
+/// A parent commit's tree, as git has it and as omoplata recorded it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParentTree {
+    /// The git tree.
+    pub git: GitOid,
+    /// The omoplata tree it was recorded as, or `None` if that is unknown. An
+    /// unknown record is treated like one that lost its executable bits.
+    pub omo: Option<ObjectId>,
+}
+
+/// One directory of a [`ParentTree`], read.
+struct ParentDir {
+    git: HashMap<String, GitTreeEntry>,
+    omo: Option<Tree>,
+}
+
+impl ParentDir {
+    fn read(
+        repo: &Repository,
+        src: &mut GitObjectSource,
+        parent: &ParentTree,
+    ) -> Result<Self, GitError> {
+        let omo = match &parent.omo {
+            Some(id) => match repo.read_object(id)? {
+                Object::Tree(tree) => Some(tree),
+                Object::Blob(_) => return Err(GitError::Decode("expected an omoplata tree")),
+            },
+            None => None,
+        };
+        let git = git_entries(src, parent.git)?;
+        Ok(Self { git, omo })
+    }
+
+    fn recorded(&self, name: &str) -> Option<&TreeEntry> {
+        self.omo.as_ref()?.get(name)
+    }
+
+    /// The git entry for a file called `name`.
+    fn file(&self, name: &str) -> Option<&GitTreeEntry> {
+        self.git.get(name).filter(|e| !is_tree_mode(&e.mode))
+    }
+
+    /// Whether git has a mode for the file `name` that omoplata did not record.
+    fn lost_mode(&self, name: &str) -> bool {
+        self.file(name)
+            .is_some_and(|e| e.mode != kind_to_mode(EntryKind::Blob))
+            && self
+                .recorded(name)
+                .is_none_or(|e| e.kind == EntryKind::Blob)
+    }
+
+    fn subtree(&self, name: &str) -> Option<ParentTree> {
+        let entry = self.git.get(name).filter(|e| is_tree_mode(&e.mode))?;
+        Some(ParentTree {
+            git: GitOid::from_bytes(entry.oid),
+            omo: self
+                .recorded(name)
+                .filter(|e| e.kind == EntryKind::Tree)
+                .map(|e| e.id.clone()),
+        })
+    }
+}
+
+fn git_entries(
+    src: &mut GitObjectSource,
+    oid: GitOid,
+) -> Result<HashMap<String, GitTreeEntry>, GitError> {
+    Ok(match src.get(oid)? {
+        Some(GitObject::Tree(entries)) => {
+            entries.into_iter().map(|e| (e.name.clone(), e)).collect()
+        }
+        _ => HashMap::new(),
+    })
+}
+
 /// Convert the omoplata tree `tree` into a git tree inside `src`'s repository,
 /// returning its git oid.
 ///
-/// `base` is the git tree to inherit modes and unchanged subtrees from (the
-/// parent commit's tree), if any. Every git object written is recorded in
-/// `map`, so later runs can reuse it.
+/// `parent` is the parent commit's tree, if any: unchanged subtrees are reused
+/// from it. Every git object written is recorded in `map`, so later runs can
+/// reuse it.
 ///
 /// # Errors
 /// [`GitError::Store`] if an omoplata object cannot be read, or an I/O or
@@ -158,128 +236,106 @@ pub struct WriteStats {
 pub fn write_git_tree(
     repo: &Repository,
     tree: &ObjectId,
-    base: Option<GitOid>,
+    parent: Option<ParentTree>,
     src: &mut GitObjectSource,
     map: &mut GitMap,
     stats: &mut WriteStats,
 ) -> Result<GitOid, GitError> {
-    let bases: Vec<GitOid> = base.into_iter().collect();
-    write_git_tree_from(repo, tree, &bases, None, src, map, stats)
+    let parents: Vec<ParentTree> = parent.into_iter().collect();
+    write_git_tree_from(repo, tree, &parents, None, src, map, stats)
 }
 
 /// [`write_git_tree`] for a commit with several parents (a merge, ADR-0014).
 ///
-/// `bases` are the parents' git trees, first parent first, and `mode_base` is
-/// the merge base's git tree, if known. An omoplata tree records no modes, so
-/// modes are merged three-way here: a path takes the mode of the first parent
-/// whose mode differs from the merge base's (so a parent that changed only an
-/// executable bit keeps that change), else the first parent's that has it.
-/// Blobs and subtrees are reused from whichever parent already holds exactly
-/// that omoplata content. With `mode_base` given, a parent's subtree is
-/// reused whole only when every parent has that same git subtree, since
-/// content-equal subtrees can still differ in modes.
+/// `parents` are the parents' trees, first parent first, and `mode_base` is the
+/// merge base's git tree, if known. It only matters for a plain file whose mode
+/// some parent's record lost (see the module docs): such modes are merged
+/// three-way here, so the file takes the mode of the first parent whose mode
+/// differs from the merge base's, else of the parent whose content it has, else
+/// of the first parent that has it. With `mode_base` given, a parent's subtree
+/// is reused whole only when every parent has that same git subtree, since
+/// subtrees recorded alike can still differ in lost modes.
 ///
 /// # Errors
 /// As [`write_git_tree`].
 pub fn write_git_tree_from(
     repo: &Repository,
     tree: &ObjectId,
-    bases: &[GitOid],
+    parents: &[ParentTree],
     mode_base: Option<GitOid>,
     src: &mut GitObjectSource,
     map: &mut GitMap,
     stats: &mut WriteStats,
 ) -> Result<GitOid, GitError> {
-    let merging = mode_base.is_some() && bases.len() > 1;
-    // Fast path: a base tree is already this exact omoplata tree (and, when
+    let merging = mode_base.is_some() && parents.len() > 1;
+    // Fast path: a parent already is this exact omoplata tree (and, when
     // merging modes, every parent agrees on it bit for bit).
-    let all_same = bases.windows(2).all(|w| w[0] == w[1]);
-    if !merging || all_same {
-        if let Some(&reuse) = bases
-            .iter()
-            .find(|b| map.get(b).is_some_and(|e| &e.omo == tree))
-        {
+    if !merging || parents.windows(2).all(|w| w[0].git == w[1].git) {
+        let same = |p: &&ParentTree| {
+            let recorded = p.omo.as_ref().or_else(|| map.get(&p.git).map(|e| &e.omo));
+            recorded == Some(tree)
+        };
+        if let Some(parent) = parents.iter().find(same) {
             stats.reused += 1;
-            return Ok(reuse);
+            return Ok(parent.git);
         }
     }
     let Object::Tree(omo_tree) = repo.read_object(tree)? else {
         return Err(GitError::Decode("expected an omoplata tree"));
     };
-    let entries_of = |src: &mut GitObjectSource,
-                      oid: GitOid|
-     -> Result<HashMap<String, GitTreeEntry>, GitError> {
-        Ok(match src.get(oid)? {
-            Some(GitObject::Tree(entries)) => {
-                entries.into_iter().map(|e| (e.name.clone(), e)).collect()
-            }
-            _ => HashMap::new(),
-        })
-    };
-    // One name -> entry table per base, in parent order.
-    let mut base_entries: Vec<HashMap<String, GitTreeEntry>> = Vec::with_capacity(bases.len());
-    for base_oid in bases {
-        base_entries.push(entries_of(src, *base_oid)?);
+    let mut dirs = Vec::with_capacity(parents.len());
+    for parent in parents {
+        dirs.push(ParentDir::read(repo, src, parent)?);
     }
     let ancestor = match mode_base {
-        Some(oid) => entries_of(src, oid)?,
+        Some(oid) => git_entries(src, oid)?,
         None => HashMap::new(),
     };
 
     let mut entries = Vec::with_capacity(omo_tree.entries().len());
     for entry in omo_tree.entries() {
-        let priors: Vec<&GitTreeEntry> = base_entries
-            .iter()
-            .filter_map(|b| b.get(&entry.name))
-            .collect();
-        let before = ancestor.get(&entry.name);
-        let (mode, child) = match entry.kind {
-            EntryKind::Tree => {
-                let subs: Vec<GitOid> = priors
-                    .iter()
-                    .filter(|p| is_tree_mode(&p.mode))
-                    .map(|p| GitOid::from_bytes(p.oid))
-                    .collect();
-                let sub_base = mode_base.map(|_| {
-                    before
-                        .filter(|b| is_tree_mode(&b.mode))
-                        .map_or(EMPTY_TREE, |b| GitOid::from_bytes(b.oid))
-                });
-                let child = write_git_tree_from(repo, &entry.id, &subs, sub_base, src, map, stats)?;
-                ("40000".to_owned(), child)
-            }
-            EntryKind::Blob => {
-                let blobs: Vec<&&GitTreeEntry> =
-                    priors.iter().filter(|p| !is_tree_mode(&p.mode)).collect();
-                let reuse = blobs
-                    .iter()
-                    .find(|p| {
-                        map.get(&GitOid::from_bytes(p.oid))
-                            .is_some_and(|e| e.omo == entry.id)
-                    })
-                    .copied();
+        let name = entry.name.as_str();
+        let before = ancestor.get(name);
+        let (mode, child) = if entry.kind == EntryKind::Tree {
+            let subs: Vec<ParentTree> = dirs.iter().filter_map(|d| d.subtree(name)).collect();
+            let sub_base = mode_base.map(|_| {
+                before
+                    .filter(|b| is_tree_mode(&b.mode))
+                    .map_or(EMPTY_TREE, |b| GitOid::from_bytes(b.oid))
+            });
+            let child = write_git_tree_from(repo, &entry.id, &subs, sub_base, src, map, stats)?;
+            (kind_to_mode(entry.kind).to_owned(), child)
+        } else {
+            let files: Vec<&GitTreeEntry> = dirs.iter().filter_map(|d| d.file(name)).collect();
+            let reuse = files
+                .iter()
+                .find(|p| {
+                    map.get(&GitOid::from_bytes(p.oid))
+                        .is_some_and(|e| e.omo == entry.id)
+                })
+                .copied();
+            let lost = entry.kind == EntryKind::Blob && dirs.iter().any(|d| d.lost_mode(name));
+            let mode = if lost {
                 let base_mode = before
                     .filter(|b| !is_tree_mode(&b.mode))
                     .map(|b| b.mode.as_str());
-                let changed_mode = blobs
+                files
                     .iter()
                     .find(|p| merging && base_mode.is_some_and(|m| m != p.mode))
-                    .copied();
-                // A parent that changed the mode wins; else the mode of the
-                // base whose content is reused, else the first parent that
-                // has the path, else a regular file.
-                let mode = changed_mode
+                    .copied()
                     .or(reuse)
-                    .or_else(|| blobs.first().copied())
-                    .map_or_else(|| "100644".to_owned(), |p| p.mode.clone());
-                let child = if let Some(p) = reuse {
-                    stats.reused += 1;
-                    GitOid::from_bytes(p.oid)
-                } else {
-                    write_git_blob(repo, &entry.id, src, map, stats)?
-                };
-                (mode, child)
-            }
+                    .or_else(|| files.first().copied())
+                    .map_or(kind_to_mode(entry.kind), |p| p.mode.as_str())
+            } else {
+                kind_to_mode(entry.kind)
+            };
+            let child = if let Some(p) = reuse {
+                stats.reused += 1;
+                GitOid::from_bytes(p.oid)
+            } else {
+                write_git_blob(repo, &entry.id, src, map, stats)?
+            };
+            (mode.to_owned(), child)
         };
         entries.push(GitTreeEntry {
             mode,
@@ -292,7 +348,11 @@ pub fn write_git_tree_from(
     entries.sort_by_key(git_sort_key);
     let object = GitObject::Tree(entries);
     let git = write_if_absent(src, &object, stats)?;
-    map.insert(git, MapKind::Tree, tree.clone())?;
+    // The same git tree may already be mapped to an omoplata tree that records
+    // its modes better, or worse, than this one. Only an import settles that.
+    if map.get(&git).is_none() {
+        map.insert(git, MapKind::Tree, tree.clone())?;
+    }
     Ok(git)
 }
 
@@ -458,7 +518,12 @@ fn is_non_bare(git_dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use omoplata_store::{Blob, Tree};
+    use omoplata_store::Blob;
+
+    /// A parent whose omoplata record is unknown (as before ADR-0031).
+    fn unrecorded(git: GitOid) -> ParentTree {
+        ParentTree { git, omo: None }
+    }
 
     fn repo_with_tree(files: &[(&str, &[u8])]) -> (tempfile::TempDir, Repository, ObjectId) {
         let dir = tempfile::tempdir().unwrap();
@@ -536,7 +601,7 @@ mod tests {
         let git = write_git_tree_from(
             &repo,
             &tree,
-            &[first, second],
+            &[unrecorded(first), unrecorded(second)],
             None,
             &mut src,
             &mut map,
@@ -551,8 +616,15 @@ mod tests {
         assert_eq!(stats.reused, 2, "both blobs are reused from the parents");
         // Single-parent conversion of the same tree loses nothing it had.
         let mut stats = WriteStats::default();
-        let one =
-            write_git_tree(&repo, &tree, Some(first), &mut src, &mut map, &mut stats).unwrap();
+        let one = write_git_tree(
+            &repo,
+            &tree,
+            Some(unrecorded(first)),
+            &mut src,
+            &mut map,
+            &mut stats,
+        )
+        .unwrap();
         let Some(GitObject::Tree(entries)) = src.get(one).unwrap() else {
             panic!("tree not written");
         };
@@ -602,7 +674,7 @@ mod tests {
             let git = write_git_tree_from(
                 &repo,
                 &tree,
-                &parents,
+                &parents.map(unrecorded),
                 Some(plain),
                 &mut src,
                 &mut map,
@@ -616,7 +688,7 @@ mod tests {
         let git = write_git_tree_from(
             &repo,
             &tree,
-            &[plain, exec],
+            &[unrecorded(plain), unrecorded(exec)],
             None,
             &mut src,
             &mut map,
@@ -624,6 +696,59 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mode_of(&mut src, git), "100644");
+    }
+
+    #[test]
+    fn a_mode_follows_the_kind_unless_the_parent_never_recorded_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path().join("omo")).unwrap();
+        let git_dir = dir.path().join("git");
+        std::fs::create_dir_all(git_dir.join("objects")).unwrap();
+        let mut src = GitObjectSource::new(&git_dir);
+        let mut map = GitMap::default();
+        let mut stats = WriteStats::default();
+        let content = repo.write_blob(b"target".to_vec()).unwrap();
+        let tree_of = |kind: EntryKind| {
+            let mut inner = Tree::new();
+            inner.insert("f", kind, content.clone()).unwrap();
+            let inner = repo.write_object(&Object::Tree(inner)).unwrap();
+            let mut root = Tree::new();
+            root.insert("d", EntryKind::Tree, inner).unwrap();
+            repo.write_object(&Object::Tree(root)).unwrap()
+        };
+        let mut convert = |kind: EntryKind, parent: Option<ParentTree>| {
+            let tree = tree_of(kind);
+            let git = write_git_tree(&repo, &tree, parent, &mut src, &mut map, &mut stats).unwrap();
+            let Some(GitObject::Tree(root)) = src.get(git).unwrap() else {
+                panic!("not a tree");
+            };
+            let inner = src.get(GitOid::from_bytes(root[0].oid)).unwrap();
+            let Some(GitObject::Tree(inner)) = inner else {
+                panic!("not a tree");
+            };
+            (git, inner[0].mode.clone())
+        };
+        let files = [EntryKind::Blob, EntryKind::Executable, EntryKind::Symlink];
+        for was in files {
+            let (git, mode) = convert(was, None);
+            assert_eq!(mode, kind_to_mode(was));
+            let faithful = ParentTree {
+                git,
+                omo: Some(tree_of(was)),
+            };
+            // An old omo recorded every file as plain.
+            let lossy = ParentTree {
+                git,
+                omo: Some(tree_of(EntryKind::Blob)),
+            };
+            for now in files {
+                let (_, mode) = convert(now, Some(faithful.clone()));
+                assert_eq!(mode, kind_to_mode(now), "{was:?} to {now:?}");
+                let (_, mode) = convert(now, Some(lossy.clone()));
+                let expected = if now == EntryKind::Blob { was } else { now };
+                assert_eq!(mode, kind_to_mode(expected), "{was:?} lost, now {now:?}");
+            }
+        }
     }
 
     #[test]
