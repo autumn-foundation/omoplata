@@ -85,5 +85,5 @@ pub use queue::{
 pub use relanding::{change_base, trivial_merge, trivial_three_way, ChangeBase, TrivialMerge};
 pub use remote::{copy_closure, Remote, RemoteRegistry};
 pub use revset::{eval, parse, query, MapContext, RevExpr, RevsetContext};
-pub use stack::{absorb, Stack};
+pub use stack::Stack;
 pub use workspace::{auto_snapshot, is_dirty, materialize, snapshot, Workspace, WorkspaceRegistry};
