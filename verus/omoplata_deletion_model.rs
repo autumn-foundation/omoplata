@@ -20,12 +20,14 @@
 //       so only a file that was there can be deleted -> `f5_*`
 //   F6  what `omo status` lists as deleted (Y4 in `omoplata_changes_model.rs`) is
 //       exactly what a landing deletes, finds already gone, or refuses -> `f6_*`
+//   F7  a backport carries an approval over a deletion only when the source
+//       queue's head lost the file too, so a landing took it away -> `f7_*`
 //
 // A path and a file's content (kind and bytes together) are opaque ints. The
 // shipping functions (`change_origin`, `deleted_paths` and `trivial_merge` in
 // `crates/omoplata-work/src/relanding.rs`, `record_start` in
-// `crates/omoplata-work/src/oplog.rs`, and `reconcile_core` in
-// `crates/omoplata-cli/src/lib.rs`) are not themselves verified; their unit and
+// `crates/omoplata-work/src/oplog.rs`, and `reconcile_core` and
+// `commutation_witness` in `crates/omoplata-cli/src/lib.rs`) are not themselves verified; their unit and
 // property tests check the same properties. No `assume`, `admit`, or
 // `external_body` appears in this file.
 
@@ -405,6 +407,56 @@ pub proof fn f6_status_lists_what_landing_deletes(
             ||| land_path(base, head, work, Some(held), p) == Outcome::Is(None)
             ||| land_path(base, head, work, Some(held), p) == Outcome::Refused
         },
+{
+}
+
+// ---------------------------------------------------------------- F7
+
+/// One path of `commutation_witness`, for a whole file: may the approval of
+/// `reviewed` carry to `current`? `others` is what the other changes landed in
+/// the source queue, and `head` is that queue's merged head.
+pub open spec fn carries(
+    reviewed: Files,
+    current: Files,
+    others: Files,
+    head: Files,
+    p: int,
+) -> bool {
+    ||| at(reviewed, p) == at(current, p)
+    ||| {
+        &&& at(current, p) == at(others, p)
+        &&& !(at(current, p) is None && head.contains_key(p))
+    }
+}
+
+pub proof fn f7_only_a_landed_deletion_carries(
+    reviewed: Files,
+    current: Files,
+    others: Files,
+    head: Files,
+    p: int,
+)
+    ensures
+        reviewed.contains_key(p) && !current.contains_key(p) && carries(
+            reviewed,
+            current,
+            others,
+            head,
+            p,
+        ) ==> !head.contains_key(p),
+{
+}
+
+/// Why the head is needed: a file only this change brought is missing from
+/// `others` whether or not its deletion ever landed.
+pub proof fn f7_other_landings_alone_do_not_tell(p: int, v: int)
+    ensures
+        ({
+            let reviewed: Files = IMap::empty().insert(p, v);
+            let none: Files = IMap::empty();
+            &&& !carries(reviewed, none, none, reviewed, p)
+            &&& carries(reviewed, none, none, none, p)
+        }),
 {
 }
 

@@ -445,7 +445,7 @@ Reporting every missing base file as deleted makes Y4 fail. Empty directories ar
 shipping code (`crates/omoplata-work/src/changes.rs`) is guarded by its property tests, which check
 Y1, Y2 and Y4 on generated trees, and by `crates/omoplata-cli/tests/status_diff.rs`.
 
-`omoplata_deletion_model.rs` — verified as **`14 verified, 0 errors`**, with no `assume` / `admit` /
+`omoplata_deletion_model.rs` — verified as **`17 verified, 0 errors`**, with no `assume` / `admit` /
 `external_body`. It models how a landing tells a deleted file from one the change never had
 (ADR-0034), one path at a time, and what the op log knows after any sequence of checkouts, snapshots,
 landings and pushes.
@@ -458,6 +458,7 @@ landings and pushes.
 | **F4** re-landing the change, or landing a stale copy, does not bring the file back | `f4_*` | fully proven |
 | **F5** only a file that was in the current working copy can be deleted, over every history | `f5_*` | fully proven |
 | **F6** `omo status` lists exactly what a landing deletes, finds already gone, or refuses | `f6_status_lists_what_landing_deletes` | fully proven |
+| **F7** a backport carries an approval over a deletion only when a landing took the file away | `f7_*` | fully proven |
 
 The merge driver is opaque. The shipping code (`crates/omoplata-work/src/relanding.rs`,
 `crates/omoplata-work/src/oplog.rs`, `reconcile_core` in `crates/omoplata-cli/src/lib.rs`) is guarded by

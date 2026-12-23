@@ -62,7 +62,12 @@ trunk.
    snapshot of it, nothing is deleted on its behalf. `omo switch` records the
    checkout of such a change, so a deletion made right after it counts.
 
-6. **An expired op log keeps the answer.** The checkpoint already keeps each live
+6. **A backport does not carry an unreviewed deletion.** An approval carries over
+   a file the change no longer has only if the source queue's merged head lacks
+   that file too, so a landing took it away. Otherwise the backport is refused:
+   land the deletion, then backport.
+
+7. **An expired op log keeps the answer.** The checkpoint already keeps each live
    change's starting tree in `first` (ADR-0033). It now also keeps, in `starts`,
    whether the change was started over and what its working copy landed.
 
@@ -79,6 +84,7 @@ The rules are machine-checked in `verus/omoplata_deletion_model.rs`:
 | F4 | A deletion sticks: re-landing the change, or landing another change with its unedited copy, does not bring the file back. |
 | F5 | Over every history of checkouts, snapshots, landings and pushes, only a file that was in the current working copy can be deleted; a landed file that is gone is always seen as deleted. |
 | F6 | `omo status` lists exactly the files a landing deletes, finds already gone, or refuses. |
+| F7 | A backport carries an approval over a deletion only when the source queue's head lost the file too. |
 
 F5 found a bug in the first version of the code: after a push moved a change
 that had already landed, the next local snapshot was judged by the old landing.

@@ -2755,6 +2755,9 @@ fn cmd_backport(repo: Option<PathBuf>, id: String, to: String) -> anyhow::Result
 /// `moved ∩ novel = ∅` — then every definition the reviewer approved is intact
 /// and every changed definition came from a reviewed landing.
 ///
+/// A deleted file is novel while the source queue's merged head still holds it:
+/// no landing took it away, so nobody reviewed the deletion (ADR-0034).
+///
 /// The intersection can never *wrongly* admit: matching `Ssrc` on a definition
 /// requires some other landed change to actually carry that value, so invented
 /// content cannot masquerade as landed. Excluding this change from `Ssrc` also
@@ -2780,6 +2783,7 @@ fn commutation_witness(
     // removed, so a definition that `current` shares with it can only have
     // come from an intervening landing (not from this change).
     let ssrc = queue_base_files(repo, registry, refs, source_queue, Some(change.as_str()))?;
+    let head = trunk_files(repo, registry, refs, source_queue)?;
 
     let mut files: BTreeSet<&String> = BTreeSet::new();
     files.extend(reviewed_map.keys());
@@ -2793,7 +2797,14 @@ fn commutation_witness(
             continue; // the move left this file untouched
         }
         let moved = support_of(repo, file, reviewed, current)?;
-        let novel = support_of(repo, file, ssrc.get(file), current)?;
+        // `Ssrc` overlays snapshots, so a file it lacks may simply be one only
+        // this change brought. Only the queue's head shows a landed deletion.
+        let unlanded_deletion = current.is_none() && head.contains_key(file);
+        let novel = if unlanded_deletion {
+            moved.clone()
+        } else {
+            support_of(repo, file, ssrc.get(file), current)?
+        };
         // A moved definition that also differs from the source queue's
         // landed truth is content the move invented — unreviewed, and not
         // from any intervening landing. That breaks the carry.

@@ -409,6 +409,54 @@ fn a_named_queue_and_a_backport_take_the_deletion() {
     assert_eq!(head(root, "rel"), ["keep=k", "sub/deep=d"]);
 }
 
+/// `dev` lands a file of its own, `new`, on trunk. `rel` holds what `seed` landed.
+fn dev_lands_a_new_file(root: &Path) -> PathBuf {
+    ok(root, &["queue", "add", "rel"]);
+    ok(root, &["land", "seed", "--queue", "rel"]);
+    let wc = from_trunk(root, "dev");
+    write(&wc, "new", "n\n");
+    land(root, "dev");
+    wc
+}
+
+#[test]
+fn a_backport_refuses_a_deletion_nobody_reviewed() {
+    // `backported`: whether the reviewed file already reached the other queue.
+    for backported in [false, true] {
+        let dir = repo();
+        let root = dir.path();
+        let wc = dev_lands_a_new_file(root);
+        if backported {
+            ok(root, &["backport", "dev", "--to", "rel"]);
+        }
+        let before = head(root, "rel");
+        rm(&wc, "new");
+        ok(root, &["stack", "--workspace", "dev"]);
+        omo(root, &["backport", "dev", "--to", "rel"])
+            .failure()
+            .stderr(predicate::str::contains("new (whole file)"));
+        assert_eq!(head(root, "rel"), before, "a refusal changes nothing");
+        // Landing the deletion is its review, so the backport then takes it.
+        land(root, "dev");
+        ok(root, &["backport", "dev", "--to", "rel"]);
+        assert_eq!(head(root, "rel"), ["keep=k", "old=1\n2\n3", "sub/deep=d"]);
+    }
+}
+
+#[test]
+fn a_backport_carries_past_a_deletion_that_landed() {
+    let dir = repo();
+    let root = dir.path();
+    let wc = dev_lands_a_new_file(root);
+    let other = from_trunk(root, "other");
+    rm(&other, "new");
+    land(root, "other");
+    rm(&wc, "new");
+    ok(root, &["stack", "--workspace", "dev"]);
+    ok(root, &["backport", "dev", "--to", "rel"]);
+    assert_eq!(head(root, "rel"), ["keep=k", "old=1\n2\n3", "sub/deep=d"]);
+}
+
 #[test]
 fn the_queue_runner_lands_deletions_in_a_batch() {
     let dir = repo();
