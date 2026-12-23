@@ -1,7 +1,7 @@
 # Demo: agent-swarm development — omoplata workflow vs git flow
 
 **Question:** for a swarm of coding agents working the same codebase concurrently,
-is the omoplata workflow (per-agent workspaces → auto-snapshotted change stacks →
+is the omoplata workflow (per-agent workspaces → auto-snapshotted changes →
 `submit` → `land` through the merge queue, content integrated by the Tier-2
 structural merge under kernel admission) actually better than git flow (feature
 branch per agent off `develop`, line-based `git merge`)? Is it worth pursuing?

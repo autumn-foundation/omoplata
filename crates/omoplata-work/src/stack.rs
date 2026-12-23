@@ -1,16 +1,11 @@
 //! Stack surgery and navigation — design doc §5.9.
 //!
-//! A **stack** is a linear chain of draft changes. The Sapling verb set is
-//! kept verbatim (`absorb`, `reorder`, `split`, `fold`), with each verb
-//! upgraded by the algebra and definition graph:
+//! A **stack** is a linear chain of draft changes. [`Stack`] is only the list
+//! of change ids: its verbs edit that list in memory and do not touch commits,
+//! refs, or the op log.
 //!
-//! - **`absorb`**: routes working-copy hunks to the stack change that last
-//!   modified the touched definition ID.
-//! - **`reorder`**: swaps adjacent changes; changes with disjoint support (Tier 0)
-//!   or commuting diffs (Tier 1) swap provably; non-commuting swaps materialize
-//!   conflict values without blocking (§3 P3).
-//! - **`split` / `fold`**: emit declared-intent objects so definition identity
-//!   flows through stack surgery rather than being re-inferred (§5.5 Tier A).
+//! No `omo` command builds a multi-change stack yet, so `omo absorb` and
+//! `omo reorder` refuse to run. §5.9 describes what they will do.
 
 use omoplata_identity::ChangeId;
 use serde::{Deserialize, Serialize};
@@ -101,26 +96,6 @@ impl Stack {
     }
 }
 
-/// Absorb uncommitted working-copy edits into target changes in the stack (§5.9).
-///
-/// In a full definition-graph setup, this routes definition modifications to
-/// the stack change that last touched the symbol. This helper verifies that
-/// target changes exist in the stack and records an absorb event.
-///
-/// # Errors
-///
-/// Returns [`WorkError::UnknownChange`] if any target change is missing from `stack`.
-pub fn absorb(stack: &mut Stack, target_changes: &[ChangeId]) -> Result<usize, WorkError> {
-    let mut absorbed_count = 0;
-    for change in target_changes {
-        if !stack.contains(change) {
-            return Err(WorkError::UnknownChange(change.to_string()));
-        }
-        absorbed_count += 1;
-    }
-    Ok(absorbed_count)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,14 +161,5 @@ mod tests {
             stack.changes(),
             &[ChangeId::new("c1a"), ChangeId::new("c1b")]
         );
-    }
-
-    #[test]
-    fn stack_absorb() {
-        let mut stack = Stack::new("w1-stack", vec![ChangeId::new("c1"), ChangeId::new("c2")]);
-        let count = absorb(&mut stack, &[ChangeId::new("c1")]).unwrap();
-        assert_eq!(count, 1);
-
-        assert!(absorb(&mut stack, &[ChangeId::new("c99")]).is_err());
     }
 }
