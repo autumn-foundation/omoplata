@@ -58,10 +58,7 @@ The rules are machine-checked in `verus/omoplata_changes_model.rs`:
 
 ## Consequences
 
-* **A deletion is shown but does not land.** `omo land` folds in only files the
-  change still has, so a deleted file stays on trunk. This was already so; the
-  `D` line makes it visible. After such a landing the base is the landed tree,
-  so the deletion is no longer shown although trunk still has the file.
+* A `D` line is a deletion that `omo land` carries to the queue (ADR-0034).
 * A rename shows as a delete and an add. `omo track` follows definitions across
   one.
 * A changed executable bit, a new symlink and a conflicted file (ADR-0031,
