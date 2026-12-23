@@ -13,7 +13,7 @@
 //! The gate checks the escaped texts. Escaping is one-to-one on lines, so what
 //! the kernel certifies about them holds for the files they stand for.
 
-use omoplata_algebra::{ConflictTerm, FileLine, FileTerm};
+use omoplata_algebra::{same_lines, ConflictTerm, FileLine, FileTerm};
 
 use crate::gate::{admitted_merge, gate, GatedMerge, Verdict};
 use crate::{has_extension, DriverError, LineDriver, MergeDriver, MergeInput};
@@ -102,9 +102,10 @@ fn finish(
         .conflicts()
         .filter(|c| c.base.is_none())
         .filter_map(|c| {
-            let source = fresh
-                .iter()
-                .find(|f| bare(&f.left) == bare(&c.left) && bare(&f.right) == bare(&c.right))?;
+            let source = fresh.iter().find(|f| {
+                same_lines(&bare(&f.left), &bare(&c.left))
+                    && same_lines(&bare(&f.right), &bare(&c.right))
+            })?;
             let mut base = source.base.clone()?;
             if let (Some(FileLine::Text(first)), Some(indent)) = (base.first_mut(), indent_of(c)) {
                 if !first.starts_with(char::is_whitespace) {
@@ -118,6 +119,8 @@ fn finish(
         })
         .collect();
     merged.adopt_bases(&placed.iter().collect::<Vec<_>>());
+    // A fresh base may hold carried conflicts of its own.
+    merged.adopt_bases(&carried);
     TermMerge {
         fresh: gated.output.conflicts.len(),
         merged,
@@ -234,6 +237,44 @@ b
         assert_eq!(taken(&c.left), src(1));
         assert_eq!(taken(&c.right), src(2));
         assert_eq!(taken(c.base.as_ref().unwrap()), src(0));
+    }
+
+    #[test]
+    fn a_carried_value_inside_a_fresh_conflict_keeps_its_base() {
+        for path in ["n.txt", "lib.rs"] {
+            let body = |n: u8| t(&format!("fn a() {{\n    {n};\n}}\n"));
+            let carried = merge(path, &body(0), &body(1), &body(2)).merged;
+            assert!(carried.conflicts().all(|c| c.base.is_some()), "{path}");
+            let around = |text: &str| {
+                let mut all = lines(text);
+                all.pop();
+                all.extend(carried.lines().iter().cloned());
+                FileTerm::from_lines(all)
+            };
+            let out = merge(
+                path,
+                &around("// x\n"),
+                &around("// left\n"),
+                &around("// right\n"),
+            );
+            assert!(out.fresh > 0, "{path}");
+            let mut seen = Vec::new();
+            bases(out.merged.lines(), &mut seen);
+            assert!(seen.len() > 1, "{path}: {:?}", out.merged);
+            assert!(seen.iter().all(|has| *has), "{path}: {:?}", out.merged);
+        }
+    }
+
+    /// Whether each conflict in `lines`, at any depth, has a base.
+    fn bases(lines: &[FileLine], out: &mut Vec<bool>) {
+        for line in lines {
+            if let FileLine::Conflict(c) = line {
+                out.push(c.base.is_some());
+                bases(&c.left, out);
+                bases(&c.right, out);
+                bases(c.base.as_deref().unwrap_or_default(), out);
+            }
+        }
     }
 
     #[test]
