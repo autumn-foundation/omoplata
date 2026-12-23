@@ -90,7 +90,7 @@ pub use queue::{
 pub use relanding::{change_base, trivial_merge, ChangeBase};
 pub use remote::{copy_closure, Remote, RemoteRegistry};
 pub use revset::{eval, parse, query, MapContext, RevExpr, RevsetContext};
-pub use stack::{absorb, Stack};
+pub use stack::Stack;
 pub use tree_files::{
     build_tree, flatten_tree, flatten_values, read_term, read_terms, term_object, TreeFile,
     TreeFiles,

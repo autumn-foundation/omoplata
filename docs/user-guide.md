@@ -154,9 +154,9 @@ renamed compute_area -> area_of_rect (fn)
 
 ---
 
-## 3. The change-stack workflow: workspaces, stacks, submissions, and landing
+## 3. The change workflow: workspaces, submissions, and landing
 
-Omoplata rejects traditional Git-style `commit` and `branch` pointers in favor of **auto-snapshotted workspaces**, **change stacks**, **typed submissions**, and **merge queue landing** (§5.9, §5.10). Switching between lines of work is a workspace operation — `omo switch` (§3) — not a branch checkout.
+Omoplata rejects traditional Git-style `commit` and `branch` pointers in favor of **auto-snapshotted workspaces**, **changes**, **typed submissions**, and **merge queue landing** (§5.9, §5.10). Switching between lines of work is a workspace operation — `omo switch` (§3) — not a branch checkout.
 
 ### Workspaces and auto-snapshotting
 
@@ -171,6 +171,9 @@ workspace: w1 (change: ws/w1)
   tip commit: sha256:7f...
   stack changes: [ws/w1]
 ```
+
+A workspace holds exactly one change today, so `stack changes` always lists one
+entry.
 
 #### Ignored files
 
@@ -197,19 +200,17 @@ upgrade every machine that shares one. If an older `omo` imported your git
 repository, run `omo git import` again to bring the executable bits and symlinks
 back to `trunk`.
 
-### Stack surgery: `absorb` and `reorder`
+### Stack surgery (`absorb` and `reorder`): not implemented yet
 
-Instead of interactive rebasing, `omo` provides Sapling/jj-style stack surgery:
-
-- **`omo absorb`**: auto-routes working copy edits into stack changes based on definition identity.
-- **`omo reorder`**: swaps adjacent changes in a stack cleanly (if disjoint or commuting) or carrying conflict values (P3).
+The design (§5.9) calls for stacks of several changes, with `omo absorb` routing
+working copy edits to the change that last touched each definition and
+`omo reorder` swapping adjacent changes. Neither works yet, because there are no
+multi-change stacks for them to act on. Both commands exit 2 and leave the
+repository and working copy untouched:
 
 ```console
-$ omo absorb c1 c2
-absorbed 2 change(s) into stack [ChangeId("ws/w1"), ChangeId("c1"), ChangeId("c2")]
-
-$ omo reorder 0
-reordered change stack: [ChangeId("c1"), ChangeId("ws/w1"), ChangeId("c2")]
+$ omo absorb ws/w1
+error: `omo absorb` is not implemented yet: a workspace holds a single change, so there is no stack to work on (nothing was changed)
 ```
 
 ### Submissions and Landing
@@ -892,7 +893,7 @@ named.
 
 The workspaces milestone **has landed**: `omo workspace add` registers per-agent
 working directories over one shared object store, working-copy edits
-auto-snapshot into change stacks (§3.1), submissions land through named queues
+auto-snapshot into the workspace's change (§3.1), submissions land through named queues
 (§3.4), and `omo switch` repoints a workspace at another change and materializes
 its tip (see "Switching / checking out", above). The `ref set` / `hash-object`
 dance above is the low-level substrate those verbs sit on, not the everyday path.
@@ -1561,9 +1562,11 @@ lower `--threshold` (e.g. `0.5`) when using `--real-embeddings`.
 This build implements the design doc's core end to end but is explicit about
 what is not yet the real thing:
 
+- **No multi-change stacks.** A workspace holds one change, `omo stack` always
+  shows that one, and `omo absorb` / `omo reorder` return an error (§3).
 - **No `commit` / `branch` verbs — by design.** Workspaces (M2) landed
   (`omo workspace`, `omo stack`, `omo switch`, auto-snapshotting), so the everyday
-  path is workspaces + stacks + submissions, not the hand-assembled `hash-object`
+  path is workspaces + changes + submissions, not the hand-assembled `hash-object`
   / `ref set` loop. `omo switch` now swaps a workspace's working tree to another
   change's tip. But there is still no `omo commit` (auto-snapshot replaces it) and
   no `omo branch` (branches are deliberately not a primary object, §5.9). See
