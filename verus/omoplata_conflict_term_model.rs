@@ -24,6 +24,8 @@
 //     text line of the file has, so every line reads back as what it was.
 //                                                       -> `v5_marker_length_is_free`,
 //                                                          `v5_lines_read_back`
+//     Reading the same working copy again, after the text changed what length
+//     would be chosen, still reads every line the same.  -> `v5_rereading_is_stable`
 //   * V6 (the strict gate is exact): a file is stored as a conflict object
 //     exactly when it carries a conflict, and a strict queue admits a tree
 //     exactly when no file does.                        -> `v6_storage_is_canonical`,
@@ -544,6 +546,40 @@ proof fn v5_lines_read_back(shapes: Seq<nat>, len: nat, l: Rendered)
     ensures
         read_as_marker(l, len) == l.structural,
 {
+}
+
+/// The shapes of the lines `reread` keeps as text.
+spec fn kept_text(copy: Seq<nat>, len: nat) -> Seq<nat> {
+    copy.filter(|shape: nat| shape != len)
+}
+
+/// What `marker_len` gives for a file read from a copy written with `len`
+/// (`needed` is the length its text alone would give).
+spec fn remembered(len: nat, needed: nat) -> nat {
+    let written_len: Option<nat> = if needed != len { Some(len) } else { None };
+    match written_len {
+        Some(n) => n,
+        None => needed,
+    }
+}
+
+/// V5: the file read from a copy keeps that copy's marker length, and it is
+/// still free. So reading the copy again takes each line for the same thing.
+proof fn v5_rereading_is_stable(copy: Seq<nat>, len: nat, needed: nat)
+    requires
+        len >= 7,
+    ensures
+        free(kept_text(copy, len), len),
+        remembered(len, needed) == len,
+        kept_text(copy, remembered(len, needed)) == kept_text(copy, len),
+{
+    let text = kept_text(copy, len);
+    assert(!text.contains(len)) by {
+        if text.contains(len) {
+            let i = choose|i: int| 0 <= i < text.len() && text[i] == len;
+            copy.lemma_filter_pred(|shape: nat| shape != len, i);
+        }
+    }
 }
 
 // ---- V6: storage and the strict gate ------------------------------------------

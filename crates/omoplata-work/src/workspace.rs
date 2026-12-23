@@ -873,6 +873,57 @@ mod tests {
         assert!(matches!(err, WorkError::HalfResolved { .. }));
     }
 
+    /// Older versions always wrote markers of the usual length, even beside a
+    /// line of the file's own that looks like one.
+    #[test]
+    fn a_conflict_from_an_older_version_is_not_lost_beside_marker_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        let old = "Title\n=======\n\n<<<<<<< left\na\n=======\nb\n>>>>>>> right\nend\n";
+        let files = [("doc.md".to_owned(), FileTerm::from_text(old))].into();
+        let tree = crate::tree_files::write_terms(&repo, &files).unwrap();
+        let record = crate::provenance::ConflictProvenance {
+            queue: "trunk".into(),
+            path: "doc.md".into(),
+            definition: None,
+            change: "ws/a".into(),
+            base: None,
+            onto: vec!["a".into()],
+            mine: vec!["b".into()],
+            in_tree: false,
+        };
+        crate::provenance::save_provenance(&repo, &record).unwrap();
+        let wc = dir.path().join("wc");
+        materialize(&repo, &tree, &wc).unwrap();
+        let snap = |tree: &ObjectId| {
+            snapshot_workspace(&repo, &wc, Some(&CommitId::new(tree.to_string())))
+        };
+        let conflicted =
+            |tree: &ObjectId| crate::read_terms(&repo, tree).unwrap()["doc.md"].is_conflicted();
+
+        // An edit elsewhere, snapshotted twice.
+        write(&wc, "doc.md", &old.replace("end", "the end"));
+        let next = snap(&tree).unwrap();
+        assert!(conflicted(&next));
+        let again = snap(&next).unwrap();
+        assert!(conflicted(&again));
+        // An edit to a side: nothing says which `=======` is whose.
+        write(&wc, "doc.md", &old.replace("\na\n", "\na2\n"));
+        for prior in [&tree, &again] {
+            let err = snap(prior).unwrap_err();
+            assert!(matches!(err, WorkError::HalfResolved { .. }));
+        }
+        // Resolving it works, and the title stays.
+        let resolved = "Title\n=======\n\na\nend\n";
+        write(&wc, "doc.md", resolved);
+        for prior in [&tree, &again] {
+            let done = snap(prior).unwrap();
+            assert!(!conflicted(&done));
+            let read = crate::read_terms(&repo, &done).unwrap();
+            assert_eq!(read["doc.md"].render(), resolved);
+        }
+    }
+
     #[test]
     fn a_half_resolved_file_is_refused_by_name() {
         let dir = tempfile::tempdir().unwrap();

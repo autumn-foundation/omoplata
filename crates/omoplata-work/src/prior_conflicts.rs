@@ -23,6 +23,7 @@ pub struct PriorConflicts {
     /// Conflicted files whose path no longer exists, by the id of the blob that
     /// holds their written form: a new file with that content is one, moved.
     gone: HashMap<ObjectId, FileTerm>,
+    legacy: LegacyValues,
 }
 
 impl PriorConflicts {
@@ -57,6 +58,7 @@ impl PriorConflicts {
             }
             out.by_path.insert(path.clone(), term);
         }
+        out.legacy = legacy;
         Ok(out)
     }
 
@@ -68,12 +70,14 @@ impl PriorConflicts {
     ///   like. This also keeps a checkout of an older tree from looking edited.
     /// * A file with the content of a conflict whose path is gone is that
     ///   conflict, moved.
-    /// * A file at a conflict's path is an edit of it ([`FileTerm::reread`]).
+    /// * A file at a conflict's path is an edit of it ([`FileTerm::reread`]). A
+    ///   version older than ADR-0032 may have written it, always with markers
+    ///   of the usual length, so its recorded conflicts are looked for too.
     ///
     /// # Errors
     ///
-    /// [`WorkError::HalfResolved`] if the markers no longer form blocks, or an
-    /// error from `text`.
+    /// [`WorkError::HalfResolved`] if the markers no longer form blocks or could
+    /// be a conflict that is not recognized, or an error from `text`.
     pub fn recognize(
         &self,
         path: &str,
@@ -92,9 +96,26 @@ impl PriorConflicts {
         let Some(text) = text()? else {
             return Ok(None);
         };
-        let term = term.reread(&text).map_err(|_| WorkError::HalfResolved {
+        let half_resolved = || WorkError::HalfResolved {
             path: path.to_owned(),
-        })?;
-        Ok(Some(term))
+        };
+        let read = term.reread(&text).map_err(|_| half_resolved())?;
+        let read = self.legacy.lift(path, read);
+        if !read.is_conflicted() && self.legacy.names(path) {
+            // An edited conflict from an older version matches no record, and
+            // among other text like it no rule can tell its markers apart.
+            let own = starts(&term.render()).saturating_sub(term.conflicts().count());
+            if starts(&text) > own {
+                return Err(half_resolved());
+            }
+        }
+        Ok(Some(read))
     }
+}
+
+/// How many lines of `text` look like the start of a marker block.
+fn starts(text: &str) -> usize {
+    text.lines()
+        .filter(|l| l.trim_start().starts_with("<<<<<<<"))
+        .count()
 }

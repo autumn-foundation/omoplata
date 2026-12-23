@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc c2b2e036a8af0e97f4a2ec91069e257e799dab1b1e45161a9a6a44e8d3149ebf # shrinks to ls = [Conflict(ConflictTerm { base: Some([]), left: [], right: [] }), Conflict(ConflictTerm { base: None, left: [], right: [] })]
+cc 0c85f82c7b34b9c73c67a73a27953f8439c4c71a4fef9ba8e89926ada5ae75c8 # shrinks to ls = [Text("||||||||"), Conflict(ConflictTerm { base: None, left: [], right: [Text(">>>>>>>")] })], at = Index(0)

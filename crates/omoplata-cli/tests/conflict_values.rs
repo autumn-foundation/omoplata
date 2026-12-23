@@ -304,6 +304,63 @@ fn a_conflict_beside_marker_text_in_one_file_stays_distinct() {
     assert_eq!(repo.read("check", "doc.md"), want);
 }
 
+/// Trunk carries a conflict in `doc.md`, whose title makes its markers longer.
+fn carrying_under_a_title() -> Repo {
+    let repo = Repo::new();
+    let doc = |line: &str| format!("Title\n=======\n\n{line}\n");
+    repo.submit("base", &[("doc.md", &doc("zero"))]);
+    repo.land("base", "trunk").success();
+    repo.submit("one", &[("doc.md", &doc("one"))]);
+    repo.submit("two", &[("doc.md", &doc("two"))]);
+    repo.land("one", "trunk").success();
+    repo.land("two", "trunk").success();
+    repo
+}
+
+/// `doc.md` without the line that made its markers longer.
+fn without_title_rule(text: &str) -> String {
+    let edited = text.replace("Title\n=======\n", "Title\n");
+    assert!(edited != text && edited.contains("\n========\n"), "{text}");
+    edited
+}
+
+/// Deleting the text that made the markers longer must not hide the conflict
+/// from later snapshots, of which `submit` and `land` each take one.
+#[test]
+fn a_conflict_survives_deleting_the_text_that_lengthened_its_markers() {
+    let repo = carrying_under_a_title();
+    repo.checkout("w", "trunk");
+    let edited = without_title_rule(&repo.read("w", "doc.md"));
+    repo.write("w", "doc.md", &edited);
+    for _ in 0..3 {
+        repo.submit_change("w");
+    }
+    repo.land("w", "strict-q")
+        .failure()
+        .stderr(predicate::str::contains("refuses carried conflict values"));
+    repo.land("w", "trunk").success();
+    assert_eq!(repo.carried("trunk").len(), 1);
+}
+
+#[test]
+fn a_conflict_survives_deleting_that_text_in_git() {
+    let repo = carrying_under_a_title();
+    let gitdir = tempdir().unwrap();
+    let g = gitdir.path();
+    let gp = g.to_str().unwrap();
+    git(g, &["init", "-q", "-b", "main"]);
+    repo.run(&["git", "bridge", gp]).success();
+    git(g, &["checkout", "-q", "-b", "work", "omo/trunk"]);
+    let edited = without_title_rule(&std::fs::read_to_string(g.join("doc.md")).unwrap());
+    for n in ["first", "second"] {
+        std::fs::write(g.join("doc.md"), edited.replace("Title", n)).unwrap();
+        git(g, &["commit", "-qam", n]);
+        repo.run(&["git", "import", gp, "--trunk", "work"])
+            .success();
+        assert_eq!(repo.carried("trunk").len(), 1, "{n}");
+    }
+}
+
 /// A repository written before conflicts were values: the head is a plain blob
 /// of marker text, and only the provenance record says which text is real.
 #[test]

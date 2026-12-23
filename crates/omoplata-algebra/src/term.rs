@@ -63,6 +63,11 @@ pub struct ConflictTerm {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct FileTerm {
     lines: Vec<FileLine>,
+    /// The marker length of the working copy this was read from, when its text
+    /// alone would now give a shorter one. Reading that copy again needs it.
+    /// Never the length of a marker-like text line, and always `None` for a
+    /// file without conflicts.
+    written_len: Option<usize>,
 }
 
 /// Why a written form could not be read back as a [`FileTerm`].
@@ -358,15 +363,16 @@ impl FileTerm {
     /// result carries no conflict.
     #[must_use]
     pub fn from_text(text: &str) -> Self {
-        Self {
-            lines: text_lines(text),
-        }
+        Self::from_lines(text_lines(text))
     }
 
     /// A file from its lines.
     #[must_use]
     pub const fn from_lines(lines: Vec<FileLine>) -> Self {
-        Self { lines }
+        Self {
+            lines,
+            written_len: None,
+        }
     }
 
     /// The file's lines, in order.
@@ -400,15 +406,20 @@ impl FileTerm {
             .0;
         let mut out = self.lines.clone();
         out.splice(at..=at, lines);
-        Some(Self { lines: out })
+        Some(Self::from_lines(out))
     }
 
     // -- working copy -------------------------------------------------------
 
-    /// The marker length [`render`](Self::render) uses: the usual seven, or the
-    /// first longer length no text line of the file could be mistaken for.
+    /// The marker length [`render`](Self::render) uses: the one the file was
+    /// last written with if that is still longer than needed, or else the
+    /// first length from seven up that no text line could be mistaken for.
     #[must_use]
     pub fn marker_len(&self) -> usize {
+        self.written_len.unwrap_or_else(|| self.needed_len())
+    }
+
+    fn needed_len(&self) -> usize {
         let mut taken = std::collections::BTreeSet::new();
         each_text(&self.lines, &mut |t| {
             taken.extend(marker_shape(t).map(|(_, len)| len));
@@ -436,7 +447,8 @@ impl FileTerm {
     /// Only markers of the length [`render`](Self::render) used count, so the
     /// file's own marker-like text stays text. Conflicts whose block is gone
     /// are resolved. A surviving conflict keeps its base when its sides are
-    /// unchanged, or when no conflict was added or removed.
+    /// unchanged, or when no conflict was added or removed. The result keeps
+    /// that length, so reading `edited` again gives the same file.
     ///
     /// # Errors
     ///
@@ -451,8 +463,8 @@ impl FileTerm {
             });
         }
         let len = self.marker_len();
-        let mut out = Self {
-            lines: read_blocks(edited.split('\n').map(|l| match marker_shape(l) {
+        let mut out = Self::from_lines(read_blocks(edited.split('\n').map(
+            |l| match marker_shape(l) {
                 // `render` never indents a marker; versions before ADR-0032
                 // left the indentation of a side's first line on it.
                 Some((kind, n)) if n == len => Lexed::Marker {
@@ -460,12 +472,15 @@ impl FileTerm {
                     indent: l[..l.len() - l.trim_start().len()].to_owned(),
                 },
                 _ => Lexed::Line(FileLine::Text(l.to_owned())),
-            }))?,
-        };
+            },
+        ))?);
         let level: Vec<&ConflictTerm> = self.conflicts().collect();
         let mut all = Vec::new();
         add_nested(&level, &mut all);
         restore_bases(&mut out.lines, &level, &all);
+        if out.is_conflicted() && out.needed_len() != len {
+            out.written_len = Some(len);
+        }
         Ok(out)
     }
 
@@ -574,16 +589,16 @@ impl FileTerm {
                 Ok(Lexed::Line(FileLine::Text(unescape(line))))
             })
             .collect::<Result<_, _>>()?;
-        Ok(Self {
-            lines: read_blocks(lexed.into_iter())?,
-        })
+        Ok(Self::from_lines(read_blocks(lexed.into_iter())?))
     }
 
     // -- storage ------------------------------------------------------------
 
     /// The canonical storage form. One record per line, each starting with a
     /// tag: a space for text, `<` to open a conflict, `|` before its base when
-    /// known, `=` before its right side, `>` to close it.
+    /// known, `=` before its right side, `>` to close it. A first record of `#`
+    /// and a number gives the marker length, when it is not the one the text
+    /// needs.
     #[must_use]
     pub fn to_storage(&self) -> String {
         fn write(lines: &[FileLine], out: &mut String) {
@@ -607,6 +622,9 @@ impl FileTerm {
             }
         }
         let mut out = String::new();
+        if let Some(len) = self.written_len {
+            let _ = writeln!(out, "#{len}");
+        }
         write(&self.lines, &mut out);
         out
     }
@@ -623,6 +641,17 @@ impl FileTerm {
         let body = text
             .strip_suffix('\n')
             .ok_or(TermError::Storage("missing final newline"))?;
+        let (written_len, body) = match body.strip_prefix('#') {
+            None => (None, body),
+            Some(rest) => {
+                let (len, body) = rest
+                    .split_once('\n')
+                    .ok_or(TermError::Storage("no conflict in a conflict object"))?;
+                let parsed = len.parse().ok().filter(|n: &usize| n.to_string() == len);
+                let len = parsed.ok_or(TermError::Storage("bad marker length"))?;
+                (Some(len), body)
+            }
+        };
         let lexed: Vec<Lexed> = body
             .split('\n')
             .map(|record| {
@@ -644,15 +673,24 @@ impl FileTerm {
                 }
             })
             .collect::<Result<_, _>>()?;
-        let term = Self {
-            lines: read_blocks(lexed.into_iter())
+        let mut term = Self::from_lines(
+            read_blocks(lexed.into_iter())
                 .map_err(|_| TermError::Storage("unbalanced conflict records"))?,
-        };
-        if term.is_conflicted() {
-            Ok(term)
-        } else {
-            Err(TermError::Storage("no conflict in a conflict object"))
+        );
+        if !term.is_conflicted() {
+            return Err(TermError::Storage("no conflict in a conflict object"));
         }
+        if let Some(len) = written_len {
+            let mut taken = false;
+            each_text(&term.lines, &mut |t| {
+                taken |= marker_shape(t).is_some_and(|(_, n)| n == len);
+            });
+            if taken || len <= term.needed_len() {
+                return Err(TermError::Storage("bad marker length"));
+            }
+            term.written_len = written_len;
+        }
+        Ok(term)
     }
 }
 
@@ -806,6 +844,38 @@ mod tests {
     }
 
     #[test]
+    fn removing_the_text_that_lengthened_the_markers_changes_nothing_else() {
+        let f = file(vec![
+            text(&["Title", "======="]),
+            vec![conflict(Some(&["b"]), &["l"], &["r"])],
+        ]);
+        let edited = f.render().replace("=======\n<", "<");
+        let once = f.reread(&edited).unwrap();
+        assert!(once.is_conflicted());
+        assert_eq!(once.render(), edited);
+        assert_eq!(once.reread(&edited).unwrap(), once);
+        // The length survives storage, and has one stored form.
+        let stored = once.to_storage();
+        assert_eq!(FileTerm::from_storage(&stored).unwrap(), once);
+        // Once nothing needs it, the usual length is not recorded.
+        let plain = file(vec![vec![conflict(None, &["l"], &["r"])]]);
+        assert!(plain.to_storage().starts_with("<\n"));
+        assert_eq!(once.reread("done").unwrap(), FileTerm::from_text("done"));
+    }
+
+    #[test]
+    fn storage_refuses_a_marker_length_it_would_not_write() {
+        let body = "<\n l\n=\n r\n>\n";
+        assert!(FileTerm::from_storage(&format!("#8\n{body}")).is_ok());
+        for head in ["#7", "#6", "#08", "#+8", "#", "#x"] {
+            let stored = format!("{head}\n{body}");
+            assert!(FileTerm::from_storage(&stored).is_err(), "{head}");
+        }
+        assert!(FileTerm::from_storage(&format!("#8\n ========\n{body}")).is_err());
+        assert!(FileTerm::from_storage(&format!("{body}#8\n")).is_err());
+    }
+
+    #[test]
     fn reread_keeps_the_base_of_an_edited_conflict() {
         let f = file(vec![vec![
             conflict(Some(&["b1"]), &["l1"], &["r1"]),
@@ -898,7 +968,7 @@ mod tests {
         prop_oneof![
             Just(String::new()),
             "[a-c]{1,3}",
-            "[ \t]{0,2}[<>=|]{5,10}( left| right| base| x)?\r?",
+            "[ \t]{0,2}(<{6,9}|>{6,9}|={6,9}|[|]{6,9})( left| right| base| x)?\r?",
             "[ ]{0,2}[\u{E000}\u{E001}]{1,3}[<>=|0-9]{0,8}",
         ]
     }
@@ -972,6 +1042,23 @@ mod tests {
             prop_assert_eq!(back.lines().len(), f.lines().len());
             for (a, b) in back.conflicts().zip(f.conflicts()) {
                 prop_assert!(a.same_sides(b));
+            }
+        }
+
+        /// V5: reading the same edited text again gives the same file.
+        #[test]
+        fn rereading_twice_changes_nothing(ls in lines(2), at in any::<prop::sample::Index>()) {
+            let f = FileTerm::from_lines(ls);
+            let text = f.render();
+            let mut kept: Vec<&str> = text.split('\n').collect();
+            kept.remove(at.index(kept.len()));
+            let edited = kept.join("\n");
+            if let Ok(once) = f.reread(&edited) {
+                prop_assert_eq!(once.render(), edited.clone());
+                prop_assert_eq!(once.reread(&edited).unwrap(), once.clone());
+                if once.is_conflicted() {
+                    prop_assert_eq!(FileTerm::from_storage(&once.to_storage()).unwrap(), once);
+                }
             }
         }
 
