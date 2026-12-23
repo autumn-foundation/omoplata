@@ -175,6 +175,17 @@ workspace: w1 (change: ws/w1)
 A workspace holds exactly one change today, so `stack changes` always lists one
 entry.
 
+#### Ignored files
+
+A snapshot leaves out files that a `.gitignore` in the workspace excludes, so
+build output such as `target/` never lands. The patterns work as in git,
+including `.gitignore` files in subdirectories. Your global git excludes file is
+not read, so everyone's snapshot of the same files is the same.
+
+A file the change already tracks stays tracked, even if a pattern matches it. To
+stop tracking one, delete it, run `omo stack`, and create it again. To record a
+file a pattern excludes, add a `!pattern` line for it.
+
 ### Stack surgery (`absorb` and `reorder`): not implemented yet
 
 The design (§5.9) calls for stacks of several changes, with `omo absorb` routing
@@ -613,6 +624,11 @@ which keeps them on your current change) or pass `--force` to discard them:
 $ omo switch ws/agent-2 --workspace agent-1
 error: workspace agent-1 has uncommitted edits — snapshot them with `omo stack` (they stay on change ws/agent-1) or pass --force to discard and switch
 ```
+
+Ignored files are not edits, so they never block a switch, and they stay on disk
+across it: your build cache and local configuration survive. The one exception is
+an ignored file whose path the target change tracks; the tracked version replaces
+it.
 
 Once switched, the workspace *tracks* that change: a later `omo stack` snapshots
 onto it, which is exactly how two people collaborate on one change. To inspect
