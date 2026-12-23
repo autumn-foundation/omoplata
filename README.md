@@ -13,7 +13,8 @@ else degrades to an honest, first-class conflict.
 > CLI — an 8-crate workspace covering the object store, patch algebra, definition
 > identity, the bi-temporal operation log, Tier-2 merge drivers, git interop, and
 > the semantic layer, plus the **working model** (§5.9: per-agent workspaces,
-> change stacks, `absorb`/`reorder`) and the **review-and-landing layer** (§5.10,
+> auto-snapshotting, `omo switch`; multi-change stacks with `absorb`/`reorder` are
+> not implemented yet) and the **review-and-landing layer** (§5.10,
 > ADR-0009: submissions with approvals, named merge queues with per-queue policy,
 > Tier-0 batch landing at definition granularity, and certified backports). It is
 > honest about its reductions: the merge kernel's
@@ -82,7 +83,7 @@ directory); `init`/`status` take a positional path.
 | `omo repack [--loose] [--repo DIR]` | Fold loose objects and packs into one compressed pack and print its stored and uncompressed sizes (ADR-0024, ADR-0027; also migrates a repository from before packs or before compression). `--loose` writes every packed object back as a loose file, for an older `omo`. | `omo repack` |
 | `omo gc [--grace 1h] [--dry-run] [--repo DIR]` | Remove objects that no file under `.omoplata/` names, directly or through a tree, and that are older than the grace period; pack the survivors (ADR-0029). Run `omo op expire` first to let old snapshots go. | `omo gc --dry-run` |
 
-### Workspaces and Change Stacks (§5.9)
+### Workspaces and Changes (§5.9)
 
 | Command | Description | Example |
 |---------|-------------|---------|
@@ -90,10 +91,10 @@ directory); `init`/`status` take a positional path.
 | `omo workspace list` | List all active registered workspaces and their working directories. | `omo workspace list` |
 | `omo workspace remove <name>` | Unregister a workspace. | `omo workspace remove w1` |
 | `omo diff [--workspace WS] [--queue Q]` | Show a workspace's changes against the same base as `omo status`, as line diffs (ADR-0033). | `omo diff --workspace w1` |
-| `omo stack [--workspace WS]` | View linear change stack; auto-snapshots working copy modifications into tree commits (P4), leaving out files `.gitignore` excludes unless they are already tracked (ADR-0030). | `omo stack --workspace w1` |
+| `omo stack [--workspace WS]` | Auto-snapshot working copy modifications into a tree commit (P4), leaving out files `.gitignore` excludes unless they are already tracked (ADR-0030), and show the workspace's change. A workspace holds one change today, so the stack always has one entry. | `omo stack --workspace w1` |
 | `omo switch <target> [--workspace WS] [--force]` | Repoint a workspace at another change (a teammate's `ws/<name>`, a change id, or a landed change) and materialize its live tip into the working dir — the one-liner to switch to someone's work and pull in what landed since. Refuses to clobber uncommitted edits unless `--force`; ignored files stay on disk. | `omo switch ws/agent-2 --workspace agent-1` |
-| `omo absorb <change...>` | Auto-route working copy edits to stack changes by definition identity. | `omo absorb c1 c2` |
-| `omo reorder <index>` | Swap adjacent changes in a stack (carrying conflict values if non-disjoint). | `omo reorder 0` |
+| `omo absorb <change...>` | **Not implemented yet**: always fails (exit 2) and changes nothing. Will route working copy edits to stack changes by definition identity. | `omo absorb c1 c2` |
+| `omo reorder <index>` | **Not implemented yet**: always fails (exit 2) and changes nothing. Will swap adjacent changes in a stack. | `omo reorder 0` |
 
 ### Submissions and Merge Queue (§5.10)
 
@@ -267,13 +268,15 @@ the definitive statement of what is *not* yet the real thing:
 shipped** — recorded here so the reductions stay honest:
 
 - **The working and landing layer is real, not scaffolded.** `omo workspace` /
-  `stack` / `absorb` / `reorder` (§5.9) and `omo submit` / `approve` / `land` /
+  `stack` / `switch` (§5.9) and `omo submit` / `approve` / `land` /
   `backport` / `queue` (§5.10, ADR-0009) drive the change-graph end to end:
   submissions carry approvals, landing is the `Draft → Public` phase transition,
   named queues gate on per-queue policy (P9 validator, approval, carried-conflict
   rule), `omo land a b c` batches **pairwise-disjoint changes at definition
   granularity** (two agents editing different definitions of one file batch),
   and `omo backport` carries approval forward under an identity certificate.
+  Multi-change stacks are the exception: a workspace holds one change, and
+  `omo absorb` / `omo reorder` return an error until stacks exist.
 - **Conflicts-as-values propagate through the merge path** (§5.4, P3): the Rust
   structural driver merges at definition granularity **recursing into
   `impl`/`mod`/`trait` members**, carries pre-existing conflict values through

@@ -30,7 +30,7 @@ outcomes go to **stderr**.
 | `omo hash [--repo DIR] <path>` | Store a file as a blob, print its `sha256:` id (`-` = stdin). |
 | `omo cat [--repo DIR] <id>` | Print a stored object: blob bytes or a tree listing. Ids need the `sha256:` prefix. |
 
-## Workspaces and change stacks (§5.9)
+## Workspaces and changes (§5.9)
 
 | Command | What it does |
 |---|---|
@@ -38,15 +38,15 @@ outcomes go to **stderr**.
 | `omo workspace list [--repo DIR]` | List workspaces: `name  <dir>  change=<id>  tip=<commit>`. |
 | `omo workspace remove <name> [--repo DIR]` | Unregister a workspace (op-log history is kept). |
 | `omo diff [--workspace WS] [--queue Q] [--repo DIR]` | Line diffs of the same changes `omo status` lists. |
-| `omo stack [--workspace WS] [--repo DIR]` | View the workspace's change stack; **auto-snapshots** a dirty working copy into a tree commit (P4). Files a `.gitignore` in the workspace excludes are left out unless the change already tracks them, and `omo switch` leaves them on disk. |
+| `omo stack [--workspace WS] [--repo DIR]` | **Auto-snapshots** a dirty working copy into a tree commit (P4) and shows the workspace's change. A workspace holds one change, so the stack always has one entry. Files a `.gitignore` in the workspace excludes are left out unless the change already tracks them, and `omo switch` leaves them on disk. |
 | `omo switch <target> [--workspace WS] [--force] [--repo DIR]` | Repoint a workspace at another change — a teammate's workspace (`ws/<name>` or bare `<name>`), a change id, a landed change, or a fetched remote change (`<remote>/<change>`) — and materialize its live tip into the working dir. Reads shared refs, so it also pulls in whatever landed since; refuses to clobber uncommitted edits unless `--force`. |
 | `omo remote add <name> <target> [--token T] [--repo DIR]` | Register another omoplata repo as a named remote (ADR-0010): a filesystem path (local-path transport) or an `http://host:port` URL of an `omo serve` daemon. `--token` supplies the bearer token for an authenticated daemon (else the client falls back to `OMO_TOKEN`). `omo remote list` / `omo remote remove <name>` manage them. |
 | `omo fetch <remote> [--repo DIR]` | Replicate a remote's landed (`public/*`) state into local `remotes/<name>/*` refs (copies the object closure; idempotent). Then `omo switch <name>/<change>` drops onto a teammate's remote-landed work — no git import/export. Private `ws/*` refs are not fetched; land to share. |
 | `omo push <remote> <id> [--queue Q] [--repo DIR]` | Land a local submission on a remote through *its* policy (ADR-0010 — the remote is the landing authority). Replicates the submission's content (over a path or `http://` to an `omo serve` daemon), then runs the remote's approval/carried/validator/disjointness gates against the remote's landed state and lands under its lock, or refuses. The remote re-validates; it does not trust the client. Default queue `trunk`. |
 | `omo serve [--addr A] [--token T] [--repo DIR]` | Serve a repository as a networked landing authority over HTTP (ADR-0010): clients `omo fetch http://<addr>` and `omo push http://<addr> <id>`. `--token` (or `OMO_TOKEN`) requires `Authorization: Bearer <T>` on every request and answers `401` otherwise; without it the server is open (loopback / trusted network). TLS is terminated at a fronting proxy/tunnel, not built in — a token on a bare HTTP hop only makes sense behind one. `--addr 127.0.0.1:0` picks a free port (printed on startup). Runs until interrupted. |
 | `omo reconcile <id...> [--queue Q] [--repo DIR]` | Reconcile *without* landing: fold submissions into one merged tree against a queue's landed base, carrying same-definition conflicts as **values** (§5.4) rather than refusing (git rejects a non-fast-forward; omoplata merges), and write a `reconciled/<queue>` head to `omo switch` onto. `omo land`/`omo push` do this automatically in the landing transaction; use `reconcile` only to preview or build a merged trunk without landing. Exit 0 clean, 3 carrying values, 2 error; `--json` for scripts; strict queue refuses. ADR-0010 Phase 3. |
-| `omo absorb <change...> [--workspace WS] [--repo DIR]` | Route working-copy edits into stack changes by touched definition identity (§5.9). |
-| `omo reorder <index> [--workspace WS] [--repo DIR]` | Swap adjacent stack changes (disjoint/commuting swap cleanly; else a conflict value is carried). |
+| `omo absorb <change...> [--workspace WS] [--repo DIR]` | **Not implemented yet**: always exits 2 and changes nothing. Do not use. |
+| `omo reorder <index> [--workspace WS] [--repo DIR]` | **Not implemented yet**: always exits 2 and changes nothing. Do not use. |
 
 Workspaces share one object store, op log, and refs. Concurrent `omo` processes
 serialize on an advisory `flock` and write the op log atomically (ADR-0008), so

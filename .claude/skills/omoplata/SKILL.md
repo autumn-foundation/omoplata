@@ -30,7 +30,8 @@ mental shifts decide whether you use it well:
    fails and never blocks. An unresolved conflict rides through as a first-class
    value you resolve *later*, when convenient. Landing throughput never waits on
    resolution.
-3. **There are no branches.** The primary objects are **changes** and **stacks**.
+3. **There are no branches.** The primary object is the **change**.
+   (Multi-change stacks are not implemented; `omo absorb` / `omo reorder` always fail.)
    You do not `git branch` / `commit`. You register a **workspace**, edit files,
    and the working copy **auto-snapshots** into a change; to move a workspace onto
    another change you `omo switch`, not `git checkout`.
