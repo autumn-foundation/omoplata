@@ -33,9 +33,9 @@ use omoplata_sem::{
 };
 use omoplata_store::{EntryKind, Object, ObjectId, Repository};
 use omoplata_work::{
-    absorb, auto_snapshot, land_submission_in_queue, AuthoredBase, BatchGates, LandingQueue,
-    MapContext, OpKind, OpLog, QueueGates, QueuePolicy, QueueRegistry, RebaseEngine,
-    RemoteRegistry, Stack, Workspace, WorkspaceRegistry,
+    auto_snapshot, land_submission_in_queue, AuthoredBase, BatchGates, LandingQueue, MapContext,
+    OpKind, OpLog, QueueGates, QueuePolicy, QueueRegistry, RebaseEngine, RemoteRegistry, Workspace,
+    WorkspaceRegistry,
 };
 
 /// omoplata: a version control system with a verified merge kernel.
@@ -292,9 +292,12 @@ enum Command {
         #[command(subcommand)]
         action: WorkspaceCommand,
     },
-    /// View and manage the current stack of changes for a workspace (§5.9).
+    /// Snapshot a workspace's working copy and show its current change (§5.9).
+    ///
+    /// A workspace holds exactly one change today, so the stack shown always
+    /// has one entry.
     Stack {
-        /// Which workspace's stack to view (defaults to current directory workspace).
+        /// Which workspace to show (defaults to current directory workspace).
         #[arg(long)]
         workspace: Option<String>,
         /// Repository directory (defaults to current directory).
@@ -325,7 +328,7 @@ enum Command {
         #[arg(long)]
         repo: Option<PathBuf>,
     },
-    /// Route uncommitted working-copy edits into stack changes by touched definitions (§5.9).
+    /// Not implemented yet: always fails. Will route working-copy edits into stack changes (§5.9).
     Absorb {
         /// Target change IDs to absorb hunks into.
         #[arg(required = true)]
@@ -337,7 +340,7 @@ enum Command {
         #[arg(long)]
         repo: Option<PathBuf>,
     },
-    /// Reorder adjacent changes in the workspace's change stack (§5.9).
+    /// Not implemented yet: always fails. Will swap adjacent changes in a stack (§5.9).
     Reorder {
         /// Index `i` of the change to swap with `i + 1`.
         index: usize,
@@ -1158,16 +1161,8 @@ fn run() -> anyhow::Result<i32> {
             force,
             repo,
         } => cmd_switch(repo, target, workspace, force).map(|()| 0),
-        Command::Absorb {
-            target,
-            workspace,
-            repo,
-        } => cmd_absorb(repo, target, workspace).map(|()| 0),
-        Command::Reorder {
-            index,
-            workspace,
-            repo,
-        } => cmd_reorder(repo, index, workspace).map(|()| 0),
+        Command::Absorb { .. } => stack_verb_not_implemented("absorb"),
+        Command::Reorder { .. } => stack_verb_not_implemented("reorder"),
         Command::Submit {
             id,
             title,
@@ -1510,7 +1505,7 @@ pub(crate) fn load_submission(repo: &Repository, id: &SubmissionId) -> anyhow::R
     Ok(sub)
 }
 
-/// `omo stack [--workspace <name>]` — view change stack for a workspace (§5.9).
+/// `omo stack [--workspace <name>]` — snapshot a workspace and show its change (§5.9).
 fn cmd_stack(repo: Option<PathBuf>, workspace: Option<String>) -> anyhow::Result<()> {
     let repo = Repository::open(resolve(repo)?)?;
     let reg = WorkspaceRegistry::load(WorkspaceRegistry::path_in(&repo))?;
@@ -1666,56 +1661,16 @@ fn change_id_of_ref(refname: &str) -> ChangeId {
     ChangeId::new(rest)
 }
 
-/// `omo absorb <target...>` — route hunks into stack changes (§5.9).
-fn cmd_absorb(
-    repo: Option<PathBuf>,
-    target: Vec<String>,
-    workspace: Option<String>,
-) -> anyhow::Result<()> {
-    let repo = Repository::open(resolve(repo)?)?;
-    let reg = WorkspaceRegistry::load(WorkspaceRegistry::path_in(&repo))?;
-    let ws = resolve_workspace(&reg, workspace.as_deref())?.clone();
-
-    OpLog::mutate_locked(&repo, |log| {
-        let _ = auto_snapshot(&repo, log, &ws)?;
-        Ok(())
-    })?;
-
-    let target_changes: Vec<ChangeId> = target.into_iter().map(ChangeId::new).collect();
-    let mut stack = Stack::new(format!("{}-stack", ws.name), vec![ws.change.clone()]);
-    for c in &target_changes {
-        stack.push(c.clone());
-    }
-    let count = absorb(&mut stack, &target_changes)?;
-    println!(
-        "absorbed {count} change(s) into stack {:?}",
-        stack.changes()
-    );
-    Ok(())
-}
-
-/// `omo reorder <index>` — swap adjacent stack changes (§5.9).
-fn cmd_reorder(
-    repo: Option<PathBuf>,
-    index: usize,
-    workspace: Option<String>,
-) -> anyhow::Result<()> {
-    let repo = Repository::open(resolve(repo)?)?;
-    let reg = WorkspaceRegistry::load(WorkspaceRegistry::path_in(&repo))?;
-    let ws = resolve_workspace(&reg, workspace.as_deref())?.clone();
-
-    OpLog::mutate_locked(&repo, |log| {
-        let _ = auto_snapshot(&repo, log, &ws)?;
-        Ok(())
-    })?;
-
-    let mut stack = Stack::new(format!("{}-stack", ws.name), vec![ws.change.clone()]);
-    if stack.changes().len() <= 1 {
-        stack.push(ChangeId::new("c2"));
-    }
-    stack.reorder(index)?;
-    println!("reordered change stack: {:?}", stack.changes());
-    Ok(())
+/// Refuse a stack verb that has no implementation (§5.9).
+///
+/// `omo absorb` and `omo reorder` need a stack of more than one change, and a
+/// workspace holds exactly one. They fail before opening the repository, so a
+/// refusal never snapshots the working copy.
+fn stack_verb_not_implemented(verb: &str) -> anyhow::Result<i32> {
+    anyhow::bail!(
+        "`omo {verb}` is not implemented yet: a workspace holds a single change, so there is no \
+         stack to work on (nothing was changed)"
+    )
 }
 
 /// `omo submit <id> --title <title> <changes...>` — create submission (§5.10).
