@@ -181,8 +181,11 @@ omo resolve apply src/lib.rs --def greeting --take mine   # or --take onto, or -
 
 `apply` records a `resolve` op, lands a `resolve/<queue>/<seq>` change through
 the queue's gates, and verifies the value is gone from a fresh materialization.
-An empty resolution needs `--allow-delete`; `--pending` submits for review
-instead of landing.
+An empty resolution needs `--allow-delete`, and one that is meant to contain
+marker lines needs `--allow-markers`; `--pending` submits for review instead of
+landing. Conflicts are stored as values (ADR-0032): marker text in a test or a
+document is never a conflict, and a file with a half-removed marker block is
+refused by `submit` and `land`.
 
 `omo rebase` / `omo autorebase` replay a change onto an advancing base and carry
 conflicts forward as values instead of blocking.

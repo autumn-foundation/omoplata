@@ -1,15 +1,17 @@
-//! Resolving carried conflict values (§5.4, issue #33, ADR-0011).
+//! Listing and resolving carried conflict values (§5.4, issue #33, ADR-0011).
 //!
-//! A carried conflict value is a `<<<<<<<` / `=======` / `>>>>>>>` marker block
-//! that rode through a merge. Resolving it means replacing exactly that block
-//! with a chosen resolution and leaving every other byte of the file alone.
+//! A carried conflict is a [`ConflictTerm`](omoplata_algebra::ConflictTerm)
+//! among a file's lines. Resolving it means replacing exactly that entry with a
+//! chosen resolution and leaving every other line of the file alone.
 //!
 //! [`resolve_value`] is the executable twin of the Verus model in
 //! `verus/omoplata_resolve_model.rs`, which proves the splice's invariants:
 //!
-//! * **R1 locality** — text before the block is unchanged; text after it is
+//! * **R1 locality** — text before the value is unchanged; text after it is
 //!   unchanged, only shifted.
-//! * **R2 exactly one value removed** — other values in the file survive.
+//! * **R2 exactly one value removed** — other values in the file survive. (A
+//!   side that itself holds a nested conflict brings that conflict to the
+//!   surface when taken.)
 //! * **R3 a side is a resolution** — taking the left or right side satisfies R2.
 //! * **R4 no accidental deletion** — an empty resolution is refused unless the
 //!   caller explicitly allows deleting the value outright.
@@ -18,6 +20,10 @@
 //! value shapes the pilot observed: whole-definition blocks and line-granular
 //! blocks.
 
+use omoplata_algebra::term::render_side;
+use omoplata_algebra::{FileLine, FileTerm};
+
+use crate::has_extension;
 use crate::rust::{conflict_values, scan_marker_blocks, ConflictValue};
 
 /// Which side of a two-sided marker block to keep.
@@ -43,10 +49,6 @@ pub enum Resolution {
 /// Why a resolution could not be applied.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ResolveError {
-    /// The file's marker structure is malformed (nested, unterminated, or a
-    /// stray separator), so no value can be located safely.
-    #[error("malformed conflict markers")]
-    Malformed,
     /// The requested value index does not exist.
     #[error("no conflict value #{index} (the file carries {count})")]
     NoSuchValue {
@@ -62,13 +64,91 @@ pub enum ResolveError {
          pass an explicit allow-delete to really remove it"
     )]
     EmptyResolution,
-    /// The replacement text itself contains a conflict marker line, so the
-    /// "resolution" would still carry a value.
-    #[error("the replacement still contains conflict marker lines")]
+    /// The replacement text contains conflict marker lines and the caller did
+    /// not say they are meant as text. They could not become a conflict, but
+    /// they usually mean a hand edit was left unfinished.
+    #[error(
+        "the replacement still contains conflict marker lines; \
+         pass an explicit allow-markers if they are part of the file"
+    )]
     MarkersInReplacement,
 }
 
-/// List the conflict values `text` carries, choosing the scanner by `path`.
+/// The length of the markers values are shown with, whatever the file's own
+/// text made the working copy use, so a value reads the same everywhere.
+const SHOWN_MARKER_LEN: usize = 7;
+
+/// List the conflicts `file` carries, in order, each with the lines it spans in
+/// the file's working-copy text and, in a Rust file, the definition around it.
+#[must_use]
+pub fn term_values(path: &str, file: &FileTerm) -> Vec<ConflictValue> {
+    // The file with every conflict replaced by its left side, so it parses, and
+    // where in it each conflict's side landed.
+    let mut sanitized = String::new();
+    let mut spans = Vec::new();
+    let mut values = Vec::new();
+    let marker_len = file.marker_len();
+    let mut line_no = 1;
+    for (i, line) in file.lines().iter().enumerate() {
+        if i > 0 {
+            sanitized.push('\n');
+        }
+        match line {
+            FileLine::Text(t) => {
+                sanitized.push_str(t);
+                line_no += 1;
+            }
+            FileLine::Conflict(c) => {
+                let height = render_side(std::slice::from_ref(line), marker_len).len();
+                let start = sanitized.len();
+                push_left(&c.left, &mut sanitized);
+                let side = &sanitized[start..];
+                let indent = side.len() - side.trim_start().len();
+                spans.push(start + indent..sanitized.len());
+                values.push(ConflictValue {
+                    definition: None,
+                    line: line_no,
+                    end_line: line_no + height - 1,
+                    left: render_side(&c.left, SHOWN_MARKER_LEN),
+                    right: render_side(&c.right, SHOWN_MARKER_LEN),
+                });
+                line_no += height;
+            }
+        }
+    }
+    if !values.is_empty() && has_extension(path, "rs") {
+        if let Ok(defs) = omoplata_identity::extract_definitions(&sanitized) {
+            for (value, span) in values.iter_mut().zip(&spans) {
+                value.definition = defs
+                    .iter()
+                    .filter(|d| d.byte_range.start <= span.start && span.end <= d.byte_range.end)
+                    .max_by_key(|d| d.byte_range.start)
+                    .map(|d| d.path.clone());
+            }
+        }
+    }
+    values
+}
+
+/// Append a side's text, taking the left side of any conflict nested in it.
+fn push_left(side: &[FileLine], out: &mut String) {
+    for (i, line) in side.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        match line {
+            FileLine::Text(t) => out.push_str(t),
+            FileLine::Conflict(c) => push_left(&c.left, out),
+        }
+    }
+}
+
+/// List the marker blocks in `text`, choosing the scanner by `path`.
+///
+/// For text with no record behind it, such as a file outside any repository:
+/// whether a block is a conflict or an example of one cannot be known, so this
+/// reports what the text looks like. Repository content is listed with
+/// [`term_values`].
 ///
 /// Rust files (`.rs`) are scanned with definition pinning
 /// ([`conflict_values`]); every other file is scanned for marker blocks with no
@@ -121,66 +201,70 @@ fn is_marker_line(line: &str) -> bool {
     t.starts_with("<<<<<<<") || t.starts_with(">>>>>>>") || t == "======="
 }
 
-/// Replace the `index`-th (0-based, in text order) conflict value of `source`
-/// with `resolution`, returning the new text.
+/// How strictly [`resolve_value`] reads a resolution.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Allow {
+    /// Accept a resolution without lines, deleting the value outright (R4).
+    pub empty: bool,
+    /// Accept marker-like lines in a hand edit; they are recorded as text.
+    pub markers: bool,
+}
+
+/// Replace the `index`-th (0-based, in file order) conflict of `file` with
+/// `resolution`, returning the new file.
 ///
-/// Only the value's block — from the start of its `<<<<<<<` line through the
-/// end of its `>>>>>>>` line — changes; every other byte, including the other
-/// values, is preserved (R1, R2). A resolution that would leave no lines is
-/// refused unless `allow_empty` (R4); when allowed, the block's line is removed
-/// entirely rather than leaving a blank line behind.
+/// Only that entry changes; every other line, and every other conflict, is
+/// preserved (R1, R2). A resolution without lines is refused unless allowed
+/// (R4), and then leaves no blank line behind.
 ///
 /// # Errors
 ///
-/// [`ResolveError::Malformed`] for malformed markers,
 /// [`ResolveError::NoSuchValue`] for an out-of-range index,
 /// [`ResolveError::EmptyResolution`] for a refused empty resolution, and
 /// [`ResolveError::MarkersInReplacement`] when a hand edit still contains
-/// marker lines.
+/// marker lines and `allow` does not accept them.
 pub fn resolve_value(
-    source: &str,
+    file: &FileTerm,
     index: usize,
     resolution: &Resolution,
-    allow_empty: bool,
-) -> Result<String, ResolveError> {
-    let blocks = scan_marker_blocks(source).ok_or(ResolveError::Malformed)?;
-    let count = blocks.len();
-    let (bstart, bend, block) = blocks
-        .into_iter()
-        .nth(index)
-        .ok_or(ResolveError::NoSuchValue { index, count })?;
-
-    let lines: Vec<String> = match resolution {
-        Resolution::Take(Side::Left) => block.left,
-        Resolution::Take(Side::Right) => block.right,
+    allow: Allow,
+) -> Result<FileTerm, ResolveError> {
+    let missing = || ResolveError::NoSuchValue {
+        index,
+        count: file.conflicts().count(),
+    };
+    let value = file.conflicts().nth(index).ok_or_else(missing)?;
+    let lines: Vec<FileLine> = match resolution {
+        Resolution::Take(Side::Left) => value.left.clone(),
+        Resolution::Take(Side::Right) => value.right.clone(),
         Resolution::Replace(lines) => {
-            if lines.iter().any(|l| is_marker_line(l)) {
+            if !allow.markers && lines.iter().any(|l| is_marker_line(l)) {
                 return Err(ResolveError::MarkersInReplacement);
             }
-            lines.clone()
+            lines.iter().cloned().map(FileLine::Text).collect()
         }
     };
-    if lines.is_empty() && !allow_empty {
+    if lines.is_empty() && !allow.empty {
         return Err(ResolveError::EmptyResolution);
     }
-
-    let prefix = &source[..bstart];
-    let suffix = &source[bend..];
-    let mut out = String::with_capacity(source.len());
-    out.push_str(prefix);
-    if lines.is_empty() {
-        // Drop the block's own line terminator too, so no blank line is left.
-        out.push_str(suffix.strip_prefix('\n').unwrap_or(suffix));
-    } else {
-        out.push_str(&lines.join("\n"));
-        out.push_str(suffix);
-    }
-    Ok(out)
+    file.replace_conflict(index, lines).ok_or_else(missing)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Resolve in a document written with ordinary markers.
+    fn resolve_value(
+        text: &str,
+        index: usize,
+        resolution: &Resolution,
+        empty: bool,
+    ) -> Result<String, ResolveError> {
+        let markers = false;
+        let file = FileTerm::from_exchange(text).unwrap();
+        super::resolve_value(&file, index, resolution, Allow { empty, markers }).map(|f| f.render())
+    }
 
     /// A whole-definition value (the shape `reconcile` produces for a top-level
     /// function), plus an untouched neighbour.
@@ -291,15 +375,51 @@ fn b() -> u8 { 2 }
     }
 
     #[test]
-    fn out_of_range_and_malformed_are_errors() {
+    fn replacement_with_markers_is_recorded_as_text_when_allowed() {
+        let file = FileTerm::from_exchange(WHOLE).unwrap();
+        let edit: Vec<String> = GRANULAR.lines().map(str::to_owned).collect();
+        let allow = Allow {
+            markers: true,
+            ..Allow::default()
+        };
+        let out = super::resolve_value(&file, 0, &Resolution::Replace(edit), allow).unwrap();
+        assert!(!out.is_conflicted());
+        assert!(out.render().starts_with(GRANULAR));
+    }
+
+    #[test]
+    fn term_values_agree_with_the_scan_of_what_they_render_to() {
+        for (path, text) in [
+            ("a.rs", WHOLE),
+            ("a.rs", GRANULAR),
+            ("a.rs", TWO),
+            ("a.txt", TWO),
+        ] {
+            let file = FileTerm::from_exchange(text).unwrap();
+            assert_eq!(
+                term_values(path, &file),
+                carried_values(path, text).unwrap()
+            );
+        }
+        assert!(term_values("a.rs", &FileTerm::from_text(TWO)).is_empty());
+    }
+
+    #[test]
+    fn a_method_conflict_is_pinned_to_the_method() {
+        let text = "impl Q {\n    fn a() {}\n    <<<<<<< left\nfn n() -> u8 { 1 }\n=======\n\
+                    fn n() -> u8 { 2 }\n>>>>>>> right\n}\n";
+        let file = FileTerm::from_exchange(text).unwrap();
+        let values = term_values("q.rs", &file);
+        assert_eq!(values[0].definition.as_deref(), Some("Q::n"));
+        assert_eq!((values[0].line, values[0].end_line), (3, 7));
+        assert_eq!(values[0].left, ["    fn n() -> u8 { 1 }"]);
+    }
+
+    #[test]
+    fn out_of_range_is_an_error() {
         assert_eq!(
             resolve_value(WHOLE, 3, &Resolution::Take(Side::Left), false).unwrap_err(),
             ResolveError::NoSuchValue { index: 3, count: 1 }
-        );
-        assert_eq!(
-            resolve_value("<<<<<<< left\nx\n", 0, &Resolution::Take(Side::Left), false)
-                .unwrap_err(),
-            ResolveError::Malformed
         );
     }
 

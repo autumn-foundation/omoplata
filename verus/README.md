@@ -412,3 +412,19 @@ Always keeping our side's bit makes X2, X3 and X6 fail; ignoring the previous ki
 scan makes X4 fail; always inheriting the parent's mode makes X5 fail. The model takes one parent and
 one path at a time, and merging text is left to the kernel models. The shipping code is guarded by its
 unit tests and by `crates/omoplata-cli/tests/file_kinds.rs`.
+
+`omoplata_conflict_term_model.rs` — verified as **`25 verified, 0 errors`**, with no `assume` /
+`admit` / `external_body`. It models files that hold conflicts as values (ADR-0032): a file is a
+list of text lines and conflicts whose sides are files again, written with one tag per line.
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **V1** escaping a text line and unescaping it gives the same line | `v1_escape_round_trips`, `v1_escape_is_injective` | fully proven |
+| **V2** an escaped line is never a marker, and a file made from text carries no conflict | `v2_escaped_is_no_marker`, `v2_text_carries_nothing`, `v2_text_has_no_structure` | fully proven |
+| **V3** a written file reads back as itself, so one file has one stored form | `v3_round_trip`, `v3_injective` | fully proven |
+| **V4** a value's token names that value for as long as the table grows | `v4_token_names_its_value`, `v4_tokens_are_stable` | fully proven |
+| **V5** the chosen marker length is one no text line has, so rendered lines read back as what they were | `v5_marker_length_is_free`, `v5_lines_read_back` | fully proven |
+| **V6** a file is stored as a conflict object exactly when it carries a conflict, and a strict queue admits a tree exactly when no file does | `v6_storage_is_canonical`, `v6_strict_gate_is_exact` | fully proven |
+
+The shipping code (`crates/omoplata-algebra/src/term.rs`, `crates/omoplata-drivers/src/terms.rs`) is
+guarded by unit and property tests and `crates/omoplata-cli/tests/conflict_values.rs`.

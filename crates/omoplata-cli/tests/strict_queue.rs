@@ -5,7 +5,10 @@
 //!
 //! * **produced** — reconciling the landing against the queue's *own* merged
 //!   base yields a conflict value;
-//! * **arriving** — the submission's content already contains a conflict value.
+//! * **arriving** — the submission's content already contains a conflict value,
+//!   because its working copy was checked out from a state that carries one.
+//!   (Typing marker text into a file does not make one; see
+//!   `conflict_values.rs`.)
 //!
 //! Carrying is therefore relative to the *target queue's* base, not a property
 //! of the submission alone: content that carries on `trunk` can land clean on a
@@ -152,6 +155,30 @@ fn trunk_counts_non_rust_carried_values() {
         .stderr(predicate::str::contains("1 carrying 1 conflict value(s)"));
 }
 
+/// Carry a conflict on permissive `trunk`, check that head out, and submit the
+/// checkout as `sub-c`.
+fn submit_checkout_of_conflict(root: &std::path::Path, file: &str, versions: [&str; 3]) {
+    let [base, a, b] = versions;
+    submit(root, "base", file, base, "sub0");
+    land(root, "sub0", "trunk").success();
+    submit(root, "a", file, a, "sub-a");
+    submit(root, "b", file, b, "sub-b");
+    land(root, "sub-a", "trunk").success();
+    land(root, "sub-b", "trunk").success();
+    omo()
+        .args(["workspace", "add", "c"])
+        .arg(root.join("wc-c"))
+        .args(["--from", "reconciled/trunk", "--repo"])
+        .arg(root)
+        .assert()
+        .success();
+    omo()
+        .args(["submit", "sub-c", "--title", "c", "ws/c", "--repo"])
+        .arg(root)
+        .assert()
+        .success();
+}
+
 /// Arriving, non-Rust: content that already holds a conflict value is refused
 /// by a strict queue even when it reconciles clean.
 #[test]
@@ -159,22 +186,22 @@ fn strict_land_refuses_arriving_non_rust_conflict_value() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     init_with_strict(root);
-    let carrying = "alpha\n<<<<<<< left\nBETA-A\n=======\nBETA-B\n>>>>>>> right\ngamma\n";
-    submit(root, "a", "notes.txt", carrying, "sub-a");
-    land(root, "sub-a", "strict-q")
+    let line = |l: &str| format!("alpha\n{l}\ngamma\n");
+    let versions = [line("beta"), line("BETA-A"), line("BETA-B")];
+    submit_checkout_of_conflict(root, "notes.txt", versions.each_ref().map(String::as_str));
+    land(root, "sub-c", "strict-q")
         .failure()
         .stderr(predicate::str::contains("refuses carried conflict values"));
 }
 
-/// Arriving, Rust: the same for a Rust file (already enforced; pinned here).
+/// Arriving, Rust: the same for a Rust file.
 #[test]
 fn strict_land_refuses_arriving_rust_conflict_value() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     init_with_strict(root);
-    let carrying = "fn foo() -> i32 {\n<<<<<<< left\n    111\n=======\n    999\n>>>>>>> right\n}\n";
-    submit(root, "a", "shared.rs", carrying, "sub-a");
-    land(root, "sub-a", "strict-q")
+    submit_checkout_of_conflict(root, "shared.rs", [FOO, FOO_A, FOO_B]);
+    land(root, "sub-c", "strict-q")
         .failure()
         .stderr(predicate::str::contains("refuses carried conflict values"));
 }

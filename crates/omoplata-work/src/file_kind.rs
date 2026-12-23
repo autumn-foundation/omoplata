@@ -34,7 +34,8 @@ const LINKS_ON_DISK: bool = cfg!(unix);
 ///
 /// `shown` is the executable bit, or `None` where the filesystem cannot
 /// represent it. `links_on_disk` says whether a symlink would have been checked
-/// out as one. `previous` is the kind the path had in the previous tree.
+/// out as one. `previous` is the kind the path had in the previous tree, less
+/// any conflicts: the caller decides those from the content.
 fn recorded_kind(
     shown: Option<bool>,
     links_on_disk: bool,
@@ -104,7 +105,7 @@ pub(crate) fn write_file(path: &Path, kind: EntryKind, bytes: &[u8]) -> std::io:
     if kind == EntryKind::Symlink {
         create_symlink(bytes, path)
     } else {
-        create(path, kind == EntryKind::Executable, bytes)
+        create(path, kind.is_executable(), bytes)
     }
 }
 

@@ -9,10 +9,12 @@
 //!   deletion (so no one-sided edit is ever dropped: model property T1 in
 //!   `verus/omoplata_git_bridge_model.rs`);
 //! * a path both sides changed differently is merged by the path's driver
-//!   through the kernel's admission gate (`omoplata_drivers::admitted_merge`,
+//!   through the kernel's admission gate (`omoplata_drivers::merge_terms`,
 //!   ADR-0013), so a driver proposal reaches trunk only if the kernel checked
 //!   it. Anything the gate does not admit, a modify/delete pair, or a binary
 //!   file changed on both sides is a conflict.
+//! * a conflict `ours` carries came back from git as marker text; it is read
+//!   as the value it is before anything is compared (ADR-0032);
 //! * executable bits merge separately from content ([`merge_file`], ADR-0031):
 //!   `chmod +x` on one side and an edit on the other both reach the result. A
 //!   symlink is taken whole from one side, never merged as text; two different
@@ -26,9 +28,13 @@
 
 use std::collections::BTreeSet;
 
-use omoplata_drivers::{GatedMerge, MergeInput, Verdict};
-use omoplata_store::{EntryKind, Object, ObjectId, Repository};
-use omoplata_work::{build_tree, flatten_tree, trivial_merge, TreeFile, TreeFiles};
+use omoplata_algebra::FileTerm;
+use omoplata_drivers::{TermMerge, Verdict};
+use omoplata_store::{EntryKind, ObjectId, Repository};
+use omoplata_work::{
+    build_tree, flatten_tree, flatten_values, read_term, term_object, trivial_merge,
+    PriorConflicts, TreeFile, TreeFiles, WorkError,
+};
 
 /// Why a path could not be merged.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,35 +124,25 @@ fn file_directory_collisions(files: &TreeFiles) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The UTF-8 text of the blob `id`, or `None` if it is not text.
-fn blob_text(repo: &Repository, id: &ObjectId) -> anyhow::Result<Option<String>> {
-    let Object::Blob(blob) = repo.read_object(id)? else {
-        anyhow::bail!("{id} is not a blob");
-    };
-    Ok(String::from_utf8(blob.bytes().to_vec()).ok())
-}
-
-/// The text of `file`, or `None` for a symlink or a file that is not UTF-8.
-pub(crate) fn file_text(repo: &Repository, file: &TreeFile) -> anyhow::Result<Option<String>> {
-    if file.kind.is_regular_file() {
-        blob_text(repo, &file.id)
-    } else {
-        Ok(None)
-    }
+/// A side of a merge as a term, empty when the side lacks the path. `None` for
+/// a symlink or a file that is not UTF-8.
+pub(crate) fn side_term(
+    repo: &Repository,
+    file: Option<&TreeFile>,
+) -> anyhow::Result<Option<FileTerm>> {
+    file.map_or_else(
+        || Ok(Some(FileTerm::from_text(""))),
+        |file| Ok(read_term(repo, file)?),
+    )
 }
 
 /// A path both sides changed, merged by [`merge_file`].
 pub(crate) struct MergedFile {
-    /// The merged kind: plain or executable.
-    pub kind: EntryKind,
-    pub content: MergedContent,
-}
-
-pub(crate) enum MergedContent {
-    /// Only one side changed the content: this blob holds it.
-    Unchanged(ObjectId),
-    /// Both sides changed the content, so the kernel gate decided it.
-    Gated(Box<GatedMerge>),
+    /// The merged file, stored.
+    pub file: TreeFile,
+    /// The gated merge behind its content, or `None` if only one side changed
+    /// the content.
+    pub gated: Option<TermMerge>,
 }
 
 /// Merge one path that [`trivial_merge`] did not decide. A missing `ours` (or
@@ -169,8 +165,7 @@ pub(crate) fn merge_file(
     }
     // A symlink's target is not an earlier version of a file's text.
     let base = base.filter(|file| regular(file));
-    let executable =
-        |file: Option<&TreeFile>| file.is_some_and(|file| file.kind == EntryKind::Executable);
+    let executable = |file: Option<&TreeFile>| file.is_some_and(|file| file.kind.is_executable());
     let kind = if merge_bit(
         executable(base),
         ours.map_or_else(|| executable(Some(theirs)), |file| executable(Some(file))),
@@ -181,39 +176,43 @@ pub(crate) fn merge_file(
         EntryKind::Blob
     };
 
-    let id = |file: Option<&TreeFile>| file.map(|file| file.id.clone());
-    let (base_id, ours_id) = (id(base), id(ours));
-    if let Some(Some(id)) = trivial_merge(base_id.as_ref(), ours_id.as_ref(), Some(&theirs.id)) {
-        let content = MergedContent::Unchanged(id.clone());
-        return Ok(Ok(MergedFile { kind, content }));
+    // Whether the content has conflicts goes with the content, not the bit.
+    let content = |file: &TreeFile| (file.id.clone(), file.kind.is_conflicted());
+    let (base_content, ours_content) = (base.map(content), ours.map(content));
+    if let Some(Some((id, conflicted))) = trivial_merge(
+        base_content.as_ref(),
+        ours_content.as_ref(),
+        Some(&content(theirs)),
+    ) {
+        let file = TreeFile {
+            kind: kind.with_conflicts(*conflicted),
+            id: id.clone(),
+        };
+        return Ok(Ok(MergedFile { file, gated: None }));
     }
-    let text = |id: Option<&ObjectId>| {
-        id.map_or_else(|| Ok(Some(String::new())), |id| blob_text(repo, id))
-    };
     let (Some(base), Some(left), Some(right)) = (
-        text(base_id.as_ref())?,
-        text(ours_id.as_ref())?,
-        text(Some(&theirs.id))?,
+        side_term(repo, base)?,
+        side_term(repo, ours)?,
+        side_term(repo, Some(theirs))?,
     ) else {
         return Ok(Err(ConflictKind::Binary));
     };
     // Every merge that reaches trunk passes the kernel's admission gate (I8): a
     // driver proposal the kernel cannot check is replaced by the kernel's own
     // merge or becomes a conflict, never landed as is.
-    let gated = omoplata_drivers::admitted_merge(&MergeInput {
-        base: &base,
-        left: &left,
-        right: &right,
-        path,
-    })?;
+    let gated = omoplata_drivers::merge_terms(path, &base, &left, &right)?;
     if let Verdict::Replaced { reason } | Verdict::Downgraded { reason } = &gated.verdict {
         eprintln!(
             "kernel: {path}: {} proposal not admitted ({reason})",
             gated.proposer
         );
     }
-    let content = MergedContent::Gated(Box::new(gated));
-    Ok(Ok(MergedFile { kind, content }))
+    let (kind, object) = term_object(kind, gated.merged.clone());
+    let id = repo.write_object(&object)?;
+    Ok(Ok(MergedFile {
+        file: TreeFile { kind, id },
+        gated: Some(gated),
+    }))
 }
 
 /// Three-way merge of one bit: a side that differs from `base` wins.
@@ -223,6 +222,73 @@ const fn merge_bit(base: bool, ours: bool, theirs: bool) -> bool {
     } else {
         ours
     }
+}
+
+/// Read back the conflicts `ours` holds from a git tree.
+///
+/// Git carries a conflict only as the marker text the bridge exported. That
+/// text is read as an edit of what `ours` holds ([`PriorConflicts`]), so a
+/// conflict git left alone or renamed is still a conflict and one git resolved
+/// is resolved. Paths whose markers no longer form blocks are returned, their
+/// content untouched.
+fn adopt_conflicts(
+    repo: &Repository,
+    ours: &TreeFiles,
+    git: &mut TreeFiles,
+) -> anyhow::Result<Vec<String>> {
+    if !ours.values().any(|f| f.kind.is_conflicted()) {
+        return Ok(Vec::new());
+    }
+    let prior = PriorConflicts::new(repo, ours.clone(), |path| !git.contains_key(path))?;
+    let mut broken = Vec::new();
+    for (path, file) in git.iter_mut() {
+        if !file.kind.is_regular_file() {
+            continue;
+        }
+        let text = || Ok(read_term(repo, file)?.map(|term| term.render()));
+        match prior.recognize(path, &file.id, text) {
+            Ok(Some(term)) => {
+                let (kind, object) = term_object(file.kind, term);
+                let id = repo.write_object(&object)?;
+                *file = TreeFile { kind, id };
+            }
+            Ok(None) => {}
+            Err(WorkError::HalfResolved { path }) => broken.push(path),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(broken)
+}
+
+/// The imported `git` tree as trunk content succeeding `ours`: conflicts that
+/// `ours` carries and git did not resolve stay conflicts. If git changed
+/// nothing, that is `ours` itself.
+///
+/// # Errors
+///
+/// When git holds a half-resolved conflict, which would otherwise enter trunk
+/// as ordinary text.
+pub(crate) fn succeed_with(
+    repo: &Repository,
+    ours: &ObjectId,
+    git: &ObjectId,
+) -> anyhow::Result<ObjectId> {
+    let held = flatten_values(repo, ours)?;
+    if !held.values().any(|f| f.kind.is_conflicted()) {
+        return Ok(git.clone());
+    }
+    let mut files = flatten_tree(repo, git)?;
+    let broken = adopt_conflicts(repo, &held, &mut files)?;
+    anyhow::ensure!(
+        broken.is_empty(),
+        "git holds conflicts that were resolved only in part (their markers no longer form \
+         blocks): {}; finish resolving them in git and import again",
+        broken.join(", ")
+    );
+    if files == held {
+        return Ok(ours.clone());
+    }
+    Ok(build_tree(repo, &files)?)
 }
 
 /// Restore kinds that `files` lost because an omo older than ADR-0031 imported
@@ -240,8 +306,11 @@ pub(crate) fn restore_kinds(
         let was_plain =
             recorded.is_none_or(|r| r.get(path).is_some_and(|file| file.kind == EntryKind::Blob));
         if let Some(file) = files.get_mut(path) {
-            if was_plain && file.kind == EntryKind::Blob {
-                file.kind = truth.kind;
+            let conflicted = file.kind.is_conflicted();
+            let plain = file.kind.with_conflicts(false) == EntryKind::Blob;
+            // Text with conflicts is no link target, so it stays a file.
+            if was_plain && plain && (truth.kind.is_regular_file() || !conflicted) {
+                file.kind = truth.kind.with_conflicts(conflicted);
             }
         }
     }
@@ -254,8 +323,12 @@ pub(crate) fn merge_trees(
     ours: &TreeFiles,
     theirs: &ObjectId,
 ) -> anyhow::Result<TreeMerge> {
-    let base = flatten_tree(repo, base)?;
-    let theirs = flatten_tree(repo, theirs)?;
+    let mut base = flatten_tree(repo, base)?;
+    let mut theirs = flatten_tree(repo, theirs)?;
+    // Both came from git. A base that cannot be read as the conflict ours
+    // holds is older than it, and merges as the text it is.
+    adopt_conflicts(repo, ours, &mut base)?;
+    let half_resolved = adopt_conflicts(repo, ours, &mut theirs)?;
     let paths: BTreeSet<&String> = base
         .keys()
         .chain(ours.keys())
@@ -268,6 +341,12 @@ pub(crate) fn merge_trees(
     let mut conflicts = Vec::new();
     for path in paths {
         let (b, o, t) = (base.get(path), ours.get(path), theirs.get(path));
+        // Before the one-sided rule: git being the only side that changed the
+        // file does not make a half-resolved conflict acceptable content.
+        if t != b && half_resolved.contains(path) {
+            conflicts.push((path.clone(), ConflictKind::Content));
+            continue;
+        }
         if let Some(pick) = trivial_merge(b, o, t) {
             if pick != o {
                 from_theirs.push(path.clone());
@@ -281,28 +360,16 @@ pub(crate) fn merge_trees(
             conflicts.push((path.clone(), ConflictKind::ModifyDelete));
             continue;
         };
-        let file = match merge_file(repo, path, b, o, t)? {
-            Ok(file) => file,
-            Err(kind) => {
-                conflicts.push((path.clone(), kind));
-                continue;
-            }
-        };
-        let id = match file.content {
-            MergedContent::Unchanged(id) => id,
-            MergedContent::Gated(gated)
-                if gated.is_admitted() && gated.output.conflicts.is_empty() =>
-            {
-                repo.write_blob(gated.output.merged.into_bytes())?
-            }
-            MergedContent::Gated(_) => {
+        match merge_file(repo, path, b, o, t)? {
+            Ok(MergedFile { gated, .. }) if gated.as_ref().is_some_and(|g| g.fresh > 0) => {
                 conflicts.push((path.clone(), ConflictKind::Content));
-                continue;
             }
-        };
-        let kind = file.kind;
-        result.insert(path.clone(), TreeFile { kind, id });
-        merged.push(path.clone());
+            Ok(MergedFile { file, .. }) => {
+                result.insert(path.clone(), file);
+                merged.push(path.clone());
+            }
+            Err(kind) => conflicts.push((path.clone(), kind)),
+        }
     }
     for (file, nested) in file_directory_collisions(&result) {
         conflicts.push((file, ConflictKind::FileDirectory));
@@ -367,7 +434,7 @@ mod tests {
         flatten_tree(repo, id)
             .unwrap()
             .into_iter()
-            .map(|(p, f)| (p, blob_text(repo, &f.id).unwrap().unwrap()))
+            .map(|(p, f)| (p, read_term(repo, &f).unwrap().unwrap().render()))
             .collect()
     }
 
@@ -491,6 +558,146 @@ mod tests {
         let mut flat = flatten_tree(&repo, &ours).unwrap();
         flat.extend(flatten_tree(&repo, &theirs).unwrap());
         assert!(build_tree(&repo, &flat).is_err());
+    }
+
+    /// Trunk holding one conflict beside an ordinary file, and the tree git
+    /// reads back after the bridge exported it.
+    fn exported_conflict(repo: &Repository) -> (ObjectId, String, BTreeMap<String, String>) {
+        let text = FileTerm::from_text;
+        let conflicted = omoplata_drivers::merge_terms(
+            "a.txt",
+            &text("top\nx\nend\n"),
+            &text("top\nL\nend\n"),
+            &text("top\nR\nend\n"),
+        )
+        .unwrap()
+        .merged;
+        let marked = conflicted.render();
+        let mut files = TreeFiles::new();
+        for (path, term) in [("a.txt", conflicted), ("b.txt", text("b\n"))] {
+            let (kind, object) = term_object(EntryKind::Blob, term);
+            let id = repo.write_object(&object).unwrap();
+            files.insert(path.to_owned(), TreeFile { kind, id });
+        }
+        let ours = build_tree(repo, &files).unwrap();
+        let in_git = [("a.txt", marked.as_str()), ("b.txt", "b\n")]
+            .map(|(p, t)| (p.to_owned(), t.to_owned()));
+        (ours, marked, in_git.into())
+    }
+
+    fn git_tree(repo: &Repository, files: &BTreeMap<String, String>) -> ObjectId {
+        let files: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(p, t)| (p.as_str(), t.as_bytes()))
+            .collect();
+        tree(repo, &files)
+    }
+
+    #[test]
+    fn a_conflict_git_left_alone_is_still_a_conflict() {
+        let (_d, repo) = store();
+        let (ours, marked, mut files) = exported_conflict(&repo);
+        let base = git_tree(&repo, &files);
+        assert_eq!(succeed_with(&repo, &ours, &base).unwrap(), ours);
+
+        files.insert("b.txt".into(), "b2\n".into());
+        files.insert("a.txt".into(), marked.replace("end", "END"));
+        let theirs = git_tree(&repo, &files);
+        let next = succeed_with(&repo, &ours, &theirs).unwrap();
+        let m = merge_trees(&repo, &base, &ours, &theirs).unwrap();
+        assert_eq!(m.tree.as_ref(), Some(&next));
+        let kept = &omoplata_work::read_terms(&repo, &next).unwrap()["a.txt"];
+        assert_eq!(kept.conflicts().count(), 1);
+        assert!(kept.conflicts().next().unwrap().base.is_some());
+    }
+
+    #[test]
+    fn a_conflict_git_resolved_is_resolved_and_a_broken_one_is_refused() {
+        let (_d, repo) = store();
+        let (ours, marked, mut files) = exported_conflict(&repo);
+        let base = git_tree(&repo, &files);
+        files.insert("a.txt".into(), "top\nboth\nend\n".into());
+        let theirs = git_tree(&repo, &files);
+        assert_eq!(succeed_with(&repo, &ours, &theirs).unwrap(), theirs);
+        let m = merge_trees(&repo, &base, &ours, &theirs).unwrap();
+        assert_eq!(m.tree, Some(theirs));
+
+        files.insert("a.txt".into(), marked.replace("=======\n", ""));
+        let theirs = git_tree(&repo, &files);
+        let err = succeed_with(&repo, &ours, &theirs).unwrap_err().to_string();
+        assert!(err.contains("a.txt"), "{err}");
+        let m = merge_trees(&repo, &base, &ours, &theirs).unwrap();
+        assert_eq!(m.conflicts, [("a.txt".to_owned(), ConflictKind::Content)]);
+    }
+
+    #[test]
+    fn a_conflict_git_renamed_is_still_a_conflict() {
+        let (_d, repo) = store();
+        let (ours, marked, mut files) = exported_conflict(&repo);
+        let base = git_tree(&repo, &files);
+        files.remove("a.txt");
+        files.insert("moved.txt".into(), marked);
+        let theirs = git_tree(&repo, &files);
+        let next = succeed_with(&repo, &ours, &theirs).unwrap();
+        let (before, after) = (
+            flatten_tree(&repo, &ours).unwrap(),
+            flatten_tree(&repo, &next).unwrap(),
+        );
+        assert_eq!(after.get("moved.txt"), before.get("a.txt"));
+        let m = merge_trees(&repo, &base, &ours, &theirs).unwrap();
+        assert_eq!(m.tree, Some(next));
+    }
+
+    #[test]
+    fn a_conflict_from_an_older_version_survives_an_edit_in_git() {
+        let (_d, repo) = store();
+        let (_, marked, mut files) = exported_conflict(&repo);
+        // An older omo landed the conflict as this text and recorded it.
+        let ours = git_tree(&repo, &files);
+        let record = omoplata_work::ConflictProvenance {
+            queue: "trunk".into(),
+            path: "a.txt".into(),
+            definition: None,
+            change: "ws/a".into(),
+            base: None,
+            onto: vec!["L".into()],
+            mine: vec!["R".into()],
+            in_tree: false,
+        };
+        omoplata_work::save_provenance(&repo, &record).unwrap();
+        assert_eq!(succeed_with(&repo, &ours, &ours).unwrap(), ours);
+
+        files.insert("a.txt".into(), marked.replace("\nL\n", "\nL2\n"));
+        let theirs = git_tree(&repo, &files);
+        let next = succeed_with(&repo, &ours, &theirs).unwrap();
+        let kept = &omoplata_work::read_terms(&repo, &next).unwrap()["a.txt"];
+        assert_eq!(kept.conflicts().count(), 1);
+        let held = flatten_values(&repo, &ours).unwrap();
+        let m = super::merge_trees(&repo, &ours, &held, &theirs).unwrap();
+        assert_eq!(m.tree, Some(next));
+
+        files.insert("a.txt".into(), marked.replace("=======\n", ""));
+        assert!(succeed_with(&repo, &ours, &git_tree(&repo, &files)).is_err());
+    }
+
+    #[test]
+    fn a_conflict_and_an_executable_bit_do_not_disturb_each_other() {
+        let (_d, repo) = store();
+        let (ours, marked, files) = exported_conflict(&repo);
+        let base = git_tree(&repo, &files);
+        let theirs = kinds_tree(
+            &repo,
+            &[("a.txt", EXEC, marked.as_bytes()), ("b.txt", PLAIN, b"b\n")],
+        );
+        let next = succeed_with(&repo, &ours, &theirs).unwrap();
+        let (before, after) = (
+            flatten_tree(&repo, &ours).unwrap(),
+            flatten_tree(&repo, &next).unwrap(),
+        );
+        assert_eq!(after["a.txt"].kind, EntryKind::ConflictExecutable);
+        assert_eq!(after["a.txt"].id, before["a.txt"].id);
+        let m = merge_trees(&repo, &base, &ours, &theirs).unwrap();
+        assert_eq!(m.tree, Some(next));
     }
 
     #[test]

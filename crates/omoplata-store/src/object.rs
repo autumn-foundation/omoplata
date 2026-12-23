@@ -6,6 +6,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use omoplata_algebra::FileTerm;
 use sha2::{Digest, Sha256};
 
 /// Hash algorithm used to address an object. Hash-agile: the algorithm is
@@ -143,6 +144,8 @@ pub enum ObjectKind {
     Blob,
     /// A directory-like mapping of names to object ids.
     Tree,
+    /// A file that carries unresolved conflicts as values.
+    Conflict,
 }
 
 impl ObjectKind {
@@ -150,6 +153,7 @@ impl ObjectKind {
         match self {
             ObjectKind::Blob => "blob",
             ObjectKind::Tree => "tree",
+            ObjectKind::Conflict => "conflict",
         }
     }
 
@@ -157,6 +161,7 @@ impl ObjectKind {
         match s {
             "blob" => Some(ObjectKind::Blob),
             "tree" => Some(ObjectKind::Tree),
+            "conflict" => Some(ObjectKind::Conflict),
             _ => None,
         }
     }
@@ -197,11 +202,25 @@ pub enum EntryKind {
     Symlink,
     /// A directory. Points at a [`Tree`].
     Tree,
+    /// A regular file with unresolved conflicts (ADR-0032). Points at an
+    /// [`Object::Conflict`]. The entry says so, so finding conflicts never
+    /// reads content.
+    Conflict,
+    /// An executable file with unresolved conflicts. Points at an
+    /// [`Object::Conflict`].
+    ConflictExecutable,
 }
 
 impl EntryKind {
     /// Every kind, for exhaustive checks.
-    pub const ALL: [Self; 4] = [Self::Blob, Self::Executable, Self::Symlink, Self::Tree];
+    pub const ALL: [Self; 6] = [
+        Self::Blob,
+        Self::Executable,
+        Self::Symlink,
+        Self::Tree,
+        Self::Conflict,
+        Self::ConflictExecutable,
+    ];
 
     /// The word that names this kind in a serialized tree and in `omo cat`.
     #[must_use]
@@ -211,6 +230,8 @@ impl EntryKind {
             Self::Executable => "exec",
             Self::Symlink => "symlink",
             Self::Tree => "tree",
+            Self::Conflict => "conflict",
+            Self::ConflictExecutable => "conflict-exec",
         }
     }
 
@@ -218,11 +239,36 @@ impl EntryKind {
         Self::ALL.into_iter().find(|kind| kind.as_str() == s)
     }
 
-    /// Whether this is a file with content of its own (executable or not), as
-    /// opposed to a symlink or a directory.
+    /// Whether this is a file with content of its own (executable or not,
+    /// conflicted or not), as opposed to a symlink or a directory.
     #[must_use]
     pub const fn is_regular_file(self) -> bool {
-        matches!(self, Self::Blob | Self::Executable)
+        !matches!(self, Self::Symlink | Self::Tree)
+    }
+
+    /// Whether this is an executable file.
+    #[must_use]
+    pub const fn is_executable(self) -> bool {
+        matches!(self, Self::Executable | Self::ConflictExecutable)
+    }
+
+    /// Whether the entry points at an [`Object::Conflict`].
+    #[must_use]
+    pub const fn is_conflicted(self) -> bool {
+        matches!(self, Self::Conflict | Self::ConflictExecutable)
+    }
+
+    /// The same file with or without conflicts. A symlink or a directory never
+    /// has any, so it stays what it is.
+    #[must_use]
+    pub const fn with_conflicts(self, conflicted: bool) -> Self {
+        match (self, conflicted) {
+            (Self::Blob | Self::Conflict, true) => Self::Conflict,
+            (Self::Blob | Self::Conflict, false) => Self::Blob,
+            (Self::Executable | Self::ConflictExecutable, true) => Self::ConflictExecutable,
+            (Self::Executable | Self::ConflictExecutable, false) => Self::Executable,
+            (Self::Symlink | Self::Tree, _) => self,
+        }
     }
 }
 
@@ -313,6 +359,9 @@ pub enum Object {
     Blob(Blob),
     /// A tree of named entries.
     Tree(Tree),
+    /// A file with at least one unresolved conflict. A file without conflicts
+    /// is always a [`Blob`], so equal content has one address.
+    Conflict(FileTerm),
 }
 
 impl Object {
@@ -322,6 +371,7 @@ impl Object {
         match self {
             Object::Blob(_) => ObjectKind::Blob,
             Object::Tree(_) => ObjectKind::Tree,
+            Object::Conflict(_) => ObjectKind::Conflict,
         }
     }
 
@@ -340,6 +390,7 @@ impl Object {
     fn payload(&self) -> Vec<u8> {
         match self {
             Object::Blob(b) => b.0.clone(),
+            Object::Conflict(f) => f.to_storage().into_bytes(),
             Object::Tree(t) => {
                 let mut out = Vec::new();
                 for e in &t.entries {
@@ -382,6 +433,11 @@ impl Object {
         match kind {
             ObjectKind::Blob => Ok(Object::Blob(Blob(payload.to_vec()))),
             ObjectKind::Tree => Ok(Object::Tree(parse_tree(payload)?)),
+            ObjectKind::Conflict => std::str::from_utf8(payload)
+                .ok()
+                .and_then(|text| FileTerm::from_storage(text).ok())
+                .map(Object::Conflict)
+                .ok_or(ObjectError::Corrupt("malformed conflict object")),
         }
     }
 
@@ -473,6 +529,29 @@ mod tests {
     }
 
     #[test]
+    fn conflict_objects_round_trip_and_never_hold_plain_text() {
+        use omoplata_algebra::{ConflictTerm, FileLine};
+        let text = |s: &str| vec![FileLine::Text(s.to_owned())];
+        let term = FileTerm::from_lines(vec![FileLine::Conflict(Box::new(ConflictTerm {
+            base: Some(text("base")),
+            left: text("<<<<<<< left"),
+            right: text("theirs"),
+        }))]);
+        let object = Object::Conflict(term);
+        let bytes = object.serialize();
+        assert!(bytes.starts_with(b"conflict "));
+        assert_eq!(Object::deserialize(&bytes).unwrap(), object);
+        assert_eq!(
+            Object::deserialize(b"conflict 3\0 a\n"),
+            Err(ObjectError::Corrupt("malformed conflict object"))
+        );
+        let mut tree = Tree::new();
+        tree.insert("f", EntryKind::Conflict, object.id()).unwrap();
+        let tree = Object::Tree(tree);
+        assert_eq!(Object::deserialize(&tree.serialize()).unwrap(), tree);
+    }
+
+    #[test]
     fn blob_roundtrip() {
         let obj = Object::Blob(Blob::new(b"abc".to_vec()));
         let bytes = obj.serialize();
@@ -554,6 +633,19 @@ mod tests {
             ids.insert(obj.id().to_string());
         }
         assert_eq!(ids.len(), EntryKind::ALL.len());
+    }
+
+    #[test]
+    fn conflicts_and_the_executable_bit_are_independent() {
+        for kind in EntryKind::ALL {
+            for conflicted in [false, true] {
+                let now = kind.with_conflicts(conflicted);
+                assert_eq!(now.is_executable(), kind.is_executable());
+                assert_eq!(now.is_regular_file(), kind.is_regular_file());
+                assert_eq!(now.is_conflicted(), conflicted && kind.is_regular_file());
+                assert_eq!(now.with_conflicts(kind.is_conflicted()), kind);
+            }
+        }
     }
 
     #[test]

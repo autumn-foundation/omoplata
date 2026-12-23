@@ -198,13 +198,13 @@ pub fn mode_to_kind(mode: &str) -> Result<EntryKind, GitError> {
 }
 
 /// The git tree-entry mode for an omoplata [`EntryKind`]: the inverse of
-/// [`mode_to_kind`].
+/// [`mode_to_kind`], except that git cannot say a file has conflicts (ADR-0032).
 #[must_use]
 pub const fn kind_to_mode(kind: EntryKind) -> &'static str {
     match kind {
         EntryKind::Tree => "40000",
-        EntryKind::Blob => "100644",
-        EntryKind::Executable => "100755",
+        EntryKind::Blob | EntryKind::Conflict => "100644",
+        EntryKind::Executable | EntryKind::ConflictExecutable => "100755",
         EntryKind::Symlink => "120000",
     }
 }
@@ -434,7 +434,8 @@ mod tests {
     #[test]
     fn mode_mapping() {
         for kind in EntryKind::ALL {
-            assert_eq!(mode_to_kind(kind_to_mode(kind)).unwrap(), kind);
+            let read_back = mode_to_kind(kind_to_mode(kind)).unwrap();
+            assert_eq!(read_back, kind.with_conflicts(false));
         }
         assert_eq!(mode_to_kind("040000").unwrap(), EntryKind::Tree);
         assert!(mode_to_kind("160000").is_err());

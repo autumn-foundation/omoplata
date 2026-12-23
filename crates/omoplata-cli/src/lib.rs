@@ -33,11 +33,12 @@ use omoplata_sem::{
 };
 use omoplata_store::{EntryKind, Object, ObjectId, Repository};
 use omoplata_work::{
-    absorb, auto_snapshot, build_tree, flatten_tree, land_submission_in_queue, AuthoredBase,
+    absorb, auto_snapshot, build_tree, flatten_values, land_submission_in_queue, AuthoredBase,
     BatchGates, LandingQueue, MapContext, OpKind, OpLog, QueueGates, QueuePolicy, QueueRegistry,
-    RebaseEngine, RemoteRegistry, Stack, TreeFile, TreeFiles, Workspace, WorkspaceRegistry,
+    RebaseEngine, RemoteRegistry, Stack, TreeFile, TreeFiles, WorkError, Workspace,
+    WorkspaceRegistry,
 };
-use tree_merge::{ConflictKind, MergedContent, MergedFile};
+use tree_merge::{ConflictKind, MergedFile};
 
 /// omoplata: a version control system with a verified merge kernel.
 #[derive(Debug, Parser)]
@@ -1563,7 +1564,11 @@ fn cmd_switch(
     // Never clobber un-snapshotted edits: they live only in the working copy
     // until `omo stack` records them onto the current change.
     let current_tip = refs.get(ws.change.as_str()).cloned();
-    let (dirty, _) = omoplata_work::is_dirty(&repo, &ws.working_dir, current_tip.as_ref())?;
+    let dirty = match omoplata_work::is_dirty(&repo, &ws.working_dir, current_tip.as_ref()) {
+        // `--force` discards the working copy, readable or not.
+        Err(WorkError::HalfResolved { .. }) if force => true,
+        state => state?.0,
+    };
     if dirty && !force {
         anyhow::bail!(
             "workspace {} has uncommitted edits — snapshot them with `omo stack` (they stay on \
@@ -1719,6 +1724,41 @@ fn cmd_reorder(
     Ok(())
 }
 
+/// Snapshot the workspaces editing any of `changes`, so what is submitted or
+/// landed is what is on disk.
+///
+/// A workspace that cannot be snapshotted (say, its directory is gone) keeps
+/// its last recorded content, with one exception: a half-resolved conflict is
+/// an error, because the last recorded content is not what its author would
+/// expect to be submitting.
+fn snapshot_workspaces_of<'a>(
+    repo: &Repository,
+    changes: impl IntoIterator<Item = &'a ChangeId>,
+) -> anyhow::Result<()> {
+    let Ok(reg) = WorkspaceRegistry::load(WorkspaceRegistry::path_in(repo)) else {
+        return Ok(());
+    };
+    let changes: Vec<&ChangeId> = changes.into_iter().collect();
+    let mut half_resolved = None;
+    let _ = OpLog::mutate_locked(repo, |op_log| {
+        for change_id in &changes {
+            for ws in reg.workspaces() {
+                if &ws.change == *change_id || ws.name == change_id.as_str() {
+                    if let Err(e @ WorkError::HalfResolved { .. }) = auto_snapshot(repo, op_log, ws)
+                    {
+                        half_resolved = Some(anyhow::Error::from(e).context(format!(
+                            "workspace {} holds a half-resolved conflict",
+                            ws.name
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
+    half_resolved.map_or(Ok(()), Err)
+}
+
 /// `omo submit <id> --title <title> <changes...>` — create submission (§5.10).
 fn cmd_submit(
     repo: Option<PathBuf>,
@@ -1732,18 +1772,7 @@ fn cmd_submit(
     let change_ids: Vec<ChangeId> = changes.into_iter().map(ChangeId::new).collect();
     let author_str = author.unwrap_or_else(|| "agent".to_string());
 
-    if let Ok(reg) = WorkspaceRegistry::load(WorkspaceRegistry::path_in(&repo)) {
-        let _ = OpLog::mutate_locked(&repo, |op_log| {
-            for change_id in &change_ids {
-                for ws in reg.workspaces() {
-                    if &ws.change == change_id || ws.name == change_id.as_str() {
-                        let _ = auto_snapshot(&repo, op_log, ws);
-                    }
-                }
-            }
-            Ok(())
-        });
-    }
+    snapshot_workspaces_of(&repo, &change_ids)?;
 
     let mut sub = Submission::new(
         SubmissionId::new(&id),
@@ -1955,20 +1984,7 @@ pub(crate) fn land_core(
         }
     }
 
-    if let Ok(reg) = WorkspaceRegistry::load(WorkspaceRegistry::path_in(repo)) {
-        let _ = OpLog::mutate_locked(repo, |op_log| {
-            for sub in &subs {
-                for change_id in &sub.changes {
-                    for ws in reg.workspaces() {
-                        if &ws.change == change_id || ws.name == change_id.as_str() {
-                            let _ = auto_snapshot(repo, op_log, ws);
-                        }
-                    }
-                }
-            }
-            Ok(())
-        });
-    }
+    snapshot_workspaces_of(repo, subs.iter().flat_map(|sub| &sub.changes))?;
 
     let mut cg = ChangeGraph::new();
     let log = OpLog::load(oplog_path(repo))?;
@@ -2150,7 +2166,7 @@ fn reconcile_core(
         let Ok(oid) = tip.as_str().parse::<ObjectId>() else {
             continue;
         };
-        let content = flatten_tree(repo, &oid)?;
+        let content = flatten_values(repo, &oid)?;
 
         // The change's true base (ADR-0023). A change already landed
         // on this queue diffs from its own landed tip: that content is
@@ -2170,7 +2186,7 @@ fn reconcile_core(
                             "change {change_id} landed tip {landed} is not a valid object id"
                         )
                     })?;
-                    flatten_tree(repo, &landed)?
+                    flatten_values(repo, &landed)?
                 }
                 omoplata_work::ChangeBase::Authored => {
                     match log.authored_refs(change_id.as_str()) {
@@ -2197,34 +2213,21 @@ fn reconcile_core(
                 Some(Some(file)) => file.clone(),
                 Some(None) => continue, // unchanged here, deleted from the head
                 None => match tree_merge::merge_file(repo, path, before, head, version)? {
-                    Ok(MergedFile { kind, content }) => {
-                        let id = match content {
-                            MergedContent::Unchanged(id) => id,
-                            MergedContent::Gated(gated) => {
-                                let out = gated.output;
-                                if !out.conflicts.is_empty() {
-                                    conflicted.insert(path.clone());
-                                    // Remember base/onto/mine for `omo resolve show`.
-                                    let text = |file: Option<&TreeFile>| {
-                                        file.map_or_else(
-                                            || Ok(None),
-                                            |f| tree_merge::file_text(repo, f),
-                                        )
-                                    };
-                                    resolve::record_provenance(
-                                        repo,
-                                        &policy.name,
-                                        change_id,
-                                        path,
-                                        &text(before)?.unwrap_or_default(),
-                                        &text(head)?.unwrap_or_default(),
-                                        &out.merged,
-                                    );
-                                }
-                                repo.write_blob(out.merged.into_bytes())?
-                            }
-                        };
-                        TreeFile { kind, id }
+                    Ok(MergedFile { file, gated }) => {
+                        if let Some(out) = gated.filter(|out| out.fresh > 0) {
+                            conflicted.insert(path.clone());
+                            // Remember base/onto/mine for `omo resolve show`.
+                            resolve::record_provenance(
+                                repo,
+                                &policy.name,
+                                change_id,
+                                path,
+                                &tree_merge::side_term(repo, before)?.unwrap_or_default(),
+                                &tree_merge::side_term(repo, head)?.unwrap_or_default(),
+                                &out.merged,
+                            );
+                        }
+                        file
                     }
                     Err(kind) => {
                         unmergeable.insert(path.clone(), kind);
@@ -2265,15 +2268,13 @@ fn reconcile_core(
     })
 }
 
-/// How many conflict values (§5.4) `files` carry. Every text file counts (#36):
-/// a line-driver conflict in a `.txt` is as much a carried value as a structural
-/// one in a `.rs`.
+/// How many conflict values (§5.4) `files` carry, whatever the files' types
+/// (#36). Only entries that say they hold conflicts are read; text that looks
+/// like one is not a conflict (ADR-0032).
 fn carried_values_in(repo: &Repository, files: &TreeFiles) -> anyhow::Result<usize> {
     let mut carried = 0;
-    for (path, file) in files {
-        if let Some(text) = tree_merge::file_text(repo, file)? {
-            carried += omoplata_drivers::carried_value_count(path, &text);
-        }
+    for file in files.values().filter(|file| file.kind.is_conflicted()) {
+        carried += omoplata_work::read_term(repo, file)?.map_or(0, |f| f.conflicts().count());
     }
     Ok(carried)
 }
@@ -2295,7 +2296,7 @@ fn trunk_files(
 ) -> anyhow::Result<TreeFiles> {
     if let Some(tip) = refs.get(&format!("reconciled/{queue}")) {
         if let Ok(oid) = tip.as_str().parse::<ObjectId>() {
-            return Ok(flatten_tree(repo, &oid)?);
+            return Ok(flatten_values(repo, &oid)?);
         }
     }
     queue_base_files(repo, registry, refs, queue, None)
@@ -2595,8 +2596,8 @@ fn commutation_witness(
     reviewed: &ObjectId,
     current: &ObjectId,
 ) -> anyhow::Result<Result<String, Vec<String>>> {
-    let reviewed_map = flatten_tree(repo, reviewed)?;
-    let current_map = flatten_tree(repo, current)?;
+    let reviewed_map = flatten_values(repo, reviewed)?;
+    let current_map = flatten_values(repo, current)?;
     // The change's own authored support is recovered against the source
     // queue *minus this change's own landed ref* — so what remains is the
     // definition text the review contributed on top of everything else.
@@ -2664,11 +2665,8 @@ fn support_of(
 ) -> anyhow::Result<BTreeSet<String>> {
     let mut support = BTreeSet::new();
     if base.map(|f| &f.id) != new.map(|f| &f.id) {
-        let text = |file: Option<&TreeFile>| {
-            file.map_or_else(
-                || Ok(Some(String::new())),
-                |f| tree_merge::file_text(repo, f),
-            )
+        let text = |file: Option<&TreeFile>| -> anyhow::Result<Option<String>> {
+            Ok(tree_merge::side_term(repo, file)?.map(|term| term.render()))
         };
         let by_definition = match (text(base)?, text(new)?) {
             (Some(base), Some(new)) if base == new => Some(BTreeSet::new()),
@@ -2679,7 +2677,9 @@ fn support_of(
         };
         support = by_definition.unwrap_or_else(whole_file_support);
     }
-    if base.map(|f| f.kind) != new.map(|f| f.kind) {
+    // A conflict is content, which the definitions above already account for.
+    let kind = |file: Option<&TreeFile>| file.map(|f| f.kind.with_conflicts(false));
+    if kind(base) != kind(new) {
         support.insert(KIND_SUPPORT.to_owned());
     }
     Ok(support)
@@ -2765,7 +2765,7 @@ fn observe_batch_gates(
         for (sid, tips) in sub_tips {
             let mut files = TreeFiles::new();
             for (i, tip) in tips.iter().enumerate() {
-                let change = flatten_tree(repo, tip)?;
+                let change = flatten_values(repo, tip)?;
                 carried_values += carried_values_in(repo, &change)?;
                 files.extend(change);
                 if policy.validate.is_some() {
@@ -2782,7 +2782,7 @@ fn observe_batch_gates(
                 let mut support = support_of(repo, path, before, Some(file))?;
                 // Two submissions may add definitions to one new file; that it
                 // is new to both is not an overlap.
-                if before.is_none() && file.kind == EntryKind::Blob {
+                if before.is_none() && file.kind.with_conflicts(false) == EntryKind::Blob {
                     support.remove(KIND_SUPPORT);
                 }
                 if !support.is_empty() {
@@ -2842,7 +2842,7 @@ fn queue_base_files(
         .filter(|(change, _)| exclude_change != Some(*change));
     for (_, landing) in landings {
         if let Ok(oid) = landing.tip.as_str().parse::<ObjectId>() {
-            base.extend(flatten_tree(repo, &oid)?);
+            base.extend(flatten_values(repo, &oid)?);
         }
     }
     Ok(base)
@@ -3937,6 +3937,7 @@ fn cmd_cat(repo: Option<PathBuf>, id: String) -> anyhow::Result<()> {
                 .write_all(b.bytes())
                 .context("writing to stdout")?;
         }
+        Object::Conflict(term) => print!("{}", term.render()),
         Object::Tree(t) => {
             for e in t.entries() {
                 println!("{} {} {}", e.kind.as_str(), e.id, e.name);

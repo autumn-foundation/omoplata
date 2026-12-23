@@ -68,7 +68,7 @@ impl<'a> Level<'a> {
         let tracked = match self.tracked_entry(name) {
             Some((EntryKind::Tree, id)) => match repo.read_object(id)? {
                 Object::Tree(tree) => Some(tree),
-                Object::Blob(_) => {
+                Object::Blob(_) | Object::Conflict(_) => {
                     return Err(WorkError::Content(format!(
                         "entry {name} claims tree but stored object is a blob"
                     )))
