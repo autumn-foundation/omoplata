@@ -29,6 +29,8 @@ pub(crate) struct ReconciledJson {
     pub(crate) clean_files: usize,
     /// Files whose merge produced conflict values.
     pub(crate) conflicted_files: Vec<String>,
+    /// Files the landing deleted from the queue's head.
+    pub(crate) deleted_files: Vec<String>,
     /// Total conflict values the reconciled head carries.
     pub(crate) carried: usize,
 }
@@ -41,6 +43,7 @@ impl ReconciledJson {
             files: rec.files,
             clean_files: rec.files - rec.conflicted.len(),
             conflicted_files: rec.conflicted.clone(),
+            deleted_files: rec.deleted.clone(),
             carried: rec.carried,
         }
     }

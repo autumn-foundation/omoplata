@@ -88,7 +88,7 @@ Initialized empty omoplata repository in repo/.omoplata
 
 $ cd repo && omo status
 On omoplata repository at /…/repo
-No working changes tracked yet (scaffold).
+No workspaces registered (run `omo workspace add <name> <path>`).
 ```
 
 **Stash content as an object and read it back** (git's `hash-object` /
@@ -199,6 +199,60 @@ An `omo` from before this was recorded cannot read a repository that uses it, so
 upgrade every machine that shares one. If an older `omo` imported your git
 repository, run `omo git import` again to bring the executable bits and symlinks
 back to `trunk`.
+
+#### Seeing what you changed
+
+`omo status` lists the files a workspace changed, and `omo diff` shows the lines:
+
+```console
+$ omo status
+On omoplata repository at /…/repo
+
+workspace w1 (change ws/w1)
+base: trunk when this change was started
+  M lib.txt
+  A sub/new.txt
+2 changed file(s)
+The working copy has edits that are not in a snapshot yet (`omo stack` records them).
+
+$ omo diff
+--- a/lib.txt
++++ b/lib.txt
+@@ -2,1 +2,1 @@
+-two
++TWO
+--- /dev/null
++++ b/sub/new.txt
+@@ -1,0 +1,1 @@
++fresh
+```
+
+Unlike `git status`, a snapshot does not empty the list. The comparison is with
+what `omo land` merges your change from: the change's last landing, or trunk when
+you started it. So the list is what you have not landed yet, and work that others
+landed in the meantime is not in it. `--queue <name>` compares with another queue.
+
+#### Deleting files
+
+Delete or rename a file in the workspace and land. `omo status` lists it with `D`,
+and the landing takes it off trunk and says so:
+
+```console
+$ omo land sub-1
+landed submission sub-1: Submission sub-1 landed in queue trunk
+reconciled/trunk: 12 file(s) merged clean, 0 carrying 0 conflict value(s)
+reconciled/trunk: 1 file(s) deleted: old.txt
+```
+
+Only a file the workspace had when you started it or last landed it counts as
+deleted. A workspace added without `--from` starts empty, so the trunk files it
+never had stay on trunk (ADR-0034).
+
+If someone else changed the file you deleted, or deleted the file you changed,
+the landing is refused with `modify/delete` and nothing lands. To delete the new
+version, copy it into your workspace, land, then delete it and land again.
+
+`omo push` does not carry deletions: the remote keeps the file and `omo` warns you.
 
 ### Stack surgery (`absorb` and `reorder`): not implemented yet
 
@@ -920,7 +974,8 @@ the remaining two are deliberate omissions, not pending work:
 | `git cat-file -p` | `omo cat <id>` | Blob bytes, or a tree listing. |
 | `git repack -a -d` | `omo repack` | Folds loose objects and packs into one compressed pack (ADR-0024, ADR-0027) and prints its stored and uncompressed sizes; `--loose` reverses it for an older `omo`. Unreachable objects are kept. |
 | `git reflog expire` + `git gc --prune` | `omo op expire --keep N` + `omo gc` | Fold old op-log history into a checkpoint, then remove objects nothing names that are older than `--grace` (ADR-0029). |
-| `git diff` | `omo diff <base> <target>` | Unified-ish line diff. |
+| `git status` | `omo status` | Files the workspace changed since it last landed or started, snapshotted or not (ADR-0033). |
+| `git diff` | `omo diff` | The same changes as line diffs; `omo diff <base> <target>` compares two files. |
 | `git merge` | `omo merge <base> <left> <right>` | Three-way line merge; conflicts become values, exit non-zero. |
 | `git merge-file` | `omo merge-file <base> <left> <right>` | Tier-2 structural merge by extension, then kernel-checked (§6). |
 | `git update-ref` | `omo ref set <name> <commit>` | Appends a `SetRef` op to the log. |

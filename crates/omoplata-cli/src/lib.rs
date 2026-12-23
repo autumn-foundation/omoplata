@@ -9,6 +9,7 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 
 mod attest;
+mod changes;
 mod exit;
 mod git_bridge;
 mod landq;
@@ -17,7 +18,7 @@ mod resolve;
 pub mod sync;
 mod tree_merge;
 use omoplata_algebra::{
-    diff, kernel, merge3, rebase, validate_admitted, Admission, Conflict, Doc, Validated,
+    kernel, merge3, rebase, validate_admitted, Admission, Conflict, Doc, Validated,
 };
 use omoplata_drivers::{Evidence, MergeInput, Verdict};
 use omoplata_git::{
@@ -62,10 +63,22 @@ enum Command {
         /// Directory to initialize (defaults to the current directory).
         path: Option<PathBuf>,
     },
-    /// Show the status of an omoplata repository.
+    /// Show which files each workspace changed against its base (ADR-0033).
+    ///
+    /// The base is what `omo land` would merge the change from: its last landing
+    /// on the queue, or else the queue's merged head when the change was
+    /// started. `A` is added, `M` modified, `D` deleted. Shows one workspace if
+    /// `--workspace` or the current directory picks it, otherwise all of them.
+    /// Records nothing in the op log.
     Status {
         /// Repository directory (defaults to the current directory).
         path: Option<PathBuf>,
+        /// Show only this workspace.
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Queue whose landed state is the base (defaults to `trunk`).
+        #[arg(long, default_value = "trunk")]
+        queue: String,
     },
     /// Hash a file's contents into the object store as a blob and print its id.
     #[command(alias = "hash-object")]
@@ -119,12 +132,27 @@ enum Command {
         #[arg(long)]
         repo: Option<PathBuf>,
     },
-    /// Show the line diff turning `base` into `target`, in unified-ish form.
+    /// Show a workspace's changes as line diffs, or compare two files.
+    ///
+    /// With no files, diffs the workspace's working copy against the same base
+    /// as `omo status` (ADR-0033), snapshotted or not. With two files, shows the
+    /// line diff turning `base` into `target`; no repository is needed.
     Diff {
         /// The base file.
-        base: PathBuf,
+        #[arg(requires = "target", conflicts_with_all = ["workspace", "queue", "repo"])]
+        base: Option<PathBuf>,
         /// The target file.
-        target: PathBuf,
+        target: Option<PathBuf>,
+        /// Workspace to diff (defaults to the only one, or the one containing
+        /// the current directory).
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Queue whose landed state is the base (defaults to `trunk`).
+        #[arg(long)]
+        queue: Option<String>,
+        /// Repository directory (defaults to the current directory).
+        #[arg(long)]
+        repo: Option<PathBuf>,
     },
     /// Three-way merge `left` and `right` against their common `base`.
     ///
@@ -1111,7 +1139,11 @@ pub fn main() -> ! {
 fn run() -> anyhow::Result<i32> {
     match Cli::parse().command {
         Command::Init { path } => cmd_init(path).map(|()| 0),
-        Command::Status { path } => cmd_status(path).map(|()| 0),
+        Command::Status {
+            path,
+            workspace,
+            queue,
+        } => changes::cmd_status(path, workspace.as_deref(), &queue).map(|()| 0),
         Command::Hash { path, repo } => cmd_hash(repo, path).map(|()| 0),
         Command::Cat { id, repo } => cmd_cat(repo, id).map(|()| 0),
         Command::Repack { loose, repo } => cmd_repack(repo, loose).map(|()| 0),
@@ -1120,7 +1152,22 @@ fn run() -> anyhow::Result<i32> {
             dry_run,
             repo,
         } => cmd_gc(repo, grace, dry_run).map(|()| 0),
-        Command::Diff { base, target } => cmd_diff(base, target).map(|()| 0),
+        Command::Diff {
+            base: Some(base),
+            target: Some(target),
+            ..
+        } => changes::cmd_diff_files(&base, &target).map(|()| 0),
+        Command::Diff {
+            workspace,
+            queue,
+            repo,
+            ..
+        } => changes::cmd_diff_workspace(
+            repo,
+            workspace.as_deref(),
+            queue.as_deref().unwrap_or(omoplata_work::TRUNK),
+        )
+        .map(|()| 0),
         Command::Merge { base, left, right } => cmd_merge(base, left, right),
         Command::MergeFile {
             base,
@@ -1338,26 +1385,27 @@ fn resolve_workspace<'a>(
             .get(name)
             .with_context(|| format!("no workspace named {name:?} (see `omo workspace list`)"));
     }
-    match reg.workspaces() {
-        [] => anyhow::bail!("no workspaces registered; run `omo workspace add <name> <path>`"),
-        [only] => Ok(only),
-        many => {
-            // Disambiguate by the current directory living under a working dir.
-            let cwd = std::env::current_dir().context("determining the current directory")?;
-            let cwd = cwd.canonicalize().unwrap_or(cwd);
-            let hit = many.iter().find(|w| {
-                w.working_dir
-                    .canonicalize()
-                    .map(|d| cwd.starts_with(&d))
-                    .unwrap_or(false)
-            });
-            hit.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "multiple workspaces registered; pass --workspace <name> to choose one"
-                )
-            })
-        }
+    if reg.workspaces().is_empty() {
+        anyhow::bail!("no workspaces registered; run `omo workspace add <name> <path>`");
     }
+    implied_workspace(reg)?.ok_or_else(|| {
+        anyhow::anyhow!("multiple workspaces registered; pass --workspace <name> to choose one")
+    })
+}
+
+/// The workspace a command means when none is named: the only one, or the one
+/// whose working directory contains the current directory.
+fn implied_workspace(reg: &WorkspaceRegistry) -> anyhow::Result<Option<&Workspace>> {
+    if let [only] = reg.workspaces() {
+        return Ok(Some(only));
+    }
+    let cwd = std::env::current_dir().context("determining the current directory")?;
+    let cwd = cwd.canonicalize().unwrap_or(cwd);
+    Ok(reg.workspaces().iter().find(|w| {
+        w.working_dir
+            .canonicalize()
+            .is_ok_and(|d| cwd.starts_with(d))
+    }))
 }
 
 /// `omo workspace add <name> <path>` — register a workspace + fresh change.
@@ -1400,27 +1448,34 @@ fn cmd_workspace_add(
     let working_dir = path
         .canonicalize()
         .with_context(|| format!("resolving workspace directory {}", path.display()))?;
+    // Read a directory that is already filled before registering it too, for the
+    // same reason.
+    let found = if start.is_none() {
+        let mut unsaved = WorkspaceRegistry::new();
+        let change = &unsaved.add(name.clone(), working_dir.clone())?.change;
+        let refs = OpLog::load(oplog_path(&repo))?.refs_now();
+        let tip = refs.get(change.as_str());
+        Some(omoplata_work::snapshot_workspace(&repo, &working_dir, tip)?)
+    } else {
+        None
+    };
     let change = WorkspaceRegistry::mutate_locked(&repo, |reg| {
         let ws = reg.add(name.clone(), working_dir.clone())?;
         Ok(ws.change.clone())
     })?;
-    if let Some((target, tip, oid)) = start {
-        omoplata_work::materialize(&repo, &oid, &working_dir)?;
-        let message = format!("start workspace {name} from {target}");
-        let (ws_name, ws_change) = (name.clone(), change.clone());
-        OpLog::mutate_locked(&repo, move |log| {
-            log.append(
-                OpKind::Commit {
-                    workspace: ws_name,
-                    change: ws_change,
-                    tree: tip,
-                    parent: None,
-                    message: Some(message.clone()),
-                },
-                Some(message),
-            );
-            Ok(())
-        })?;
+    if let Some((_, _, oid)) = &start {
+        omoplata_work::materialize(&repo, oid, &working_dir)?;
+    }
+    record_workspace_start(
+        &repo,
+        &name,
+        &change,
+        start
+            .as_ref()
+            .map(|(target, tip, _)| (target.as_str(), tip)),
+        found.map(|tree| CommitId::new(tree.to_string())),
+    )?;
+    if let Some((target, ..)) = start {
         println!(
             "registered workspace {name} at {} (change {change}), started from {target}",
             working_dir.display()
@@ -1431,6 +1486,57 @@ fn cmd_workspace_add(
         "registered workspace {name} at {} (change {change})",
         working_dir.display()
     );
+    Ok(())
+}
+
+/// Record what new workspace `name` starts `change` from: `(target, tip)`, or
+/// the tree `found` in its directory.
+///
+/// A change that was worked on before is started over. The change id comes from
+/// the workspace's name, so a removed workspace's name used again continues its
+/// change. Without this record, everything the old directory held would look
+/// deleted from the new one (ADR-0034).
+///
+/// A directory that already has files may be the old one, behind the queue by
+/// now. Its change keeps its base, or stale files would look like edits that
+/// revert other work. Only what the change held is read anew.
+fn record_workspace_start(
+    repo: &Repository,
+    name: &str,
+    change: &ChangeId,
+    start: Option<(&str, &CommitId)>,
+    found: Option<CommitId>,
+) -> anyhow::Result<()> {
+    let empty = CommitId::new(build_tree(repo, &TreeFiles::new())?.to_string());
+    let message = start.map_or_else(
+        || format!("start workspace {name} from its directory"),
+        |(target, _)| format!("start workspace {name} from {target}"),
+    );
+    OpLog::mutate_locked(repo, |log| {
+        let from = log.refs_now().get(change.as_str()).cloned();
+        let kind = if from.is_some() || log.start_of(change.as_str()).is_some() {
+            let found = found.filter(|tree| *tree != empty);
+            OpKind::Switch {
+                workspace: name.to_owned(),
+                change: change.clone(),
+                from,
+                resumed: found.is_some(),
+                to: found.unwrap_or_else(|| start.map_or(empty, |(_, tip)| tip.clone())),
+            }
+        } else if let Some((_, tip)) = start {
+            OpKind::Commit {
+                workspace: name.to_owned(),
+                change: change.clone(),
+                tree: tip.clone(),
+                parent: None,
+                message: Some(message.clone()),
+            }
+        } else {
+            return Ok(());
+        };
+        log.append(kind, Some(message));
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -1579,6 +1685,30 @@ fn cmd_switch(
     // Ignored files (build output, local configuration) are in no snapshot, so
     // leave them on disk instead of wiping the directory (ADR-0030).
     omoplata_work::checkout(&repo, &oid, &ws.working_dir, current_tip.as_ref())?;
+
+    // A change whose content came from a fetch or a push was in no working copy
+    // here until now. Record that it is, because the next snapshot may already
+    // lack files (ADR-0034).
+    OpLog::mutate_locked(&repo, |log| {
+        let parent = log.refs_now().get(change_id.as_str()).cloned();
+        let held = log
+            .start_of(change_id.as_str())
+            .and_then(|(_, start)| start.held);
+        if held.is_none() && parent.as_ref().is_none_or(|p| *p == tip) {
+            let message = format!("check out {change_id} in workspace {}", ws.name);
+            log.append(
+                OpKind::Commit {
+                    workspace: ws.name.clone(),
+                    change: change_id.clone(),
+                    tree: tip.clone(),
+                    parent,
+                    message: Some(message.clone()),
+                },
+                Some(message),
+            );
+        }
+        Ok(())
+    })?;
 
     let name = ws.name.clone();
     let bind = change_id.clone();
@@ -1901,6 +2031,7 @@ fn print_land_text(report: &LandReport) {
         rec.conflicted.len(),
         rec.carried
     );
+    report_deleted(&report.queue, rec);
     if rec.carried > 0 {
         eprintln!(
             "reconciled/{}: list them with `omo conflicts --queue {}`, resolve with `omo resolve`",
@@ -2080,6 +2211,8 @@ pub(crate) struct Reconciliation {
     pub(crate) carried: usize,
     /// The paths whose merge produced a conflict.
     pub(crate) conflicted: Vec<String>,
+    /// The paths the queue's head had before and has no longer.
+    pub(crate) deleted: Vec<String>,
 }
 
 /// Fold `subs` through the Tier-2 structural driver against `queue`'s current
@@ -2101,6 +2234,7 @@ fn reconcile_core(
     // The accumulator starts at the queue's *current* merged trunk — the
     // `reconciled/<queue>` head each change is being reconciled onto.
     let mut acc = trunk_files(repo, registry, &refs_now, &policy.name)?;
+    let before: Vec<String> = acc.keys().cloned().collect();
     let mut conflicted: BTreeSet<String> = BTreeSet::new();
     let mut unmergeable: std::collections::BTreeMap<String, ConflictKind> =
         std::collections::BTreeMap::new();
@@ -2122,40 +2256,29 @@ fn reconcile_core(
         };
         let content = flatten_values(repo, &oid)?;
 
-        // The change's true base (ADR-0023). A change already landed
-        // on this queue diffs from its own landed tip: that content is
-        // in the head now, so only the edit since is new. Otherwise it
-        // is the queue's landed state as of its first snapshot (its
-        // authoring time), or the current head for a change with no
-        // recorded commit. A backport names the *source* queue it was
-        // authored against instead, so the three-way is a cherry-pick
-        // onto the target head (#36).
         let base_queue = base_queues.get(change_id).unwrap_or(&policy.name);
-        let is_registered = |q: &str| registry.get(q).is_some();
-        let base =
-            match omoplata_work::change_base(&refs_now, &policy.name, change_id, is_registered) {
-                omoplata_work::ChangeBase::PriorLanding(landed) => {
-                    let landed: ObjectId = landed.as_str().parse().map_err(|_| {
-                        anyhow::anyhow!(
-                            "change {change_id} landed tip {landed} is not a valid object id"
-                        )
-                    })?;
-                    flatten_values(repo, &landed)?
-                }
-                omoplata_work::ChangeBase::Authored => {
-                    match log.authored_refs(change_id.as_str()) {
-                        AuthoredBase::At(refs) => trunk_files(repo, registry, &refs, base_queue)?,
-                        AuthoredBase::Unrecorded => acc.clone(),
-                        // Guessing a later base could silently revert
-                        // other work, so refuse instead (ADR-0029).
-                        AuthoredBase::Expired => anyhow::bail!(
-                            "change {change_id} was authored before the op-log horizon \
-                     and its authoring base was not kept; snapshot it again \
-                     to give it a new base"
-                        ),
-                    }
-                }
-            };
+        let (base, held) = landing_base(
+            repo,
+            registry,
+            log,
+            &refs_now,
+            &policy.name,
+            base_queue,
+            change_id,
+        )?;
+        // Nothing recorded to compare with: the head is as good as it gets.
+        let base = base.unwrap_or_else(|| acc.clone());
+
+        // Deletions first, so a directory the change turned into a file is
+        // empty by the time the file goes in (ADR-0034).
+        for path in deletions(repo, &base, &content, held.as_ref())? {
+            let (before, head) = (base.get(&path), acc.get(&path));
+            if omoplata_work::trivial_merge(before, head, None).is_some() {
+                acc.remove(&path);
+            } else {
+                unmergeable.insert(path, ConflictKind::ModifyDelete);
+            }
+        }
 
         for (path, version) in &content {
             let (before, head) = (base.get(path), acc.get(path));
@@ -2166,6 +2289,10 @@ fn reconcile_core(
             let merged = match omoplata_work::trivial_merge(before, head, Some(version)) {
                 Some(Some(file)) => file.clone(),
                 Some(None) => continue, // unchanged here, deleted from the head
+                None if head.is_none() => {
+                    unmergeable.insert(path.clone(), ConflictKind::ModifyDelete);
+                    continue;
+                }
                 None => match tree_merge::merge_file(repo, path, before, head, version)? {
                     Ok(MergedFile { file, gated }) => {
                         if let Some(out) = gated.filter(|out| out.fresh > 0) {
@@ -2197,7 +2324,8 @@ fn reconcile_core(
         }
     }
 
-    // Only text can carry a conflict value (§5.4), so these cannot land at all.
+    // Only text can carry a conflict value (§5.4), and none can say "no file", so
+    // these cannot land at all.
     if !unmergeable.is_empty() {
         let paths: Vec<String> = unmergeable
             .iter()
@@ -2219,7 +2347,98 @@ fn reconcile_core(
         files: acc.len(),
         carried: carried_values_in(repo, &acc)?,
         conflicted: conflicted.into_iter().collect(),
+        deleted: before
+            .into_iter()
+            .filter(|path| !acc.contains_key(path))
+            .collect(),
     })
+}
+
+/// What landing `change` on `queue` diffs it from: the merge base, or `None`
+/// for a change with no recorded snapshot, and a tree its working copy had.
+///
+/// A change already landed on this queue diffs from its own landed tip
+/// (ADR-0023): that content is in the head now, so only the edit since is new.
+/// Otherwise the base is the queue's landed state as of when the change was
+/// started. A backport names the *source* queue it was authored against as
+/// `base_queue` instead, so the three-way is a cherry-pick onto the target
+/// head (#36).
+fn landing_base(
+    repo: &Repository,
+    registry: &QueueRegistry,
+    log: &OpLog,
+    refs: &std::collections::BTreeMap<String, CommitId>,
+    queue: &str,
+    base_queue: &str,
+    change: &ChangeId,
+) -> anyhow::Result<(Option<TreeFiles>, Option<ObjectId>)> {
+    let parse = |id: &CommitId| {
+        id.as_str()
+            .parse::<ObjectId>()
+            .map_err(|_| anyhow::anyhow!("change {change}: {id} is not a valid object id"))
+    };
+    let origin =
+        omoplata_work::change_origin(log, refs, queue, change, |q| registry.get(q).is_some());
+    let base = match origin.base {
+        omoplata_work::ChangeBase::PriorLanding(landed) => {
+            Some(flatten_values(repo, &parse(landed)?)?)
+        }
+        omoplata_work::ChangeBase::Authored => match log.authored_refs(change.as_str()) {
+            AuthoredBase::At(refs) => Some(trunk_files(repo, registry, &refs, base_queue)?),
+            AuthoredBase::Unrecorded => None,
+            // Guessing a later base could silently revert other work, so
+            // refuse instead (ADR-0029).
+            AuthoredBase::Expired => anyhow::bail!(
+                "change {change} was authored before the op-log horizon and its authoring base \
+                 was not kept; snapshot it again to give it a new base"
+            ),
+        },
+    };
+    Ok((base, origin.held.as_ref().map(parse).transpose()?))
+}
+
+/// The files of `base` that a change with the tree `content` deleted, given a
+/// tree its working copy had (ADR-0034).
+fn deletions(
+    repo: &Repository,
+    base: &TreeFiles,
+    content: &TreeFiles,
+    held: Option<&ObjectId>,
+) -> anyhow::Result<Vec<String>> {
+    // Reading `held` is only worth it when something is missing.
+    if omoplata_work::deleted_paths(base, content, |_| true)
+        .next()
+        .is_none()
+    {
+        return Ok(Vec::new());
+    }
+    let held = omoplata_work::tree_paths(repo, held)?;
+    Ok(
+        omoplata_work::deleted_paths(base, content, |path| held.contains(path))
+            .cloned()
+            .collect(),
+    )
+}
+
+/// `paths` for a message: the first ten, and how many more there are.
+fn name_paths(paths: &[String]) -> String {
+    const SHOWN: usize = 10;
+    let mut out = paths[..paths.len().min(SHOWN)].join(", ");
+    if paths.len() > SHOWN {
+        out.push_str(&format!(" and {} more", paths.len() - SHOWN));
+    }
+    out
+}
+
+/// Say on stderr which files a landing took off `queue`'s head.
+fn report_deleted(queue: &str, rec: &Reconciliation) {
+    if !rec.deleted.is_empty() {
+        eprintln!(
+            "reconciled/{queue}: {} file(s) deleted: {}",
+            rec.deleted.len(),
+            name_paths(&rec.deleted)
+        );
+    }
 }
 
 /// How many conflict values (§5.4) `files` carry, whatever the files' types
@@ -2328,6 +2547,7 @@ fn cmd_reconcile(
         rec.conflicted.len(),
         rec.carried
     );
+    report_deleted(&policy.name, &rec);
     for path in &rec.conflicted {
         println!(
             "  conflict values in {path} (list with `omo conflicts --queue {}`, resolve with `omo resolve`)",
@@ -2509,6 +2729,7 @@ fn cmd_backport(repo: Option<PathBuf>, id: String, to: String) -> anyhow::Result
         policy.name,
         rec.tip
     );
+    report_deleted(&policy.name, &rec);
     for cert in &certificates {
         eprintln!("  {}: {}", cert.change_id, cert.proof_witness);
     }
@@ -3125,7 +3346,8 @@ fn cmd_push(
     let sub = load_submission(&local, &SubmissionId::new(&id))?;
 
     // Resolve each change's tip in the local op log.
-    let local_refs = OpLog::load(oplog_path(&local))?.refs_now();
+    let log = OpLog::load(oplog_path(&local))?;
+    let local_refs = log.refs_now();
     let mut tips: Vec<(ChangeId, CommitId)> = Vec::new();
     for change_id in &sub.changes {
         let tip = local_refs
@@ -3167,6 +3389,7 @@ fn cmd_push(
             "pushed {} to {name} (queue {queue}): {}",
             sub.id, result.message
         );
+        warn_of_kept_files(&local, &log, &sub, &queue, &name)?;
         return Ok(());
     }
 
@@ -3191,6 +3414,52 @@ fn cmd_push(
         land_pushed(&remote_repo, &queue, &sub, &tips)?
     };
     println!("pushed {} to {name} (queue {queue}): {message}", sub.id);
+    warn_of_kept_files(&local, &log, &sub, &queue, &name)
+}
+
+/// Say which deletions in `sub` the push to `remote` did not carry (ADR-0034).
+///
+/// A push sends trees. The remote cannot tell a file the author deleted from
+/// one that was never in the author's workspace, so it keeps both.
+fn warn_of_kept_files(
+    local: &Repository,
+    log: &OpLog,
+    sub: &Submission,
+    queue: &str,
+    remote: &str,
+) -> anyhow::Result<()> {
+    let registry = QueueRegistry::load(QueueRegistry::path_in(local))?;
+    let refs = log.refs_now();
+    // A queue only the remote has was worked on from the local trunk.
+    let queue = if refs.contains_key(&format!("reconciled/{queue}")) {
+        queue
+    } else {
+        omoplata_work::TRUNK
+    };
+    let mut kept = BTreeSet::new();
+    for change in &sub.changes {
+        let Some(tip) = refs.get(change.as_str()).map(|tip| tip.as_str().parse()) else {
+            continue;
+        };
+        // The push is done; a base that is gone only means there is nothing to
+        // compare with.
+        let Ok((Some(base), held)) =
+            landing_base(local, &registry, log, &refs, queue, queue, change)
+        else {
+            continue;
+        };
+        let content = flatten_values(local, &tip?)?;
+        kept.extend(deletions(local, &base, &content, held.as_ref())?);
+    }
+    if !kept.is_empty() {
+        let kept: Vec<String> = kept.into_iter().collect();
+        eprintln!(
+            "warning: a push does not carry deletions; {remote} keeps {} file(s) you deleted, if \
+             it has them: {}",
+            kept.len(),
+            name_paths(&kept)
+        );
+    }
     Ok(())
 }
 
@@ -3696,21 +3965,6 @@ fn cmd_init(path: Option<PathBuf>) -> anyhow::Result<()> {
         "Initialized empty omoplata repository in {}",
         repo.control_dir().display()
     );
-    Ok(())
-}
-
-fn cmd_status(path: Option<PathBuf>) -> anyhow::Result<()> {
-    let root = resolve(path)?;
-    if Repository::exists(&root) {
-        let repo = Repository::open(&root)?;
-        println!("On omoplata repository at {}", repo.root().display());
-        println!("No working changes tracked yet (scaffold).");
-    } else {
-        println!(
-            "{} is not an omoplata repository (run `omo init`).",
-            root.display()
-        );
-    }
     Ok(())
 }
 
@@ -4253,40 +4507,6 @@ fn read_doc(path: &Path) -> anyhow::Result<Doc> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     Ok(Doc::from_str(&text))
-}
-
-fn cmd_diff(base: PathBuf, target: PathBuf) -> anyhow::Result<()> {
-    let base_doc = read_doc(&base)?;
-    let target_doc = read_doc(&target)?;
-    let patch = diff(&base_doc, &target_doc);
-
-    // Track the target-side start line so headers read like a unified diff.
-    let mut new_line = 1usize;
-    let mut base_line = 1usize;
-    for hunk in patch.hunks() {
-        // Advance past the unchanged base lines preceding this hunk.
-        let skipped = hunk.base_start + 1 - base_line;
-        new_line += skipped;
-        base_line = hunk.base_start + 1;
-
-        println!(
-            "@@ -{},{} +{},{} @@",
-            hunk.base_start + 1,
-            hunk.remove.len(),
-            new_line,
-            hunk.insert.len()
-        );
-        for line in &hunk.remove {
-            println!("-{line}");
-        }
-        for line in &hunk.insert {
-            println!("+{line}");
-        }
-
-        base_line += hunk.remove.len();
-        new_line += hunk.insert.len();
-    }
-    Ok(())
 }
 
 fn cmd_merge(base: PathBuf, left: PathBuf, right: PathBuf) -> anyhow::Result<i32> {

@@ -26,7 +26,7 @@ outcomes go to **stderr**.
 | Command | What it does |
 |---|---|
 | `omo init [path]` | Create a repository (a `.omoplata/` control dir). |
-| `omo status [path]` | Report whether a directory is an initialized repo. |
+| `omo status [path] [--workspace WS] [--queue Q]` | List what each workspace added (`A`), modified (`M`) or deleted (`D`) against its landing base, snapshotted or not. Takes the repo positionally, not as `--repo`. Records nothing in the op log. |
 | `omo hash [--repo DIR] <path>` | Store a file as a blob, print its `sha256:` id (`-` = stdin). |
 | `omo cat [--repo DIR] <id>` | Print a stored object: blob bytes or a tree listing. Ids need the `sha256:` prefix. |
 
@@ -37,6 +37,7 @@ outcomes go to **stderr**.
 | `omo workspace add <name> <dir> [--repo DIR]` | Register a working directory + mint its change `ws/<name>`. Creates the dir if absent. |
 | `omo workspace list [--repo DIR]` | List workspaces: `name  <dir>  change=<id>  tip=<commit>`. |
 | `omo workspace remove <name> [--repo DIR]` | Unregister a workspace (op-log history is kept). |
+| `omo diff [--workspace WS] [--queue Q] [--repo DIR]` | Line diffs of the same changes `omo status` lists. |
 | `omo stack [--workspace WS] [--repo DIR]` | **Auto-snapshots** a dirty working copy into a tree commit (P4) and shows the workspace's change. A workspace holds one change, so the stack always has one entry. Files a `.gitignore` in the workspace excludes are left out unless the change already tracks them, and `omo switch` leaves them on disk. |
 | `omo switch <target> [--workspace WS] [--force] [--repo DIR]` | Repoint a workspace at another change — a teammate's workspace (`ws/<name>` or bare `<name>`), a change id, a landed change, or a fetched remote change (`<remote>/<change>`) — and materialize its live tip into the working dir. Reads shared refs, so it also pulls in whatever landed since; refuses to clobber uncommitted edits unless `--force`. |
 | `omo remote add <name> <target> [--token T] [--repo DIR]` | Register another omoplata repo as a named remote (ADR-0010): a filesystem path (local-path transport) or an `http://host:port` URL of an `omo serve` daemon. `--token` supplies the bearer token for an authenticated daemon (else the client falls back to `OMO_TOKEN`). `omo remote list` / `omo remote remove <name>` manage them. |
@@ -57,7 +58,7 @@ many agents can drive one repo safely.
 |---|---|
 | `omo submit <id> --title <t> <change...> [--author A] [--pending] [--repo DIR]` | Create a submission over change IDs. Auto-approves unless `--pending`. |
 | `omo approve <id> [--by NAME] [--repo DIR]` | Record NAME's approval. Approvals accumulate, one per distinct reviewer; approving twice counts once (ADR-0015). |
-| `omo land <id>... [--queue NAME] [--json] [--repo DIR]` | Land one or more submissions through a queue (default `trunk`), transitioning `Draft → Public`. Multiple ids = a **Tier-0 batch**. Exits 0 even when the queue now carries values; `--json` reports `.reconciled.carried`. |
+| `omo land <id>... [--queue NAME] [--json] [--repo DIR]` | Land one or more submissions through a queue (default `trunk`), transitioning `Draft → Public`. Multiple ids = a **Tier-0 batch**. Exits 0 even when the queue now carries values; `--json` reports `.reconciled.carried` and `.reconciled.deleted_files`. |
 | `omo backport <id> --to <queue> [--repo DIR]` | Land an already-landed submission into a second queue, carrying approval forward under an *identity* certificate (content unchanged) or a *commutation* certificate (moved, but every changed definition matches the source queue's landed history); an invented, unreviewed definition refuses pending re-review. |
 | `omo queue add <name> [--validate CMD] [--allow-carried] [--no-approval] [--min-approvals N] [--reviewer NAME]... [--exclude-author] [--description D] [--repo DIR]` | Register a landing queue with its policy. Registered queues default strict (approval required, carried conflicts refused). `--min-approvals N` needs N distinct reviewers, `--reviewer` names someone who must approve, `--exclude-author` stops self-approval from counting (ADR-0015). |
 | `omo queue list [--repo DIR]` | List queues (including implicit `trunk`) with their policies. |

@@ -316,6 +316,48 @@ fn workspace_from_trunk_lands_and_bridges_back_to_git() {
     assert_eq!(git(&clone, &["rev-parse", "omo/trunk^"]), git_side);
 }
 
+/// A deletion and a rename in a workspace reach git as such (ADR-0034).
+#[test]
+fn a_landed_deletion_reaches_git() {
+    if !git_available() {
+        eprintln!("note: `git` not on PATH; skipping git round-trip test");
+        return;
+    }
+    let (work, clone, store) = fixture();
+    let ws = work.path().join("ws");
+    omo()
+        .args(["git", "import"])
+        .arg(&clone)
+        .arg("--repo")
+        .arg(&store)
+        .assert()
+        .success();
+    omo()
+        .args(["workspace", "add", "w1"])
+        .arg(&ws)
+        .args(["--from", "trunk", "--repo"])
+        .arg(&store)
+        .assert()
+        .success();
+    std::fs::remove_file(ws.join("run.sh")).unwrap();
+    std::fs::rename(ws.join("lib/b.rs"), ws.join("lib/c.rs")).unwrap();
+    land(&store, "s1", "Drop files", "ws/w1");
+    omo()
+        .args(["git", "bridge"])
+        .arg(&clone)
+        .arg("--repo")
+        .arg(&store)
+        .assert()
+        .success();
+    assert_eq!(
+        git(
+            &clone,
+            &["diff", "--name-status", "-M", "HEAD", "omo/trunk"]
+        ),
+        "R100\tlib/b.rs\tlib/c.rs\nD\trun.sh"
+    );
+}
+
 #[test]
 fn bridge_refuses_to_clobber_git_state() {
     if !git_available() {

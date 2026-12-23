@@ -44,6 +44,7 @@
 //! executable unit tests. No `unwrap`/`expect`/`panic` appears in non-test code.
 
 mod autorebase;
+mod changes;
 mod error;
 mod file_kind;
 mod gc;
@@ -64,6 +65,9 @@ mod tree_files;
 mod workspace;
 
 pub use autorebase::{ChangeHistory, RebaseEngine, RebaseOutcome, RebaseRecord, StackItem};
+pub use changes::{
+    diff_trees, tree_paths, workspace_changes, FileChange, FileVersion, WorkspaceChanges,
+};
 pub use error::WorkError;
 pub use gc::{collect_garbage, mark, roots, scan_ids, GcReport};
 pub use keyring::{AttestedReviewers, ReviewerKeyring};
@@ -76,7 +80,9 @@ pub use landing::{
     is_landed_at_tip, queued_tips, EntryOutcome, EntrySeq, LandingQueue, PendingEntry,
     ProcessedEntry, HISTORY_LIMIT,
 };
-pub use oplog::{safe_horizon, AuthoredBase, Checkpoint, ExpireStats, OpKind, OpLog, Operation};
+pub use oplog::{
+    safe_horizon, AuthoredBase, ChangeStart, Checkpoint, ExpireStats, OpKind, OpLog, Operation,
+};
 pub use prior_conflicts::PriorConflicts;
 pub use provenance::{
     load_provenance, provenance_dir, save_provenance, value_key, ConflictProvenance, LegacyValues,
@@ -87,7 +93,7 @@ pub use queue::{
     ApprovalShortfall, BatchGates, LandResult, QueueGates, QueuePolicy, QueueRegistry,
     WHOLE_FILE_SUPPORT,
 };
-pub use relanding::{change_base, trivial_merge, ChangeBase};
+pub use relanding::{change_origin, deleted_paths, trivial_merge, ChangeBase, ChangeOrigin};
 pub use remote::{copy_closure, Remote, RemoteRegistry};
 pub use revset::{eval, parse, query, MapContext, RevExpr, RevsetContext};
 pub use stack::Stack;
