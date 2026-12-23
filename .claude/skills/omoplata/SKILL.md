@@ -187,6 +187,12 @@ landing. Conflicts are stored as values (ADR-0032): marker text in a test or a
 document is never a conflict, and a file with a half-removed marker block is
 refused by `submit` and `land`.
 
+A file you delete or rename in a workspace is deleted on landing (ADR-0034), if the
+workspace had it when it started or last landed. In a workspace added without
+`--from`, trunk files you never had stay. If one side deleted a file the other
+changed, the landing is refused with `modify/delete`. `omo push` does not carry
+deletions; it warns with their names.
+
 `omo rebase` / `omo autorebase` replay a change onto an advancing base and carry
 conflicts forward as values instead of blocking.
 

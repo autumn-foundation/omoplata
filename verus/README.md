@@ -444,3 +444,21 @@ is a map from path to content, compared with the change's landing base.
 Reporting every missing base file as deleted makes Y4 fail. Empty directories are not modelled. The
 shipping code (`crates/omoplata-work/src/changes.rs`) is guarded by its property tests, which check
 Y1, Y2 and Y4 on generated trees, and by `crates/omoplata-cli/tests/status_diff.rs`.
+
+`omoplata_deletion_model.rs` — verified as **`14 verified, 0 errors`**, with no `assume` / `admit` /
+`external_body`. It models how a landing tells a deleted file from one the change never had
+(ADR-0034), one path at a time, and what the op log knows after any sequence of checkouts, snapshots,
+landings and pushes.
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **F1** a deleted file leaves the head when nobody else changed it | `f1_a_deletion_lands` | fully proven |
+| **F2** a file the working copy never held stays as the head has it | `f2_a_file_never_held_stays` | fully proven |
+| **F3** a file one side deleted and the other changed is refused, both ways, and only that is | `f3_*` | fully proven |
+| **F4** re-landing the change, or landing a stale copy, does not bring the file back | `f4_*` | fully proven |
+| **F5** only a file that was in the current working copy can be deleted, over every history | `f5_*` | fully proven |
+| **F6** `omo status` lists exactly what a landing deletes, finds already gone, or refuses | `f6_status_lists_what_landing_deletes` | fully proven |
+
+The merge driver is opaque. The shipping code (`crates/omoplata-work/src/relanding.rs`,
+`crates/omoplata-work/src/oplog.rs`, `reconcile_core` in `crates/omoplata-cli/src/lib.rs`) is guarded by
+unit and property tests and by `crates/omoplata-cli/tests/deletions.rs`.
