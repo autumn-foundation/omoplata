@@ -159,7 +159,10 @@ fn trunk_files_the_workspace_never_held_are_not_deletions() {
     for _ in 0..2 {
         let out = status(dir.path(), &args);
         assert_eq!(changed(&out), ["A mine.txt"], "{out}");
-        assert!(out.contains("3 file(s) on trunk were never"), "{out}");
+        assert!(
+            out.contains("3 file(s) on trunk are not known to have been in this workspace"),
+            "{out}"
+        );
         assert!(!omo(dir.path(), &["diff", "--workspace", "empty"]).contains("old.txt"));
         // The same holds once the change has a snapshot.
         omo(dir.path(), &["stack", "--workspace", "empty"]);
@@ -391,11 +394,16 @@ fn a_recorded_deletion_survives_op_log_expiry() {
     }
 
     // A checkpoint from before first snapshots were kept cannot say what the
-    // workspace held, so the missing file is still listed.
+    // workspace held. Landing then keeps the missing file, and status says so.
     let log = dir.path().join(".omoplata/oplog.jsonl");
     let text = std::fs::read_to_string(&log).unwrap();
     let mut line: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
     line["checkpoint"].as_object_mut().unwrap().remove("first");
     std::fs::write(&log, format!("{line}\n")).unwrap();
-    assert_eq!(changed(&status(dir.path(), &[])), ["D old.txt"]);
+    let out = status(dir.path(), &[]);
+    assert_eq!(changed(&out), Vec::<&str>::new());
+    assert!(out.contains("1 file(s) on trunk are not known"), "{out}");
+    land(dir.path(), "ws/dev", "s1");
+    let again = add_workspace(dir.path(), "again", &["--from", "trunk"]);
+    assert!(again.join("old.txt").exists());
 }

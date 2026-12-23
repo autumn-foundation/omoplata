@@ -65,7 +65,9 @@ mod tree_files;
 mod workspace;
 
 pub use autorebase::{ChangeHistory, RebaseEngine, RebaseOutcome, RebaseRecord, StackItem};
-pub use changes::{diff_trees, workspace_changes, FileChange, FileVersion, WorkspaceChanges};
+pub use changes::{
+    diff_trees, tree_paths, workspace_changes, FileChange, FileVersion, WorkspaceChanges,
+};
 pub use error::WorkError;
 pub use gc::{collect_garbage, mark, roots, scan_ids, GcReport};
 pub use keyring::{AttestedReviewers, ReviewerKeyring};
@@ -79,7 +81,7 @@ pub use landing::{
     ProcessedEntry, HISTORY_LIMIT,
 };
 pub use oplog::{
-    safe_horizon, AuthoredBase, Checkpoint, ExpireStats, FirstSnapshot, OpKind, OpLog, Operation,
+    safe_horizon, AuthoredBase, ChangeStart, Checkpoint, ExpireStats, OpKind, OpLog, Operation,
 };
 pub use prior_conflicts::PriorConflicts;
 pub use provenance::{
@@ -91,7 +93,7 @@ pub use queue::{
     ApprovalShortfall, BatchGates, LandResult, QueueGates, QueuePolicy, QueueRegistry,
     WHOLE_FILE_SUPPORT,
 };
-pub use relanding::{change_base, trivial_merge, ChangeBase};
+pub use relanding::{change_origin, deleted_paths, trivial_merge, ChangeBase, ChangeOrigin};
 pub use remote::{copy_closure, Remote, RemoteRegistry};
 pub use revset::{eval, parse, query, MapContext, RevExpr, RevsetContext};
 pub use stack::{absorb, Stack};

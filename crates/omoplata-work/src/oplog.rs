@@ -45,7 +45,7 @@
 //! `// PROOF OBLIGATION (I7): …` at the relevant sites. Verus is not available
 //! in this environment, so each obligation is backed by an executable unit test.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use omoplata_identity::{ChangeId, CommitId, Phase};
@@ -53,6 +53,7 @@ use omoplata_store::Repository;
 use serde::{Deserialize, Serialize};
 
 use crate::error::WorkError;
+use crate::landed_ref::PUBLIC_PREFIX;
 
 /// The kind of a repository mutation recorded in the [`OpLog`].
 ///
@@ -153,6 +154,11 @@ pub enum OpKind {
         from: Option<CommitId>,
         /// The tip after the switch (the checkout target).
         to: CommitId,
+        /// Whether the workspace carries on with the change in a directory that
+        /// already held `to`, instead of starting it over from a checkout. The
+        /// change then keeps the base it diffs from (ADR-0034).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resumed: bool,
     },
     /// Resolve one carried conflict value (§5.4) into a new commit (issue #33,
     /// ADR-0011).
@@ -241,6 +247,7 @@ impl OpKind {
                 change,
                 from,
                 to,
+                ..
             } => {
                 let from = from
                     .as_ref()
@@ -326,11 +333,70 @@ pub struct Checkpoint {
     /// view does not keep every old snapshot alive.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub views: BTreeMap<u64, BTreeMap<String, CommitId>>,
-    /// The tree each change in `authored` first recorded, for those that still
-    /// had a ref at the horizon (ADR-0033). Missing in checkpoints written
-    /// before it was kept.
+    /// The tree each change in `authored` is known to have started from
+    /// ([`ChangeStart::held`]), for those that still had a ref at the horizon
+    /// (ADR-0033, ADR-0034). Missing in checkpoints written before it was kept.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub first: BTreeMap<String, CommitId>,
+    /// The rest of what is known about those starts (ADR-0034), where there is
+    /// anything to say.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub starts: BTreeMap<String, ChangeStart>,
+}
+
+/// How a change's current content came to be (ADR-0034): what landing needs to
+/// tell a deleted file from one the change never had.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeStart {
+    /// Whether a workspace checked the change out anew ([`OpKind::Switch`])
+    /// rather than the change beginning with its first snapshot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restarted: bool,
+    /// The tree the working copy is known to have started from. `None` when
+    /// the content was last set from outside, by a push say, so nothing is
+    /// known about what its author had on disk. A checkpoint keeps it in
+    /// [`Checkpoint::first`].
+    #[serde(skip)]
+    pub held: Option<CommitId>,
+    /// The change's landings made from this same working copy, by landed ref.
+    /// One that is missing here landed content of another checkout or a push.
+    /// All of them count, because undoing one makes an earlier one live again; a
+    /// checkpoint keeps only those live at its horizon, which no undo crosses.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub landings: BTreeMap<String, BTreeSet<CommitId>>,
+    /// The change's other landings since it was last started over. It diffs from
+    /// them too, but its working copy may never have held all of them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub earlier: BTreeMap<String, BTreeSet<CommitId>>,
+}
+
+impl ChangeStart {
+    /// The working copy is not, or not known to be, the one that made the
+    /// landings so far. The change still diffs from them.
+    fn leave_working_copy(&mut self, held: Option<CommitId>) {
+        self.held = held;
+        for (name, tips) in std::mem::take(&mut self.landings) {
+            self.earlier.entry(name).or_default().extend(tips);
+        }
+    }
+
+    /// Whether the change diffs from `tip` once that is its landing at
+    /// `landed_ref`: it does unless the change was started over since.
+    #[must_use]
+    pub fn builds_on(&self, landed_ref: &str, tip: &CommitId) -> bool {
+        let earlier = self.earlier.get(landed_ref);
+        !self.restarted
+            || self.has_landed(landed_ref, tip)
+            || earlier.is_some_and(|tips| tips.contains(tip))
+    }
+
+    /// Whether this working copy landed `tip` at `landed_ref`.
+    #[must_use]
+    pub fn has_landed(&self, landed_ref: &str, tip: &CommitId) -> bool {
+        self.landings
+            .get(landed_ref)
+            .is_some_and(|tips| tips.contains(tip))
+    }
 }
 
 /// The first line of an expired log's file: `{"checkpoint": {...}}`.
@@ -349,17 +415,6 @@ pub enum AuthoredBase {
     Unrecorded,
     /// The change's first snapshot was folded into a checkpoint that kept no
     /// view of that time.
-    Expired,
-}
-
-/// The tree a change first recorded: what [`OpLog::first_snapshot`] returns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FirstSnapshot<'a> {
-    /// The tree of the change's first snapshot.
-    At(&'a CommitId),
-    /// The change has no snapshot in the log.
-    Unrecorded,
-    /// The first snapshot was folded into a checkpoint that did not keep it.
     Expired,
 }
 
@@ -600,58 +655,55 @@ impl OpLog {
     }
 
     /// The landed state a change was authored against: the `public/…` and
-    /// `reconciled/…` refs as of its first snapshot (`Commit` or `Resolve`),
-    /// which landing uses as the change's three-way base (ADR-0010,
-    /// ADR-0023). A checkpoint keeps this for every change that still had a
-    /// ref at its horizon.
+    /// `reconciled/…` refs as of its start, which is its first snapshot
+    /// (`Commit` or `Resolve`) or the last time a workspace checked it out
+    /// anew (`Switch`). Landing uses it as the change's three-way base
+    /// (ADR-0010, ADR-0023). A checkpoint keeps this for every change that
+    /// still had a ref at its horizon.
     #[must_use]
     pub fn authored_refs(&self, change: &str) -> AuthoredBase {
-        if let Some(c) = &self.checkpoint {
-            if let Some(seq) = c.authored.get(change) {
-                return c
-                    .views
-                    .get(seq)
-                    .map_or(AuthoredBase::Expired, |v| AuthoredBase::At(v.clone()));
-            }
+        let Some((seq, _)) = self.start_of(change) else {
+            return AuthoredBase::Unrecorded;
+        };
+        if let Some(c) = self.checkpoint.as_ref().filter(|c| seq < c.next) {
+            return c
+                .views
+                .get(&seq)
+                .map_or(AuthoredBase::Expired, |v| AuthoredBase::At(v.clone()));
         }
-        let first = self.ops.iter().find_map(|op| match &op.kind {
-            OpKind::Commit { change: c, .. } | OpKind::Resolve { change: c, .. }
-                if c.as_str() == change =>
-            {
-                Some(op.seq)
-            }
-            _ => None,
-        });
-        match first.and_then(|seq| self.refs_at(seq)) {
-            Some(refs) => AuthoredBase::At(landed_view(refs)),
-            None => AuthoredBase::Unrecorded,
-        }
+        self.refs_at(seq).map_or(AuthoredBase::Expired, |refs| {
+            AuthoredBase::At(landed_view(refs))
+        })
     }
 
-    /// The tree of `change`'s first snapshot (`Commit` or `Resolve`), the one
-    /// [`authored_refs`](Self::authored_refs) takes its time from.
+    /// When `change` started and from what, or `None` if it was only ever set
+    /// directly by a ref.
+    ///
+    /// Undone operations count: undoing one moves refs, not the working copy.
     #[must_use]
-    pub fn first_snapshot(&self, change: &str) -> FirstSnapshot<'_> {
-        if let Some(c) = &self.checkpoint {
-            if c.authored.contains_key(change) {
-                return c
-                    .first
-                    .get(change)
-                    .map_or(FirstSnapshot::Expired, FirstSnapshot::At);
-            }
+    pub fn start_of(&self, change: &str) -> Option<(u64, ChangeStart)> {
+        let mut starts = self.checkpointed_starts();
+        for op in &self.ops {
+            record_start(&mut starts, op);
         }
-        self.ops
+        starts.remove(change)
+    }
+
+    /// The starts of the changes whose first snapshot was folded away.
+    fn checkpointed_starts(&self) -> BTreeMap<String, (u64, ChangeStart)> {
+        let Some(c) = &self.checkpoint else {
+            return BTreeMap::new();
+        };
+        c.authored
             .iter()
-            .find_map(|op| match &op.kind {
-                OpKind::Commit {
-                    change: c, tree, ..
-                }
-                | OpKind::Resolve {
-                    change: c, tree, ..
-                } if c.as_str() == change => Some(tree),
-                _ => None,
+            .map(|(change, seq)| {
+                let start = ChangeStart {
+                    held: c.first.get(change).cloned(),
+                    ..c.starts.get(change).cloned().unwrap_or_default()
+                };
+                (change.clone(), (*seq, start))
             })
-            .map_or(FirstSnapshot::Unrecorded, FirstSnapshot::At)
+            .collect()
     }
 
     /// Fold every operation below transaction time `before` into the log's
@@ -683,27 +735,35 @@ impl OpLog {
         // seq, so a later snapshot is never mistaken for its first. Only
         // changes with a ref at the horizon keep the view itself; any other
         // reads as `Expired` if a kept operation brings it back.
-        let mut authored: BTreeMap<String, u64> = self
-            .checkpoint
-            .as_ref()
-            .map(|c| c.authored.clone())
-            .unwrap_or_default();
-        let mut first = self
-            .checkpoint
-            .as_ref()
-            .map(|c| c.first.clone())
-            .unwrap_or_default();
+        let mut starts = self.checkpointed_starts();
         for op in self.ops.iter().take_while(|op| op.seq < to) {
-            if let OpKind::Commit { change, tree, .. } | OpKind::Resolve { change, tree, .. } =
-                &op.kind
-            {
-                authored.entry(change.to_string()).or_insert_with(|| {
-                    first.insert(change.to_string(), tree.clone());
-                    op.seq
+            record_start(&mut starts, op);
+        }
+        let authored: BTreeMap<String, u64> = starts
+            .iter()
+            .map(|(change, (seq, _))| (change.clone(), *seq))
+            .collect();
+        // Only a change that can still land needs its starting tree, which the
+        // checkpoint would otherwise keep alive for nothing.
+        let mut first = BTreeMap::new();
+        let mut kept_starts = BTreeMap::new();
+        for (change, (_, mut start)) in starts {
+            if !refs.contains_key(&change) {
+                continue;
+            }
+            if let Some(held) = start.held.take() {
+                first.insert(change.clone(), held);
+            }
+            for landings in [&mut start.landings, &mut start.earlier] {
+                landings.retain(|name, tips| {
+                    tips.retain(|tip| refs.get(name) == Some(tip));
+                    !tips.is_empty()
                 });
             }
+            if start != ChangeStart::default() {
+                kept_starts.insert(change, start);
+            }
         }
-        first.retain(|change, _| refs.contains_key(change));
         let mut views = BTreeMap::new();
         for (change, seq) in &authored {
             if !refs.contains_key(change) || views.contains_key(seq) {
@@ -729,6 +789,7 @@ impl OpLog {
             authored,
             views,
             first,
+            starts: kept_starts,
         });
         ExpireStats {
             from,
@@ -883,12 +944,70 @@ impl OpLog {
     }
 }
 
+/// Update `starts` with what `op` says about the change whose ref it moves.
+fn record_start(starts: &mut BTreeMap<String, (u64, ChangeStart)>, op: &Operation) {
+    match &op.kind {
+        OpKind::Switch {
+            change,
+            to,
+            resumed: true,
+            ..
+        } => {
+            let (_, start) = starts
+                .entry(change.to_string())
+                .or_insert_with(|| (op.seq, ChangeStart::default()));
+            start.leave_working_copy(Some(to.clone()));
+        }
+        OpKind::Switch { change, to, .. } => {
+            let start = ChangeStart {
+                restarted: true,
+                held: Some(to.clone()),
+                ..ChangeStart::default()
+            };
+            starts.insert(change.to_string(), (op.seq, start));
+        }
+        OpKind::Commit { change, tree, .. } | OpKind::Resolve { change, tree, .. } => {
+            let (_, start) = starts
+                .entry(change.to_string())
+                .or_insert_with(|| (op.seq, ChangeStart::default()));
+            start.held.get_or_insert_with(|| tree.clone());
+        }
+        OpKind::SetRef { name, new, .. } => match name.strip_prefix(PUBLIC_PREFIX) {
+            Some(landed) => {
+                // `<queue>/<change>`, or the old `<change>`.
+                let of_queue = landed.split_once('/').map(|(_, change)| change);
+                for change in of_queue.into_iter().chain([landed]) {
+                    if let (Some((_, start)), Some(tip)) = (starts.get_mut(change), new) {
+                        let landings = if start.held.is_some() {
+                            &mut start.landings
+                        } else {
+                            &mut start.earlier
+                        };
+                        landings
+                            .entry(name.clone())
+                            .or_default()
+                            .insert(tip.clone());
+                    }
+                }
+            }
+            None => forget_held(starts, name),
+        },
+        OpKind::Rebase { change, .. } => forget_held(starts, change.as_str()),
+        OpKind::SetPhase { .. } | OpKind::Undo { .. } => {}
+    }
+}
+
+/// `change` got content that did not come from its working copy.
+fn forget_held(starts: &mut BTreeMap<String, (u64, ChangeStart)>, change: &str) {
+    if let Some((_, start)) = starts.get_mut(change) {
+        start.leave_working_copy(None);
+    }
+}
+
 /// The part of a ref map an authoring base needs: the landed (`public/…`)
 /// and merged-trunk (`reconciled/…`) refs.
 fn landed_view(mut refs: BTreeMap<String, CommitId>) -> BTreeMap<String, CommitId> {
-    refs.retain(|name, _| {
-        name.starts_with(crate::landed_ref::PUBLIC_PREFIX) || name.starts_with("reconciled/")
-    });
+    refs.retain(|name, _| name.starts_with(PUBLIC_PREFIX) || name.starts_with("reconciled/"));
     refs
 }
 
@@ -1324,12 +1443,10 @@ mod tests {
             other => panic!("{other:?}"),
         };
         log.expire(5, u64::MAX);
-        let first = commit("a1");
-        assert_eq!(log.first_snapshot("ws/a"), FirstSnapshot::At(&first));
-        assert_eq!(log.first_snapshot("ws/gone"), FirstSnapshot::Expired);
-        assert_eq!(log.first_snapshot("ws/never"), FirstSnapshot::Unrecorded);
         let cp = log.checkpoint().unwrap();
         assert_eq!(cp.authored.get("ws/a"), Some(&1));
+        assert_eq!(cp.first.get("ws/a"), Some(&commit("a1")));
+        assert_eq!(cp.first.get("ws/gone"), None);
         // A change with no ref at the horizon keeps its first seq but no view:
         // if it came back, its base would read as expired, not as a later
         // snapshot.

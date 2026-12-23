@@ -8,8 +8,8 @@ use anyhow::Context;
 use omoplata_algebra::{diff, Doc, Patch};
 use omoplata_store::{EntryKind, Object, ObjectId, Repository};
 use omoplata_work::{
-    workspace_changes, AuthoredBase, ChangeBase, FileChange, FileVersion, FirstSnapshot, OpLog,
-    QueueRegistry, Workspace, WorkspaceChanges, WorkspaceRegistry,
+    workspace_changes, AuthoredBase, ChangeBase, FileChange, FileVersion, OpLog, QueueRegistry,
+    Workspace, WorkspaceChanges, WorkspaceRegistry,
 };
 
 use crate::{
@@ -28,8 +28,9 @@ struct Bases<'a> {
 struct Base {
     /// `None` is the empty tree: nothing had landed.
     tree: Option<ObjectId>,
-    /// Trees the workspace had on disk, besides its tip.
-    held: Vec<ObjectId>,
+    /// A tree the workspace had on disk: a base file in it that is gone now was
+    /// deleted.
+    held: Option<ObjectId>,
     /// Where the base comes from, for the status header.
     label: String,
 }
@@ -51,13 +52,17 @@ impl<'a> Bases<'a> {
         let refs = self.log.refs_now();
         let queue = self.queue;
         let is_registered = |q: &str| self.queues.get(q).is_some();
-        if let ChangeBase::PriorLanding(landed) =
-            omoplata_work::change_base(&refs, queue, &ws.change, is_registered)
-        {
+        let origin =
+            omoplata_work::change_origin(&self.log, &refs, queue, &ws.change, is_registered);
+        let held = origin
+            .held
+            .map(|tree| parse_id(tree.as_str()))
+            .transpose()?;
+        if let ChangeBase::PriorLanding(landed) = origin.base {
             let landed = parse_id(landed.as_str())?;
             return Ok(Base {
-                tree: Some(landed.clone()),
-                held: vec![landed],
+                tree: Some(landed),
+                held,
                 label: format!("this change's last landing on {queue}"),
             });
         }
@@ -68,20 +73,17 @@ impl<'a> Bases<'a> {
             ),
             // Nothing recorded yet: landing would start the change from here.
             AuthoredBase::Unrecorded => (self.head(&refs)?, format!("{queue} now")),
-            AuthoredBase::Expired => (
-                refs.get(ws.change.as_str())
-                    .map(|tip| parse_id(tip.as_str()))
-                    .transpose()?,
-                "this change's last snapshot (its starting point expired from the op log)"
-                    .to_owned(),
-            ),
-        };
-        let held = match self.log.first_snapshot(ws.change.as_str()) {
-            FirstSnapshot::At(first) => vec![parse_id(first.as_str())?],
-            FirstSnapshot::Unrecorded => Vec::new(),
-            // Which files the workspace held is lost. Listing one too many as
-            // deleted is better than hiding a real deletion.
-            FirstSnapshot::Expired => tree.iter().cloned().collect(),
+            AuthoredBase::Expired => {
+                let tip = refs.get(ws.change.as_str());
+                let tip = tip.map(|tip| parse_id(tip.as_str())).transpose()?;
+                return Ok(Base {
+                    tree: tip.clone(),
+                    held: tip,
+                    label: "this change's last snapshot (its starting point expired from the op \
+                            log)"
+                        .to_owned(),
+                });
+            }
         };
         Ok(Base { tree, held, label })
     }
@@ -109,7 +111,7 @@ impl<'a> Bases<'a> {
             &ws.working_dir,
             refs.get(ws.change.as_str()),
             base.tree.as_ref(),
-            &base.held,
+            base.held.as_ref(),
         )
         .with_context(|| format!("reading workspace {}", ws.name))
     }
@@ -213,7 +215,7 @@ fn write_status(
     if !found.never_held.is_empty() {
         writeln!(
             out,
-            "{} file(s) on {queue} were never in this workspace, so they are not shown as deleted.",
+            "{} file(s) on {queue} are not known to have been in this workspace, so landing keeps them.",
             found.never_held.len()
         )?;
     }

@@ -43,9 +43,9 @@ pub struct FileChange {
 pub struct WorkspaceChanges {
     /// Every changed path, in path order.
     pub changes: Vec<FileChange>,
-    /// Paths of the base that neither the working copy nor any of the change's
-    /// `held` trees has: the workspace never checked them out, so their
-    /// absence is not a deletion.
+    /// Paths of the base that neither the working copy nor the change's `held`
+    /// tree has: the workspace never checked them out, so their absence is not
+    /// a deletion.
     pub never_held: Vec<String>,
     /// Whether the working copy differs from the change's tip, so that the next
     /// snapshot would record something.
@@ -54,10 +54,10 @@ pub struct WorkspaceChanges {
 
 /// Compare the working copy in `dir` with `base`.
 ///
-/// `tip` is the change's last snapshot. `held` are further trees the workspace
-/// is known to have had on disk (its first snapshot, its landed tip); a base
-/// path missing from the working copy counts as deleted only if `tip` or one of
-/// them has it.
+/// `tip` is the change's last snapshot. `held` is the tree the workspace is
+/// known to have had on disk ([`crate::ChangeOrigin::held`]); a base path missing
+/// from the working copy counts as deleted only if that tree has it, which is
+/// also when landing deletes it (ADR-0034).
 ///
 /// The working copy's objects are written to the store, as a snapshot would;
 /// the op log is not touched.
@@ -71,7 +71,7 @@ pub fn workspace_changes(
     dir: &Path,
     tip: Option<&CommitId>,
     base: Option<&ObjectId>,
-    held: &[ObjectId],
+    held: Option<&ObjectId>,
 ) -> Result<WorkspaceChanges, WorkError> {
     let working = snapshot_workspace(repo, dir, tip)?;
     let tip: Option<ObjectId> = tip.and_then(|t| t.as_str().parse().ok());
@@ -83,14 +83,7 @@ pub fn workspace_changes(
     let mut changes = diff_trees(repo, base, Some(&working))?;
     let mut never_held = Vec::new();
     if changes.iter().any(|c| c.new.is_none()) {
-        let mut known = BTreeSet::new();
-        for tree in held.iter().chain(&tip) {
-            known.extend(
-                diff_trees(repo, None, Some(tree))?
-                    .into_iter()
-                    .map(|c| c.path),
-            );
-        }
+        let known = tree_paths(repo, held)?;
         changes.retain(|c| {
             let keep = c.new.is_some() || known.contains(&c.path);
             if !keep {
@@ -133,6 +126,21 @@ pub fn diff_trees(
         out.sort_by(|a, b| a.path.cmp(&b.path));
     }
     Ok(out)
+}
+
+/// Every path in `tree`, as [`diff_trees`] names them.
+///
+/// # Errors
+///
+/// As [`diff_trees`].
+pub fn tree_paths(
+    repo: &Repository,
+    tree: Option<&ObjectId>,
+) -> Result<BTreeSet<String>, WorkError> {
+    Ok(diff_trees(repo, None, tree)?
+        .into_iter()
+        .map(|c| c.path)
+        .collect())
 }
 
 fn root_tree(repo: &Repository, id: Option<&ObjectId>) -> Result<Tree, WorkError> {
@@ -355,7 +363,7 @@ mod tests {
             let (b, h) = (tree_of(&repo, &base), tree_of(&repo, &held));
             let dir = tempfile::tempdir().unwrap();
             write_all(dir.path(), &working);
-            let got = workspace_changes(&repo, dir.path(), None, Some(&b), &[h]).unwrap();
+            let got = workspace_changes(&repo, dir.path(), None, Some(&b), Some(&h)).unwrap();
             let deleted: Vec<&String> =
                 got.changes.iter().filter(|c| c.new.is_none()).map(|c| &c.path).collect();
             let missing = || base.keys().filter(|p| !working.contains_key(*p));
