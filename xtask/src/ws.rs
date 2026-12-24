@@ -50,6 +50,15 @@ pub const fn host_omo_exe() -> &'static str {
     }
 }
 
+/// Build the debug `omo` and return the path of the binary.
+pub fn build_debug_omo() -> Result<PathBuf> {
+    sh::cargo()
+        .args(["build", "-p", "omoplata-cli", "--bin", "omo"])
+        .echo()
+        .run()?;
+    Ok(target_dir().join("debug").join(host_omo_exe()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -13,6 +13,7 @@ Run the same task locally that CI runs:
 - `cargo xtask fmt --fix` — format before committing.
 - `cargo xtask coverage` — line coverage (needs cargo-llvm-cov).
 - `cargo xtask validate` — P9 dynamic validation of `omo merge-file --validate`.
+- `cargo xtask dogfood` — import, edit, land and bridge this repo with `omo`.
 - `cargo xtask mergiraf --install` — Mergiraf certificate tests (pinned 0.18.0).
 - `cargo xtask verus all` — build Verus (~10 min first time) and check models.
 - `cargo xtask dist --target <triple>` — release build, smoke test, archive.
