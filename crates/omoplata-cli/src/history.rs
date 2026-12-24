@@ -411,19 +411,21 @@ fn binding_after(
             _ => None,
         })
     };
-    let gone = !refs.contains_key(ws.change.as_str());
     // A workspace that was switched since is only moved if it must be.
+    let follows = |at: &ChangeId, step: &ChangeId| at == step || !refs.contains_key(at.as_str());
+    let mut change = &ws.change;
+    // What came back is older than what went, so it is taken from there.
     if let (Some((from, _)), Some((_, to))) = (steps(false).next(), steps(false).next_back()) {
-        if *to == ws.change || gone {
-            return from.clone();
+        if follows(change, to) {
+            change = from;
         }
     }
     if let (Some((from, _)), Some((_, to))) = (steps(true).next(), steps(true).next_back()) {
-        if *from == ws.change || gone {
-            return to.clone();
+        if follows(change, from) {
+            change = to;
         }
     }
-    ws.change.clone()
+    change.clone()
 }
 
 /// Take the workspace `ws` along with an undo. `old_tip` is what its change was

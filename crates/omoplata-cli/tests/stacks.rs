@@ -285,6 +285,22 @@ fn undo_is_refused_when_unrecorded_edits_would_conflict() {
     assert!(fix.read("notes.txt").starts_with("unrecorded"));
 }
 
+/// Going back to an operation that was itself undone takes the later one away
+/// and brings the earlier one back. The workspace follows both.
+#[test]
+fn undo_to_an_undone_operation_moves_the_workspace_there() {
+    let fix = Fixture::new();
+    fix.w(&["new", "b"]);
+    let seq = fix.last_seq().to_string();
+    fix.ok(&["op", "undo"]);
+    fix.w(&["new", "c"]);
+    let out = fix.ok(&["op", "undo", "--to", &seq]);
+    assert!(out.contains("workspace w: c -> b"), "{out}");
+    assert_eq!(fix.current(), "b");
+    fix.ok(&["op", "undo"]);
+    assert_eq!(fix.current(), "c");
+}
+
 #[test]
 fn undo_to_an_unknown_operation_is_an_error() {
     let fix = Fixture::new();
