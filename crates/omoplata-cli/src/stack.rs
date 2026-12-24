@@ -385,9 +385,17 @@ pub(crate) fn floor(tx: &Tx<'_>, queue: &str, bottom: &StackEntry) -> anyhow::Re
     Ok(CommitId::new(build_tree(tx.repo, &files)?.to_string()))
 }
 
+/// Whether `change` has landed on any queue.
+pub(crate) fn has_landed(graph: &SavedGraph, queues: &QueueRegistry, change: &ChangeId) -> bool {
+    let registered = |q: &str| queues.get(q).is_some();
+    let node = graph.get(change);
+    node.is_some_and(|n| n.landings(change, registered).next().is_some())
+}
+
 /// Refuse to rewrite a change that landed: what it was is public now (P5).
-fn require_draft(graph: &SavedGraph, change: &ChangeId, verb: &str) -> anyhow::Result<()> {
-    if graph.get(change).is_some_and(|n| !n.landed.is_empty()) {
+fn require_draft(tx: &Tx<'_>, change: &ChangeId, verb: &str) -> anyhow::Result<()> {
+    let queues = QueueRegistry::load(QueueRegistry::path_in(tx.repo))?;
+    if has_landed(&tx.log.graph(), &queues, change) {
         anyhow::bail!(
             "cannot {verb} {change}: it has landed. Put further edits in it or in a new change \
              (`omo new`) instead (nothing was changed)"
@@ -487,9 +495,8 @@ pub(crate) fn cmd_reorder(
                 ready.entries.len()
             );
         };
-        let graph = tx.log.graph();
-        require_draft(&graph, &lower.change, "reorder")?;
-        require_draft(&graph, &upper.change, "reorder")?;
+        require_draft(tx, &lower.change, "reorder")?;
+        require_draft(tx, &upper.change, "reorder")?;
         let verb = StackVerb::Reorder {
             down: upper.change.clone(),
             up: lower.change.clone(),
@@ -531,9 +538,8 @@ pub(crate) fn cmd_fold(
         let into = into.with_context(|| {
             format!("{gone} is at the bottom of its stack; there is no change below to fold it into (nothing was changed)")
         })?;
-        let graph = tx.log.graph();
-        require_draft(&graph, &gone, "fold")?;
-        require_draft(&graph, &into, "fold into")?;
+        require_draft(tx, &gone, "fold")?;
+        require_draft(tx, &into, "fold into")?;
         let verb = StackVerb::Fold {
             change: gone.clone(),
             into: into.clone(),
@@ -567,7 +573,7 @@ pub(crate) fn cmd_split(
         let at = change.map_or(Ok(ready.at), |c| find(&ready.entries, c))?;
         let entry = &ready.entries[at];
         let kept = entry.change.clone();
-        require_draft(&tx.log.graph(), &kept, "split")?;
+        require_draft(tx, &kept, "split")?;
         let rest = new_change_id(tx, &ready.ws, name)?;
         let base = match &entry.base {
             Some(base) => base.clone(),
@@ -691,9 +697,9 @@ pub(crate) fn state_of(
     entry: &StackEntry,
 ) -> anyhow::Result<String> {
     let mut parts = Vec::new();
-    for (name, landed) in node.iter().flat_map(|n| &n.landed) {
-        let queue = omoplata_work::parse_landed_ref(name, |q| registry.get(q).is_some())
-            .map_or(name.as_str(), |l| l.queue);
+    let registered = |q: &str| registry.get(q).is_some();
+    let landings = node.map(|n| n.landings(&entry.change, registered));
+    for (queue, landed) in landings.into_iter().flatten() {
         let edited = landed.tip != entry.tip && landed.base == entry.base;
         let since = if edited { ", edited since" } else { "" };
         parts.push(format!("landed on {queue}{since}"));

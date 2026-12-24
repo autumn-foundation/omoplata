@@ -798,6 +798,39 @@ fn a_stack_survives_expiry() {
     assert_eq!(fix.trunk(), fix.files());
 }
 
+/// A checkpoint an older `omo` wrote has refs and no graph.
+#[test]
+fn a_checkpoint_without_a_graph_can_be_stacked_on() {
+    let fix = Fixture::new();
+    fix.ok(&["op", "expire", "--keep", "0"]);
+    let path = fix.root().join(".omoplata/oplog.jsonl");
+    let log = std::fs::read_to_string(&path).unwrap();
+    let mut line: serde_json::Value = serde_json::from_str(log.trim()).unwrap();
+    let checkpoint = line["checkpoint"].as_object_mut().unwrap();
+    assert!(checkpoint.remove("graph").is_some());
+    std::fs::write(&path, format!("{line}\n")).unwrap();
+
+    let log = fix.ok(&["log"]);
+    assert!(log.contains("@ ws/w  draft"), "{log}");
+    assert!(log.contains("@ ws/base  landed on trunk"), "{log}");
+    fix.w(&["new", "top"]);
+    assert_eq!(fix.stack(), "ws/w, top");
+}
+
+/// `public/trunk/x` is change `x` on trunk, not a landing of `trunk/x`.
+#[test]
+fn a_landing_belongs_to_one_change() {
+    let fix = Fixture::stacked();
+    fix.w(&["new", "x"]);
+    fix.w(&["new", "trunk/x"]);
+    fix.land("s", &["x"]);
+    let stack = fix.w(&["stack"]);
+    assert!(stack.contains("  trunk/x  draft"), "{stack}");
+    assert!(stack.contains("  x  landed on trunk"), "{stack}");
+    fix.w(&["new", "above"]);
+    fix.w(&["reorder", "4"]);
+}
+
 #[test]
 fn log_and_show_read_history() {
     let fix = Fixture::stacked();

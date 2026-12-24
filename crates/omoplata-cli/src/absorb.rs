@@ -20,11 +20,12 @@ use omoplata_drivers::merge_terms;
 use omoplata_identity::{extract_definitions, parses_cleanly, CommitId, DefinitionKind};
 use omoplata_store::{Object, ObjectId, Repository};
 use omoplata_work::{
-    build_tree, flatten_values, term_object, StackEntry, StackVerb, TreeFile, TreeFiles,
+    build_tree, flatten_values, term_object, QueueRegistry, StackEntry, StackVerb, TreeFile,
+    TreeFiles,
 };
 
 use crate::changes::{line_hunks, parse_id, text};
-use crate::stack::{find, finish, floor, ready, transact};
+use crate::stack::{find, finish, floor, has_landed, ready, transact};
 use crate::{exit, resolve};
 
 /// An edit and where it goes.
@@ -81,6 +82,7 @@ pub(crate) fn cmd_absorb(
         };
 
         let graph = tx.log.graph();
+        let queues = QueueRegistry::load(QueueRegistry::path_in(&repo))?;
         let mut trees = vec![load(&repo, &floor(tx, queue, &entries[0])?)?];
         for entry in &entries[..at] {
             trees.push(load(&repo, &entry.tip)?);
@@ -94,7 +96,7 @@ pub(crate) fn cmd_absorb(
                 .map(|(i, e)| {
                     if !named.is_empty() && !named.contains(&i) {
                         Err(format!("it belongs to {}, which was not named", e.change))
-                    } else if graph.get(&e.change).is_some_and(|n| !n.landed.is_empty()) {
+                    } else if has_landed(&graph, &queues, &e.change) {
                         Err(format!("it belongs to {}, which has landed", e.change))
                     } else {
                         Ok(())

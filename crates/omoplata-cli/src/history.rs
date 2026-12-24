@@ -205,8 +205,9 @@ fn write_change_log(
     if let Some(folded) = &node.folded_into {
         writeln!(out, "folded into: {} (#{})", folded.change, folded.seq)?;
     }
-    for (name, landed) in &node.landed {
-        writeln!(out, "landed: {name} at {}", landed.tip)?;
+    let registered = |q: &str| history.queues.get(q).is_some();
+    for (queue, landed) in node.landings(id, registered) {
+        writeln!(out, "landed on: {queue} at {}", landed.tip)?;
     }
     writeln!(out, "revisions:")?;
     for revision in node.revisions.iter().rev().take(limit) {

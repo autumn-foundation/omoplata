@@ -381,8 +381,8 @@ pub struct Checkpoint {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub starts: BTreeMap<String, ChangeStart>,
     /// The change graph as of the horizon (ADR-0035): each live change's parent
-    /// and current revision. Missing in checkpoints written before it was kept,
-    /// which had no stacks to lose.
+    /// and current revision. Checkpoints written before it was kept had no stacks
+    /// to lose; loading one makes the graph from its refs.
     #[serde(default, skip_serializing_if = "SavedGraph::is_empty")]
     pub graph: SavedGraph,
 }
@@ -1060,7 +1060,12 @@ impl OpLog {
             if n == 0 && line.trim_start().starts_with("{\"checkpoint\"") {
                 let head: CheckpointLine =
                     serde_json::from_str(line).map_err(|e| WorkError::Decode(e.to_string()))?;
-                checkpoint = Some(head.checkpoint);
+                let mut head = head.checkpoint;
+                if head.graph.is_empty() {
+                    let seq = head.next.saturating_sub(1);
+                    head.graph = SavedGraph::from_refs(&head.refs, seq);
+                }
+                checkpoint = Some(head);
                 continue;
             }
             let op: Operation =

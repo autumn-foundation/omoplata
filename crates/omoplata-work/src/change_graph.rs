@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use omoplata_identity::{ChangeId, CommitId};
 use serde::{Deserialize, Serialize};
 
-use crate::landed_ref::PUBLIC_PREFIX;
+use crate::landed_ref::{parse_landed_ref, PUBLIC_PREFIX};
 use crate::oplog::{OpKind, Operation};
 use crate::stack::{StackEntry, StackVerb, Version};
 
@@ -116,7 +116,10 @@ pub struct ChangeNode {
     pub source: Option<Version>,
     /// Its revisions, oldest first. A checkpoint keeps the newest.
     pub revisions: Vec<Revision>,
-    /// Its landings, by landed ref.
+    /// Its landings, by landed ref. `public/a/b` can be change `b` on queue `a`
+    /// or, from before ADR-0022, change `a/b` on trunk, and only the queue
+    /// registry can tell. Both changes have it here; read it with
+    /// [`landings`](Self::landings).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub landed: BTreeMap<String, LandedAs>,
     /// Set once the change was folded into another.
@@ -135,6 +138,19 @@ impl ChangeNode {
     #[must_use]
     pub fn base(&self) -> Option<&CommitId> {
         self.current()?.base.as_ref()
+    }
+
+    /// The landings that are really of `change`, this node's change, each with its
+    /// queue. `is_registered` says whether a queue has a name.
+    pub fn landings<'a>(
+        &'a self,
+        change: &'a ChangeId,
+        is_registered: impl Fn(&str) -> bool + 'a,
+    ) -> impl Iterator<Item = (&'a str, &'a LandedAs)> {
+        self.landed.iter().filter_map(move |(name, landed)| {
+            let parsed = parse_landed_ref(name, &is_registered)?;
+            (parsed.change == change.as_str()).then_some((parsed.queue, landed))
+        })
     }
 
     /// Append a revision, unless nothing changed. Seqs only grow (J1).
@@ -371,6 +387,20 @@ impl SavedGraph {
                 });
             }
         }
+    }
+
+    /// The graph of a checkpoint written before graphs were kept: every change in
+    /// `refs`, on its own, with one revision made by operation `seq`.
+    pub(crate) fn from_refs(refs: &BTreeMap<String, CommitId>, seq: u64) -> Self {
+        let mut graph = Self::default();
+        // Changes first: a landing is noted on a change that is there.
+        let is_landed = |name: &str| name.starts_with(PUBLIC_PREFIX);
+        for landed in [false, true] {
+            for (name, tip) in refs.iter().filter(|(name, _)| is_landed(name) == landed) {
+                graph.set_ref(seq, name, Some(tip));
+            }
+        }
+        graph
     }
 
     /// The graph a checkpoint keeps (ADR-0029): the changes that still have a
