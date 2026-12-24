@@ -66,6 +66,8 @@ struct Change {
     edit: (Tree, Tree),
     /// Its files now, on top of the changes below.
     tree: Tree,
+    /// Its files when it last landed.
+    landed: Option<Tree>,
 }
 
 /// An agent's workspace. Between steps it is on the top change of its stack.
@@ -73,6 +75,8 @@ struct Change {
 struct Agent {
     name: String,
     dir: PathBuf,
+    /// What `dir` must hold: what was checked out there, and the edits since.
+    files: Tree,
     /// The trunk the stack was started from.
     start: Tree,
     stack: Vec<Change>,
@@ -196,10 +200,7 @@ impl World {
             | Verb::Link
             | Verb::Exec
             | Verb::Newline
-            | Verb::Delete => {
-                let dir = self.state.agents[agent].dir.clone();
-                Self::edit(&dir, step.verb, step, 1)
-            }
+            | Verb::Delete => self.edit(agent, step.verb, step, 1),
             Verb::Ignored => {
                 let path = self.state.agents[agent].dir.join("build/out.log");
                 fs::write_with_parents(path, format!("{}\n", step.arg(1, VALUES)))?;
@@ -266,29 +267,30 @@ impl World {
 
     // --- steps -----------------------------------------------------------
 
-    /// Edit the file named by argument `first` of `step` in `dir`.
-    fn edit(dir: &Path, verb: Verb, step: &Step, first: usize) -> Outcome<Did> {
-        let mut tree = model::read(dir)?;
+    /// Edit the file named by argument `first` of `step` in the working copy.
+    fn edit(&mut self, agent: usize, verb: Verb, step: &Step, first: usize) -> Outcome<Did> {
+        let agent = &mut self.state.agents[agent];
+        let mut files = agent.files.clone();
         let path = FILES[step.arg(first, FILES.len())];
-        match edited(&tree, path, verb, step, first) {
+        match edited(&files, path, verb, step, first) {
             None => return Ok(Did::Skipped),
-            Some(Edit::Delete) => model::write(dir, path, None)?,
-            Some(Edit::Write(file)) => {
-                tree.insert(path.into(), file.clone());
-                if model::has_file_as_directory(&tree) {
-                    return Ok(Did::Skipped);
-                }
-                model::write(dir, path, Some(&file))?;
-            }
+            Some(Edit::Delete) => files.remove(path),
+            Some(Edit::Write(file)) => files.insert(path.into(), file),
+        };
+        if model::has_file_as_directory(&files) {
+            return Ok(Did::Skipped);
         }
+        model::write(&agent.dir, path, files.get(path))?;
+        agent.files = files;
         Ok(Did::Ran)
     }
 
     /// Record the working copy into the top change.
     fn snapshot(&mut self, agent: usize) -> Outcome {
-        let tree = model::read(&self.state.agents[agent].dir)?;
+        self.expect_working_copy(agent)?;
         self.on(agent, &["stack"])?;
-        self.expect_files("a snapshot changed the working copy", agent, &tree)?;
+        self.expect_working_copy(agent)?;
+        let tree = self.state.agents[agent].files.clone();
         let agent = &mut self.state.agents[agent];
         let top = agent.stack.len() - 1;
         agent.author(top, tree);
@@ -317,6 +319,7 @@ impl World {
             name,
             edit: (tree.clone(), tree.clone()),
             tree,
+            landed: None,
         });
         self.recorded()
     }
@@ -332,10 +335,10 @@ impl World {
         let lower = self.state.agents[agent].stack[at].clone();
         let upper = self.state.agents[agent].stack[top].name.clone();
         self.on(agent, &["switch", &lower.name])?;
-        self.expect_files("a switch checked out other files", agent, &lower.tree)?;
-        let dir = self.state.agents[agent].dir.clone();
-        Self::edit(&dir, Verb::Slot, step, 2)?;
-        let tree = model::read(&dir)?;
+        self.state.agents[agent].files = lower.tree;
+        self.expect_working_copy(agent)?;
+        self.edit(agent, Verb::Slot, step, 2)?;
+        let tree = self.state.agents[agent].files.clone();
         self.on(agent, &["stack"])?;
         self.on(agent, &["switch", &upper])?;
 
@@ -347,6 +350,8 @@ impl World {
         if !clean {
             return self.take_back();
         }
+        let agent = &mut self.state.agents[agent];
+        agent.files = agent.top()?.tree.clone();
         self.recorded()
     }
 
@@ -379,7 +384,6 @@ impl World {
         // The workspace stays on its change, which may not be the top one now.
         let name = self.state.agents[agent].top()?.name.clone();
         self.on(agent, &["switch", &name])?;
-        self.expect_working_copy(agent)?;
         self.recorded()
     }
 
@@ -406,6 +410,7 @@ impl World {
             name,
             edit: (lower, tree.clone()),
             tree,
+            landed: None,
         });
         self.recorded()
     }
@@ -434,7 +439,7 @@ impl World {
         if top <= a.fixed {
             return Ok(Did::Skipped);
         }
-        let tree = model::read(&a.dir)?;
+        let tree = a.files.clone();
         let mut args = vec!["absorb", "--workspace", &a.name];
         args.extend(all.then_some("--all"));
         let ran = self.omo(&args)?;
@@ -442,7 +447,7 @@ impl World {
         if ran.code == 2 && !ran.stderr.contains("nothing was moved") {
             return broken("omo absorb failed", ran.stderr);
         }
-        self.expect_files("absorb changed the working copy", agent, &tree)?;
+        self.expect_working_copy(agent)?;
         self.snapshot(agent)?;
         for at in 0..top {
             let name = self.state.agents[agent].stack[at].name.clone();
@@ -483,9 +488,31 @@ impl World {
         model::merge(&a.base, onto, &a.stack[upto].tree, take)
     }
 
+    /// Whether every change up to `upto` also lands cleanly by itself, one after
+    /// the other. `omo` lands them that way (ADR-0035). If a change conflicts and
+    /// one above it takes the edit back, the stack as a whole is clean, but `omo`
+    /// may still carry the conflict or refuse.
+    fn lands_in_steps(&self, onto: &Tree, agent: usize, upto: usize) -> bool {
+        let a = &self.state.agents[agent];
+        let mut trunk = onto.clone();
+        a.stack[..=upto].iter().enumerate().all(|(at, change)| {
+            let base = change.landed.as_ref().unwrap_or_else(|| a.below(at));
+            match model::merge(base, &trunk, &change.tree, Take::Onto) {
+                Merged::Clean(tree) => {
+                    trunk = tree;
+                    true
+                }
+                _ => false,
+            }
+        })
+    }
+
     fn landed(&mut self, agent: usize, upto: usize, trunk: Tree) {
         let a = &mut self.state.agents[agent];
         a.base = a.stack[upto].tree.clone();
+        for change in &mut a.stack[..=upto] {
+            change.landed = Some(change.tree.clone());
+        }
         a.landed = a.landed.max(upto + 1);
         a.fixed = a.fixed.max(a.landed);
         self.state.trunk = trunk;
@@ -500,6 +527,9 @@ impl World {
             Take::Onto
         };
         let expected = self.landing(&self.state.trunk, agent, upto, take);
+        // Several changes can each have a say in what a conflict value holds.
+        let one_step = upto == 0;
+        let in_steps = self.lands_in_steps(&self.state.trunk, agent, upto);
         let id = self.submit(agent, upto)?;
         let ran = self.omo(&["land", &id])?;
         // A landing that carries conflict values still exits 0 (ADR-0011).
@@ -512,15 +542,19 @@ impl World {
                 self.landed(agent, upto, trunk);
                 self.recorded()
             }
-            (Merged::Clean(_), 3) => broken("a landing reports a false conflict", ran.stderr),
-            (Merged::Clean(_), _) => broken("a landing without conflicts failed", ran.stderr),
+            (Merged::Clean(_), 3) if in_steps => {
+                broken("a landing reports a false conflict", ran.stderr)
+            }
+            (Merged::Clean(_), code) if in_steps || code != 2 && code != 3 => {
+                broken("a landing without conflicts failed", ran.stderr)
+            }
             (_, 0) => broken("a landing with a conflict was reported clean", ran.stdout),
-            (Merged::Values(trunk), 3) if step.arg(2, 3) != 0 => {
+            (Merged::Values(trunk), 3) if one_step && step.arg(2, 3) != 0 => {
                 self.resolve(take)?;
                 self.landed(agent, upto, trunk);
                 self.recorded()
             }
-            (Merged::Values(_), 2) => {
+            (Merged::Values(_), 2) if one_step => {
                 broken("a landing with a conflict value was refused", ran.stderr)
             }
             // Take the conflict back.
@@ -573,11 +607,16 @@ impl World {
         let upto = [0, 1].map(|agent| self.state.agents[agent].stack.len() - 1);
         let in_order = |first: usize, second: usize| {
             let trunk = &self.state.trunk;
+            if !self.lands_in_steps(trunk, first, upto[first]) {
+                return None;
+            }
             let Merged::Clean(tree) = self.landing(trunk, first, upto[first], Take::Onto) else {
                 return None;
             };
             match self.landing(&tree, second, upto[second], Take::Onto) {
-                Merged::Clean(tree) => Some(tree),
+                Merged::Clean(merged) if self.lands_in_steps(&tree, second, upto[second]) => {
+                    Some(merged)
+                }
                 _ => None,
             }
         };
@@ -686,7 +725,8 @@ impl World {
                 self.snapshot(agent)?;
                 let upto = self.state.agents[agent].stack.len() - 1;
                 let landing = self.landing(&self.state.trunk, agent, upto, Take::Onto);
-                let Merged::Clean(trunk) = landing else {
+                let in_steps = self.lands_in_steps(&self.state.trunk, agent, upto);
+                let (Merged::Clean(trunk), true) = (landing, in_steps) else {
                     return self.recorded();
                 };
                 let id = self.submit(agent, upto)?;
@@ -736,8 +776,10 @@ impl World {
         model::difference(&self.state.trunk, actual).map_or(Ok(()), |diff| broken(kind, diff))
     }
 
-    /// Every change of the agent's stack holds the files the model expects.
+    /// The agent's working copy and every change of its stack hold the files the
+    /// model expects.
     fn verify_agent(&self, agent: usize) -> Outcome {
+        self.expect_working_copy(agent)?;
         for change in &self.state.agents[agent].stack {
             let tree = self.checkout(&change.name)?;
             if let Some(diff) = model::difference(&change.tree, &tree) {
@@ -750,21 +792,20 @@ impl World {
         Ok(())
     }
 
+    /// Nothing but its agent, a switch or an undo changes a working copy.
     fn expect_working_copy(&self, agent: usize) -> Outcome {
-        let expected = self.state.agents[agent].top()?.tree.clone();
-        self.expect_files("a working copy has the wrong files", agent, &expected)
-    }
-
-    fn expect_files(&self, kind: &str, agent: usize, expected: &Tree) -> Outcome {
-        let actual = model::read(&self.state.agents[agent].dir)?;
-        model::difference(expected, &actual).map_or(Ok(()), |diff| broken(kind, diff))
+        let agent = &self.state.agents[agent];
+        let actual = model::read(&agent.dir)?;
+        model::difference(&agent.files, &actual).map_or(Ok(()), |diff| {
+            broken("a working copy has the wrong files", diff)
+        })
     }
 
     /// Remember this moment, if every working copy is recorded. Undo merges
     /// unrecorded edits, which the model does not follow.
     fn checkpoint(&mut self) -> Outcome {
         for agent in &self.state.agents {
-            if model::read(&agent.dir)? != agent.top()?.tree {
+            if agent.files != agent.top()?.tree {
                 return Ok(());
             }
         }
@@ -807,11 +848,13 @@ impl World {
         Ok(Agent {
             name: name.into(),
             dir: self.dir.join(dir),
+            files: trunk.clone(),
             start: trunk.clone(),
             stack: vec![Change {
                 name: format!("ws/{name}"),
                 edit: (trunk.clone(), trunk.clone()),
                 tree: trunk.clone(),
+                landed: None,
             }],
             landed: 0,
             fixed: 0,

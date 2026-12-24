@@ -446,6 +446,84 @@ fn resolves_a_line_driver_value_in_a_non_rust_file() {
         .code(0);
 }
 
+/// Two values in one file can have the same sides. Resolving one leaves the
+/// other, which is not a sign that the resolution failed.
+#[test]
+fn apply_tells_values_with_the_same_sides_apart() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    omo().arg("init").arg(root).assert().success();
+    let text = |n: u32| format!("a\n{n}\nb\nc\nd\n{n}\ne\n");
+    submit_file(root, "base", "notes.txt", &text(1), "s0");
+    land(root, "s0");
+    submit_file(root, "w1", "notes.txt", &text(2), "s1");
+    submit_file(root, "w2", "notes.txt", &text(3), "s2");
+    land(root, "s1");
+    land(root, "s2");
+    let apply = ["resolve", "apply", "notes.txt", "--index", "0", "--take"];
+    let v = stdout_json(
+        omo()
+            .args(apply)
+            .args(["onto", "--json", "--repo"])
+            .arg(root),
+        0,
+    );
+    assert_eq!(v["verified"], true, "{v}");
+    assert_eq!(v["remaining"], 1, "{v}");
+    omo()
+        .args(apply)
+        .args(["mine", "--repo"])
+        .arg(root)
+        .assert()
+        .success();
+    omo()
+        .args(["conflicts", "--repo"])
+        .arg(root)
+        .assert()
+        .code(0);
+}
+
+/// Taking the side that deleted a definition leaves nothing of it, not even an
+/// empty line, whether the definition is an item or a member.
+#[test]
+fn taking_a_deletion_in_a_rust_file_leaves_no_blank_line() {
+    let cases = [
+        ("fn a() {}\n", "fn x() -> u8 { N }\n", "fn z() {}\n"),
+        (
+            "impl Q {\n    fn a() {}\n",
+            "    fn x() -> u8 { N }\n",
+            "    fn z() {}\n}\n",
+        ),
+    ];
+    for (above, item, below) in cases {
+        for (first, take) in [(true, "onto"), (false, "mine")] {
+            let dir = tempdir().unwrap();
+            let root = dir.path();
+            omo().arg("init").arg(root).assert().success();
+            let with = |n: &str| format!("{above}{}{below}", item.replace('N', n));
+            let without = format!("{above}{below}");
+            submit_file(root, "base", "lib.rs", &with("1"), "s0");
+            land(root, "s0");
+            let (one, two) = if first {
+                (without.clone(), with("2"))
+            } else {
+                (with("2"), without.clone())
+            };
+            submit_file(root, "w1", "lib.rs", &one, "s1");
+            submit_file(root, "w2", "lib.rs", &two, "s2");
+            land(root, "s1");
+            land(root, "s2");
+            omo()
+                .args(["resolve", "apply", "lib.rs", "--take", take])
+                .args(["--allow-delete", "--repo"])
+                .arg(root)
+                .assert()
+                .success();
+            assert_eq!(landed_lib(root), without, "taking {take}");
+        }
+    }
+}
+
 #[test]
 fn apply_on_a_queue_without_values_or_head_errors() {
     let dir = tempdir().unwrap();

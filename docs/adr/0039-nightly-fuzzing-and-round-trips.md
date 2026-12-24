@@ -50,6 +50,12 @@ asking `omo`, and if a failure can be seen again.
    looked at has moved since, `land` starts over and the others ask to be run
    again.
 
+7. **A deleted definition has no lines in a conflict.** If one side deleted a Rust definition and the other changed it,
+   the deleted side was written as one blank line, so taking the deletion left that
+   line in the file. `omo resolve apply` also reported a failure after it had
+   landed a resolution, if another value in the file had the same two sides. It
+   now checks that there is one such value fewer.
+
 The locking rule is machine-checked in `verus/omoplata_head_lock_model.rs`:
 
 | | Property |
@@ -77,6 +83,8 @@ The locking rule is machine-checked in `verus/omoplata_head_lock_model.rs`:
 * `omo git import` refuses repositories with submodules or with commit headers
   that are not UTF-8. Such repositories are not in the default list, because a
   refusal loses nothing.
+* A landing of several changes merges them one by one. If a lower one conflicts
+  and a higher one takes the edit back, the model accepts a conflict or a refusal.
 * The model covers two agents on one machine. Remotes, attested approval, strict
   queues and the queue runner are not in it yet.
 * A race or a kill depends on timing, so a replay tries it five times, and may
