@@ -14,6 +14,9 @@ Run the same task locally that CI runs:
 - `cargo xtask coverage` — line coverage (needs cargo-llvm-cov).
 - `cargo xtask validate` — P9 dynamic validation of `omo merge-file --validate`.
 - `cargo xtask dogfood` — import, edit, land and bridge this repo with `omo`.
+- `cargo xtask fuzz` — a minute of random work, compared with a model. Run it
+  after changing landing, stacks, undo, gc or the store (`--minutes`, `--replay`).
+- `cargo xtask round-trip` — real repositories to `omo` and back (needs network).
 - `cargo xtask mergiraf --install` — Mergiraf certificate tests (pinned 0.18.0).
 - `cargo xtask verus all` — build Verus (~10 min first time) and check models.
 - `cargo xtask dist --target <triple>` — release build, smoke test, archive.

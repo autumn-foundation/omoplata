@@ -8,6 +8,8 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+# Named only for `anyhow::Error`; smop's prelude has the macros.
+anyhow = { workspace = true }
 # smop: batteries-included scripting helpers. Only the modules the tasks use are
 # enabled, so building xtask stays cheap in every CI job.
 smop = { version = "0.4", default-features = false, features = [
