@@ -510,6 +510,6 @@ mod tests {
     fn only_in_keeps_what_the_other_side_lacks() {
         let (a, b) = (["x".to_string(), "y".into()], ["y".to_string()]);
         assert_eq!(only_in(&a, &b), ["x"]);
-        assert!(only_in(&b, &a).is_empty());
+        assert_eq!(only_in(&b, &a), [] as [&str; 0]);
     }
 }
