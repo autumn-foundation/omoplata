@@ -358,7 +358,9 @@ pub fn respond(repo_path: &std::path::Path, method: &str, path: &str, body: &[u8
         },
         ("GET", p) if p.starts_with("/object/") => {
             let id = &p["/object/".len()..];
-            match serve_object(repo_path, id) {
+            match serve_object(repo_path, id)
+                .inspect_err(|e| crate::stats::record_error(repo_path, e))
+            {
                 Ok(Some(bytes)) => Reply::new(200, bytes),
                 Ok(None) => Reply::new(404, Vec::new()),
                 Err(e) => Reply::new(500, e.to_string().into_bytes()),
@@ -367,12 +369,14 @@ pub fn respond(repo_path: &std::path::Path, method: &str, path: &str, body: &[u8
         ("POST", "/push") => push_reply(
             serde_json::from_slice::<PushPayload>(body)
                 .context("decoding push payload")
-                .and_then(|payload| crate::accept_push(repo_path, payload)),
+                .and_then(|payload| crate::accept_push(repo_path, payload))
+                .inspect_err(|e| crate::stats::record_error(repo_path, e)),
         ),
         ("POST", "/enqueue") => push_reply(
             serde_json::from_slice::<PushPayload>(body)
                 .context("decoding enqueue payload")
-                .and_then(|payload| crate::accept_enqueue(repo_path, payload)),
+                .and_then(|payload| crate::accept_enqueue(repo_path, payload))
+                .inspect_err(|e| crate::stats::record_error(repo_path, e)),
         ),
         ("POST", "/dequeue") => push_reply(
             serde_json::from_slice::<DequeuePayload>(body)

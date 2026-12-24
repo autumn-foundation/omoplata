@@ -67,6 +67,7 @@
 //! No `unwrap`/`expect`/`panic` appears outside tests.
 
 mod ancestry;
+mod compare;
 mod error;
 mod export;
 mod gate;
@@ -81,6 +82,7 @@ mod refs;
 mod shallow;
 mod wire;
 
+pub use compare::TreeComparison;
 pub use error::GitError;
 pub use export::{export_matches_source, export_repo, GitExport};
 pub use gate::{roundtrip_ok, verify_repo, GitReport};

@@ -87,23 +87,8 @@ pub(crate) struct MergedGit {
 /// # Errors
 /// If a bridge state file cannot be read or parsed.
 pub(crate) fn expiry_floor(repo: &Repository) -> anyhow::Result<u64> {
-    let dir = repo.control_dir().join("git").join("bridge");
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(u64::MAX),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
-    };
     let mut floor = u64::MAX;
-    for entry in entries {
-        let path = entry
-            .with_context(|| format!("reading {}", dir.display()))?
-            .path();
-        if path.extension().is_none_or(|e| e != "json") {
-            continue;
-        }
-        let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-        let state: BridgeState = serde_json::from_slice(&bytes)
-            .with_context(|| format!("reading bridge state {}", path.display()))?;
+    for state in BridgeState::all(repo)? {
         if let Some(seq) = state.seq {
             floor = floor.min(seq.saturating_add(1));
         }
@@ -115,6 +100,49 @@ pub(crate) fn expiry_floor(repo: &Repository) -> anyhow::Result<u64> {
 }
 
 impl BridgeState {
+    /// Every queue's saved state, in the order of their file names.
+    ///
+    /// # Errors
+    /// If a state file cannot be read or parsed.
+    pub(crate) fn all(repo: &Repository) -> anyhow::Result<Vec<Self>> {
+        let dir = repo.control_dir().join("git").join("bridge");
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+        };
+        let mut paths = Vec::new();
+        for entry in entries {
+            let path = entry
+                .with_context(|| format!("reading {}", dir.display()))?
+                .path();
+            if path.extension().is_some_and(|e| e == "json") {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        paths
+            .iter()
+            .map(|path| {
+                let bytes =
+                    std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+                serde_json::from_slice(&bytes)
+                    .with_context(|| format!("reading bridge state {}", path.display()))
+            })
+            .collect()
+    }
+
+    /// The git commit and the omo tree that were last found to be the same.
+    pub(crate) fn agreement(&self) -> anyhow::Result<Option<(GitOid, ObjectId)>> {
+        let tree = self
+            .tree
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .map_err(|_| anyhow::anyhow!("bridge state names a malformed omo tree"))?;
+        Ok(self.commit_oid()?.zip(tree))
+    }
+
     fn path(repo: &Repository, queue: &str) -> PathBuf {
         repo.control_dir()
             .join("git")
