@@ -57,6 +57,9 @@ impl Fixture {
                 let text = String::from_utf8_lossy(b.bytes()).into_owned();
                 out.insert(at.to_owned(), text);
             }
+            Object::Conflict(file) => {
+                out.insert(at.to_owned(), file.render());
+            }
             Object::Tree(t) => {
                 if t.entries().is_empty() && !at.is_empty() {
                     out.insert(format!("{at}/"), String::new());

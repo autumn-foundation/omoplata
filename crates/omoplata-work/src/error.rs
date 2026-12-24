@@ -52,6 +52,17 @@ pub enum WorkError {
     #[error("invalid change content: {0}")]
     Content(String),
 
+    /// A file with recorded conflicts was edited into something whose markers no
+    /// longer form blocks, so it is neither resolved nor still conflicted.
+    #[error(
+        "{path}: conflict markers are incomplete; finish resolving the conflict \
+         (remove every marker line of it) or restore its markers"
+    )]
+    HalfResolved {
+        /// Tree-relative path of the file.
+        path: String,
+    },
+
     /// [`add`](crate::WorkspaceRegistry::add) was asked to register a workspace
     /// whose name is already taken.
     #[error("a workspace named {0:?} already exists")]

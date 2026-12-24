@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 thiserror = { workspace = true }
 sha2 = "0.10"
+omoplata-algebra = { workspace = true }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 fs4 = { workspace = true }
 

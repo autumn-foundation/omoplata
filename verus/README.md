@@ -394,3 +394,72 @@ directory makes U5 fail. Glob matching and empty directories are not modelled. T
 (`crates/omoplata-work/src/{ignore_rules,workspace}.rs`) is guarded by
 `crates/omoplata-work/tests/ignore_rules.rs`, which compares snapshots with `git add -A`, and by
 `crates/omoplata-cli/tests/ignored_files.rs`.
+
+`omoplata_file_kind_model.rs` — verified as **`17 verified, 0 errors`**, with no `assume` / `admit` /
+`external_body`. It models file kinds in trees (ADR-0031): plain, executable, symlink or directory,
+through encoding, merging, scan and checkout, and the git bridge.
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **X1** kind words and git modes read back as written; a tree of plain files and directories keeps its old bytes | `x1_*` | fully proven |
+| **X2** a merge keeps every one-sided change to the executable bit and to the content | `x2_one_sided_changes_survive`, `x2_chmod_meets_edit` | fully proven |
+| **X3** the executable bit always merges, and swapping the sides changes nothing | `x3_bit_always_merges` | fully proven |
+| **X4** a scan right after a checkout records the tree's kinds on every filesystem; one that shows kinds is believed | `x4_*` | fully proven |
+| **X5** the bridge writes the kind's git mode; only a mode the parent's record lost is inherited | `x5_*` | fully proven |
+| **X6** restoring kinds from a fresh import repairs exactly the files whose kind was lost | `x6_*` | fully proven |
+
+Always keeping our side's bit makes X2, X3 and X6 fail; ignoring the previous kind of a symlink in the
+scan makes X4 fail; always inheriting the parent's mode makes X5 fail. The model takes one parent and
+one path at a time, and merging text is left to the kernel models. The shipping code is guarded by its
+unit tests and by `crates/omoplata-cli/tests/file_kinds.rs`.
+
+`omoplata_conflict_term_model.rs` — verified as **`25 verified, 0 errors`**, with no `assume` /
+`admit` / `external_body`. It models files that hold conflicts as values (ADR-0032): a file is a
+list of text lines and conflicts whose sides are files again, written with one tag per line.
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **V1** escaping a text line and unescaping it gives the same line | `v1_escape_round_trips`, `v1_escape_is_injective` | fully proven |
+| **V2** an escaped line is never a marker, and a file made from text carries no conflict | `v2_escaped_is_no_marker`, `v2_text_carries_nothing`, `v2_text_has_no_structure` | fully proven |
+| **V3** a written file reads back as itself, so one file has one stored form | `v3_round_trip`, `v3_injective` | fully proven |
+| **V4** a value's token names that value for as long as the table grows | `v4_token_names_its_value`, `v4_tokens_are_stable` | fully proven |
+| **V5** the chosen marker length is one no text line has, so rendered lines read back as what they were; reading the same copy again gives the same lines | `v5_marker_length_is_free`, `v5_lines_read_back`, `v5_rereading_is_stable` | fully proven |
+| **V6** a file is stored as a conflict object exactly when it carries a conflict, and a strict queue admits a tree exactly when no file does | `v6_storage_is_canonical`, `v6_strict_gate_is_exact` | fully proven |
+
+The shipping code (`crates/omoplata-algebra/src/term.rs`, `crates/omoplata-drivers/src/terms.rs`) is
+guarded by unit and property tests and `crates/omoplata-cli/tests/conflict_values.rs`.
+
+`omoplata_changes_model.rs` — verified as **`9 verified, 0 errors`**, with no `assume` / `admit` /
+`external_body`. It models what `omo status` and `omo diff` report for a workspace (ADR-0033): a tree
+is a map from path to content, compared with the change's landing base.
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **Y1** nothing is reported exactly when the working copy equals the base, up to base files the workspace never held | `y1_*` | fully proven |
+| **Y2** applying the report to the base, and dropping the never-held files, gives the working copy | `y2_report_rebuilds_the_working_copy` | fully proven |
+| **Y3** skipping a directory whose two subtrees have one id loses no change | `y3_equal_subtrees_hide_no_change` | fully proven, given that equal ids mean equal content |
+| **Y4** a missing base file is reported as deleted or counted as never held, exactly one of the two | `y4_*` | fully proven |
+| **Y5** right after a landing the report is empty, and after one edit it is exactly that edit | `y5_*` | fully proven |
+
+Reporting every missing base file as deleted makes Y4 fail. Empty directories are not modelled. The
+shipping code (`crates/omoplata-work/src/changes.rs`) is guarded by its property tests, which check
+Y1, Y2 and Y4 on generated trees, and by `crates/omoplata-cli/tests/status_diff.rs`.
+
+`omoplata_deletion_model.rs` — verified as **`17 verified, 0 errors`**, with no `assume` / `admit` /
+`external_body`. It models how a landing tells a deleted file from one the change never had
+(ADR-0034), one path at a time, and what the op log knows after any sequence of checkouts, snapshots,
+landings and pushes.
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **F1** a deleted file leaves the head when nobody else changed it | `f1_a_deletion_lands` | fully proven |
+| **F2** a file the working copy never held stays as the head has it | `f2_a_file_never_held_stays` | fully proven |
+| **F3** a file one side deleted and the other changed is refused, both ways, and only that is | `f3_*` | fully proven |
+| **F4** re-landing the change, or landing a stale copy, does not bring the file back | `f4_*` | fully proven |
+| **F5** only a file that was in the current working copy can be deleted, over every history | `f5_*` | fully proven |
+| **F6** `omo status` lists exactly what a landing deletes, finds already gone, or refuses | `f6_status_lists_what_landing_deletes` | fully proven |
+| **F7** a backport carries an approval over a deletion only when a landing took the file away | `f7_*` | fully proven |
+
+The merge driver is opaque. The shipping code (`crates/omoplata-work/src/relanding.rs`,
+`crates/omoplata-work/src/oplog.rs`, `reconcile_core` in `crates/omoplata-cli/src/lib.rs`) is guarded by
+unit and property tests and by `crates/omoplata-cli/tests/deletions.rs`.

@@ -24,7 +24,7 @@ const IGNORE_FILE: &str = ".gitignore";
 /// How a snapshot treats one directory entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Treatment {
-    /// Record the file.
+    /// Record the file or symbolic link.
     File,
     /// Walk into the directory.
     Dir,
@@ -68,7 +68,7 @@ impl<'a> Level<'a> {
         let tracked = match self.tracked_entry(name) {
             Some((EntryKind::Tree, id)) => match repo.read_object(id)? {
                 Object::Tree(tree) => Some(tree),
-                Object::Blob(_) => {
+                Object::Blob(_) | Object::Conflict(_) => {
                     return Err(WorkError::Content(format!(
                         "entry {name} claims tree but stored object is a blob"
                     )))
@@ -111,7 +111,11 @@ impl<'a> Level<'a> {
         is_empty(snapshot) && (withheld || self.ignored) && !tracked_empty
     }
 
-    fn tracked_entry(&self, name: &str) -> Option<(EntryKind, &omoplata_store::ObjectId)> {
+    /// The entry the change already tracks as `name`.
+    pub(crate) fn tracked_entry(
+        &self,
+        name: &str,
+    ) -> Option<(EntryKind, &omoplata_store::ObjectId)> {
         let entry = self.tracked.as_ref()?.get(name)?;
         Some((entry.kind, &entry.id))
     }
@@ -134,12 +138,13 @@ impl<'a> Level<'a> {
     }
 }
 
-/// How an entry is treated when no rule excludes it. Symbolic links and
-/// devices have no object kind yet, so they are withheld.
+/// How an entry is treated when no rule excludes it. A symbolic link is recorded
+/// itself, never what it points at. Sockets and devices have no object kind, so
+/// they are withheld.
 pub(crate) fn by_file_type(file_type: FileType) -> Treatment {
     if file_type.is_dir() {
         Treatment::Dir
-    } else if file_type.is_file() {
+    } else if file_type.is_file() || file_type.is_symlink() {
         Treatment::File
     } else {
         Treatment::Withhold

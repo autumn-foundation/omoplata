@@ -2,28 +2,30 @@
 //! carried conflict values in a queue's landed state (§5.4, issues #33 and
 //! #35, ADR-0011).
 //!
-//! A permissive queue lands work that carries conflict values: its
-//! `reconciled/<queue>` head holds `<<<<<<<` / `=======` / `>>>>>>>` blocks
-//! whose left side is the landed mainline (*onto*) and whose right side is the
-//! incoming change (*mine*). This module lists those values without a
-//! workspace, shows the three versions behind one of them, and resolves it:
+//! A permissive queue lands work that carries conflicts: files in its
+//! `reconciled/<queue>` tree hold conflict values whose left side is the landed
+//! mainline (*onto*) and whose right side is the incoming change (*mine*). This
+//! module lists those values without a workspace, shows the three versions
+//! behind one of them, and resolves it:
 //!
-//! 1. materialize `reconciled/<queue>` into a scratch directory;
+//! 1. read the file from the `reconciled/<queue>` tree;
 //! 2. splice the chosen resolution over exactly that value
 //!    ([`omoplata_drivers::resolve::resolve_value`], Verus model R1-R4);
-//! 3. snapshot the result and record an [`OpKind::Resolve`] operation that
+//! 3. write the resulting tree and record an [`OpKind::Resolve`] operation that
 //!    makes it the tip of a fresh `resolve/<queue>/<seq>` change — refused if
 //!    the head moved since step 1;
 //! 4. submit that change and land it through the queue's normal gates;
-//! 5. re-materialize the new head from the object store and check the value is
-//!    gone.
+//! 5. read the new head back from the object store and check the value is gone.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use clap::{Subcommand, ValueEnum};
-use omoplata_drivers::resolve::{carried_values, definition_text, resolve_value, Resolution, Side};
+use omoplata_algebra::FileTerm;
+use omoplata_drivers::resolve::{
+    carried_values, definition_text, resolve_value, term_values, Allow, Resolution, Side,
+};
 use omoplata_drivers::rust::ConflictValue;
 use omoplata_identity::{ChangeId, CommitId, Submission, SubmissionId};
 use omoplata_store::{ObjectId, Repository};
@@ -32,8 +34,8 @@ use omoplata_work::{
 };
 use serde::Serialize;
 
-use crate::report::{self, MalformedJson, ValueJson, ValuesJson};
-use crate::{exit, land_core, oplog_path, read_tree_files, save_submission};
+use crate::report::{self, ValueJson, ValuesJson};
+use crate::{exit, land_core, oplog_path, save_submission};
 
 /// `omo resolve …` subcommands.
 #[derive(Debug, Subcommand)]
@@ -99,6 +101,10 @@ pub(crate) enum ResolveCommand {
         /// Allow an empty resolution, which deletes the value outright.
         #[arg(long)]
         allow_delete: bool,
+        /// Accept conflict marker lines in `--with`: they are part of the
+        /// file's text (a test fixture, say), not an unfinished edit.
+        #[arg(long)]
+        allow_markers: bool,
         /// Record and submit the resolution pending review instead of
         /// approving and landing it now.
         #[arg(long)]
@@ -155,6 +161,7 @@ pub(crate) fn run(action: ResolveCommand) -> anyhow::Result<i32> {
             take,
             with,
             allow_delete,
+            allow_markers,
             pending,
             by,
             queue,
@@ -173,7 +180,10 @@ pub(crate) fn run(action: ResolveCommand) -> anyhow::Result<i32> {
                     path,
                     selector: Selector { definition, index },
                     resolution,
-                    allow_delete,
+                    allow: Allow {
+                        empty: allow_delete,
+                        markers: allow_markers,
+                    },
                     pending,
                     by,
                     json,
@@ -186,16 +196,6 @@ pub(crate) fn run(action: ResolveCommand) -> anyhow::Result<i32> {
 // ---------------------------------------------------------------------------
 // Scanning
 // ---------------------------------------------------------------------------
-
-/// A scratch directory under `.omoplata/tmp/`, removed on drop.
-fn scratch(repo: &Repository) -> anyhow::Result<tempfile::TempDir> {
-    let tmp = repo.control_dir().join("tmp");
-    std::fs::create_dir_all(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-    tempfile::Builder::new()
-        .prefix("resolve-")
-        .tempdir_in(&tmp)
-        .context("creating a scratch directory")
-}
 
 /// The `reconciled/<queue>` heads in `refs`, as `queue -> tree`, optionally
 /// restricted to one queue.
@@ -220,24 +220,12 @@ fn reconciled_heads(
     Ok(heads)
 }
 
-/// Materialize `tree` into a fresh scratch directory and read its text files.
-fn materialize_files(
-    repo: &Repository,
-    tree: &ObjectId,
-) -> anyhow::Result<(tempfile::TempDir, BTreeMap<String, String>)> {
-    let dir = scratch(repo)?;
-    omoplata_work::materialize(repo, tree, dir.path())?;
-    let files = read_tree_files(dir.path());
-    Ok((dir, files))
-}
-
-/// Every value carried by the landed queue heads, plus the files whose
-/// markers are malformed.
 /// How many conflict values `queue`'s reconciled head carries now.
 pub(crate) fn carried_in_queue(repo: &Repository, queue: &str) -> anyhow::Result<usize> {
     Ok(scan_repo(repo, Some(queue), None)?.count)
 }
 
+/// Every conflict carried by the landed queue heads.
 fn scan_repo(
     repo: &Repository,
     only_queue: Option<&str>,
@@ -254,31 +242,24 @@ fn scan_repo(
         }
     }
     let mut values = Vec::new();
-    let mut malformed = Vec::new();
     for (queue, tree) in &heads {
-        let (_dir, files) = materialize_files(repo, tree)?;
-        for (path, text) in &files {
+        for (path, file) in &omoplata_work::read_terms(repo, tree)? {
             if only_path.is_some_and(|p| p != path) {
                 continue;
             }
-            match carried_values(path, text) {
-                Some(found) => values.extend(
-                    found
-                        .iter()
-                        .enumerate()
-                        .map(|(i, v)| value_json(Some(queue), path, i, v)),
-                ),
-                None => malformed.push(MalformedJson {
-                    queue: Some(queue.clone()),
-                    path: path.clone(),
-                }),
-            }
+            let found = term_values(path, file);
+            values.extend(
+                found
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| value_json(Some(queue), path, i, v)),
+            );
         }
     }
     Ok(ValuesJson {
         count: values.len(),
         values,
-        malformed,
+        malformed: Vec::new(),
     })
 }
 
@@ -304,7 +285,7 @@ fn values_exit(found: &ValuesJson) -> i32 {
 }
 
 fn print_values_text(found: &ValuesJson) {
-    if found.count == 0 && found.malformed.is_empty() {
+    if found.count == 0 {
         println!("no conflict values");
     }
     for v in &found.values {
@@ -313,13 +294,6 @@ fn print_values_text(found: &ValuesJson) {
         println!(
             "[{queue}] {} {definition} lines {}-{} (index {}): {} line(s) onto | {} line(s) mine",
             v.path, v.line, v.end_line, v.index, v.onto_lines, v.mine_lines
-        );
-    }
-    for m in &found.malformed {
-        eprintln!(
-            "[{}] {}: malformed conflict markers (skipped)",
-            m.queue.as_deref().unwrap_or("-"),
-            m.path
         );
     }
     if found.count > 0 {
@@ -346,8 +320,9 @@ fn cmd_list(
 
 /// `omo conflicts [<path>] [--repo R] [--queue Q] [--json]`.
 ///
-/// Without `--repo`/`--queue` and with a path, scans that working file (the
-/// original behavior, text format unchanged). Otherwise scans the landed queue
+/// Without `--repo`/`--queue` and with a path, scans that working file for
+/// marker blocks. There is no repository to ask in this mode, so it reports
+/// text that only looks like a conflict too. Otherwise scans the landed queue
 /// heads repo-wide. Exit 0 none, 3 some, 2 error.
 pub(crate) fn cmd_conflicts(
     path: Option<PathBuf>,
@@ -467,11 +442,10 @@ fn select<'a>(
     }
 }
 
-/// The reconciled head of `queue` and the text of `path` in it.
+/// The reconciled head of `queue`, its text files, and the conflicts in one.
 struct Located {
     head: ObjectId,
-    dir: tempfile::TempDir,
-    text: String,
+    files: BTreeMap<String, FileTerm>,
     values: Vec<ConflictValue>,
 }
 
@@ -482,17 +456,14 @@ fn locate(repo: &Repository, queue: &str, path: &str) -> anyhow::Result<Located>
         .get(queue)
         .cloned()
         .with_context(|| format!("queue {queue} has no reconciled head (nothing landed yet)"))?;
-    let dir = scratch(repo)?;
-    omoplata_work::materialize(repo, &head, dir.path())?;
-    let file = dir.path().join(path);
-    let text = std::fs::read_to_string(&file)
+    let files = omoplata_work::read_terms(repo, &head)?;
+    let file = files
+        .get(path)
         .with_context(|| format!("reconciled/{queue} has no text file {path}"))?;
-    let values = carried_values(path, &text)
-        .with_context(|| format!("{path} in reconciled/{queue}: malformed conflict markers"))?;
+    let values = term_values(path, file);
     Ok(Located {
         head,
-        dir,
-        text,
+        files,
         values,
     })
 }
@@ -576,7 +547,7 @@ struct ApplyArgs {
     path: String,
     selector: Selector,
     resolution: Resolution,
-    allow_delete: bool,
+    allow: Allow,
     pending: bool,
     by: Option<String>,
     json: bool,
@@ -620,7 +591,7 @@ fn choice_label(resolution: &Resolution) -> &'static str {
     }
 }
 
-/// Re-materialize `reconciled/<queue>` from the object store and check that
+/// Read `reconciled/<queue>` back from the object store and check that
 /// `value` is gone from `path`. Returns the head that was checked.
 fn verify_cleared(
     repo: &Repository,
@@ -633,11 +604,10 @@ fn verify_cleared(
     let new_head = reconciled_heads(&log.refs_now(), Some(queue))?
         .remove(queue)
         .with_context(|| format!("{head_ref} vanished after landing"))?;
-    let (_fresh, files) = materialize_files(repo, &new_head)?;
-    let still = files.get(path).map_or(Ok(Vec::new()), |text| {
-        carried_values(path, text)
-            .with_context(|| format!("{path} in the new {head_ref}: malformed conflict markers"))
-    })?;
+    let still = omoplata_work::read_terms(repo, &new_head)?
+        .get(path)
+        .map(|file| term_values(path, file))
+        .unwrap_or_default();
     let key = value_key(&value.left, &value.right);
     anyhow::ensure!(
         !still.iter().any(|v| value_key(&v.left, &v.right) == key),
@@ -653,14 +623,18 @@ fn cmd_apply(repo: Option<PathBuf>, args: &ApplyArgs) -> anyhow::Result<i32> {
     // Fail early on an unknown queue.
     QueueRegistry::load(QueueRegistry::path_in(&repo))?.resolve(queue)?;
 
-    // 1-2. Materialize the head and splice the resolution over one value.
+    // 1-2. Read the head and splice the resolution over one value.
     let found = locate(&repo, queue, path)?;
     let (index, value) = select(&found.values, &args.selector, path)?;
-    let resolved = resolve_value(&found.text, index, &args.resolution, args.allow_delete)
+    let mut files = omoplata_work::flatten_tree(&repo, &found.head)?;
+    let resolved = resolve_value(&found.files[path], index, &args.resolution, args.allow)
         .with_context(|| format!("resolving {path} value {index}"))?;
-    std::fs::write(found.dir.path().join(path), &resolved)
-        .with_context(|| format!("writing the resolved {path}"))?;
-    let tree = omoplata_work::snapshot(&repo, found.dir.path())?;
+    if let Some(file) = files.get_mut(path) {
+        let (kind, object) = omoplata_work::term_object(file.kind, resolved);
+        let id = repo.write_object(&object)?;
+        *file = omoplata_work::TreeFile { kind, id };
+    }
+    let tree = omoplata_work::build_tree(&repo, &files)?;
 
     // 3. Record the resolution, refusing if the head moved under us.
     let choice = choice_label(&args.resolution);
@@ -736,7 +710,7 @@ fn cmd_apply(repo: Option<PathBuf>, args: &ApplyArgs) -> anyhow::Result<i32> {
 
     let land = land_core(&repo, std::slice::from_ref(&sub_id), queue)?;
 
-    // 5. Verify from a fresh materialization of the new head.
+    // 5. Verify against the new head as stored.
     let new_head = verify_cleared(&repo, queue, path, value)
         .with_context(|| format!("verifying the resolution of {at}"))?;
     out.landed = true;
@@ -773,27 +747,24 @@ pub(crate) fn record_provenance(
     queue: &str,
     change: &ChangeId,
     path: &str,
-    base: &str,
-    left: &str,
-    merged: &str,
+    base: &FileTerm,
+    left: &FileTerm,
+    merged: &FileTerm,
 ) {
-    let Some(values) = carried_values(path, merged) else {
-        return;
-    };
-    let before: std::collections::BTreeSet<String> = carried_values(path, left)
-        .unwrap_or_default()
+    let base_text = base.render();
+    let before: std::collections::BTreeSet<String> = term_values(path, left)
         .iter()
         .map(|v| value_key(&v.left, &v.right))
         .collect();
     let is_rust = Path::new(path)
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("rs"));
-    for v in values {
+    for v in term_values(path, merged) {
         if before.contains(&value_key(&v.left, &v.right)) {
             continue;
         }
         let base_def = match (&v.definition, is_rust) {
-            (Some(d), true) => definition_text(base, d),
+            (Some(d), true) => definition_text(&base_text, d),
             _ => None,
         };
         let record = ConflictProvenance {
@@ -804,6 +775,7 @@ pub(crate) fn record_provenance(
             base: base_def,
             onto: v.left,
             mine: v.right,
+            in_tree: true,
         };
         if let Err(e) = save_provenance(repo, &record) {
             eprintln!("warning: could not record conflict provenance for {path}: {e}");

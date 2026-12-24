@@ -4,10 +4,13 @@
 // Verified by the Verus binary via `cargo xtask verus verify`, NOT by plain `cargo`
 // (this directory is outside the cargo workspace on purpose; see README.md).
 //
-// WHAT THIS IS. A model of the splice that `omoplata_drivers::rust::
-// resolve_value` performs when a resolver accepts one carried conflict value
-// (§5.4): the value's marker block, lines `[s, e)` of the document, is replaced
-// by the chosen resolution `r`, and nothing else moves. The theorems are the
+// WHAT THIS IS. A model of the splice that `omoplata_drivers::resolve::resolve_value`
+// performs when a resolver accepts one carried conflict value (§5.4): the
+// value, lines `[s, e)` of the document, is replaced by the chosen resolution
+// `r`, and nothing else moves. Since ADR-0032 a value is stored as one typed
+// line, so `e == s + 1` and its start-marker token stands for the whole value;
+// text that looks like a marker is an ordinary token. The theorems hold for any
+// block length, so they cover the older marker blocks too. The theorems are the
 // invariants the resolve verb relies on to be safe to run against a landed
 // (`reconciled/<queue>`) state:
 //

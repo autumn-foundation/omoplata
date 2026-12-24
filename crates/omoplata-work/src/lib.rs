@@ -44,13 +44,16 @@
 //! executable unit tests. No `unwrap`/`expect`/`panic` appears in non-test code.
 
 mod autorebase;
+mod changes;
 mod error;
+mod file_kind;
 mod gc;
 mod ignore_rules;
 mod keyring;
 mod landed_ref;
 mod landing;
 mod oplog;
+mod prior_conflicts;
 mod provenance;
 mod push_admission;
 mod queue;
@@ -58,9 +61,13 @@ mod relanding;
 mod remote;
 mod revset;
 mod stack;
+mod tree_files;
 mod workspace;
 
 pub use autorebase::{ChangeHistory, RebaseEngine, RebaseOutcome, RebaseRecord, StackItem};
+pub use changes::{
+    diff_trees, tree_paths, workspace_changes, FileChange, FileVersion, WorkspaceChanges,
+};
 pub use error::WorkError;
 pub use gc::{collect_garbage, mark, roots, scan_ids, GcReport};
 pub use keyring::{AttestedReviewers, ReviewerKeyring};
@@ -73,9 +80,12 @@ pub use landing::{
     is_landed_at_tip, queued_tips, EntryOutcome, EntrySeq, LandingQueue, PendingEntry,
     ProcessedEntry, HISTORY_LIMIT,
 };
-pub use oplog::{safe_horizon, AuthoredBase, Checkpoint, ExpireStats, OpKind, OpLog, Operation};
+pub use oplog::{
+    safe_horizon, AuthoredBase, ChangeStart, Checkpoint, ExpireStats, OpKind, OpLog, Operation,
+};
+pub use prior_conflicts::PriorConflicts;
 pub use provenance::{
-    load_provenance, provenance_dir, save_provenance, value_key, ConflictProvenance,
+    load_provenance, provenance_dir, save_provenance, value_key, ConflictProvenance, LegacyValues,
 };
 pub use push_admission::{admit_push, PushAdmission};
 pub use queue::{
@@ -83,10 +93,14 @@ pub use queue::{
     ApprovalShortfall, BatchGates, LandResult, QueueGates, QueuePolicy, QueueRegistry,
     WHOLE_FILE_SUPPORT,
 };
-pub use relanding::{change_base, trivial_merge, trivial_three_way, ChangeBase, TrivialMerge};
+pub use relanding::{change_origin, deleted_paths, trivial_merge, ChangeBase, ChangeOrigin};
 pub use remote::{copy_closure, Remote, RemoteRegistry};
 pub use revset::{eval, parse, query, MapContext, RevExpr, RevsetContext};
 pub use stack::Stack;
+pub use tree_files::{
+    build_tree, flatten_tree, flatten_values, read_term, read_terms, term_object, TreeFile,
+    TreeFiles,
+};
 pub use workspace::{
     auto_snapshot, checkout, is_dirty, materialize, snapshot, snapshot_workspace, Workspace,
     WorkspaceRegistry,

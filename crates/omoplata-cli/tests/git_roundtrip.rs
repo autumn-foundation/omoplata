@@ -316,6 +316,48 @@ fn workspace_from_trunk_lands_and_bridges_back_to_git() {
     assert_eq!(git(&clone, &["rev-parse", "omo/trunk^"]), git_side);
 }
 
+/// A deletion and a rename in a workspace reach git as such (ADR-0034).
+#[test]
+fn a_landed_deletion_reaches_git() {
+    if !git_available() {
+        eprintln!("note: `git` not on PATH; skipping git round-trip test");
+        return;
+    }
+    let (work, clone, store) = fixture();
+    let ws = work.path().join("ws");
+    omo()
+        .args(["git", "import"])
+        .arg(&clone)
+        .arg("--repo")
+        .arg(&store)
+        .assert()
+        .success();
+    omo()
+        .args(["workspace", "add", "w1"])
+        .arg(&ws)
+        .args(["--from", "trunk", "--repo"])
+        .arg(&store)
+        .assert()
+        .success();
+    std::fs::remove_file(ws.join("run.sh")).unwrap();
+    std::fs::rename(ws.join("lib/b.rs"), ws.join("lib/c.rs")).unwrap();
+    land(&store, "s1", "Drop files", "ws/w1");
+    omo()
+        .args(["git", "bridge"])
+        .arg(&clone)
+        .arg("--repo")
+        .arg(&store)
+        .assert()
+        .success();
+    assert_eq!(
+        git(
+            &clone,
+            &["diff", "--name-status", "-M", "HEAD", "omo/trunk"]
+        ),
+        "R100\tlib/b.rs\tlib/c.rs\nD\trun.sh"
+    );
+}
+
 #[test]
 fn bridge_refuses_to_clobber_git_state() {
     if !git_available() {
@@ -571,8 +613,7 @@ fn diverged_trunk_merges_and_bridges_a_two_parent_commit() {
     assert_eq!(git(&clone, &["rev-parse", "omo/trunk^1^"]), fork);
     // The script git added keeps its executable bit through the merge.
     assert!(git(&clone, &["ls-tree", "omo/trunk", "tool.sh"]).starts_with("100755"));
-    // A mode-only change on the git side survives too (omo trees hold no
-    // modes; the bridge merges them against the merge base).
+    // A mode-only change on the git side survives too.
     assert!(git(&clone, &["ls-tree", "omo/trunk", "main.rs"]).starts_with("100755"));
     assert!(git(&clone, &["ls-tree", "omo/trunk^1", "main.rs"]).starts_with("100644"));
     git(&clone, &["fsck", "--no-dangling"]);

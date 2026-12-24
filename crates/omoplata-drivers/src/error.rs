@@ -27,6 +27,12 @@ pub enum DriverError {
     /// out, or exited with an unexpected status.
     #[error("external merge tool failed: {0}")]
     Tool(String),
+
+    /// The merged text's conflict blocks could not be read back as values. The
+    /// line merge that reports this renders its own blocks, so it is a bug
+    /// here rather than a property of the input.
+    #[error("the merged text could not be read back: {0}")]
+    Output(omoplata_algebra::TermError),
 }
 
 impl DriverError {

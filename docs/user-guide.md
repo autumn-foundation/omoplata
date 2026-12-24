@@ -88,7 +88,7 @@ Initialized empty omoplata repository in repo/.omoplata
 
 $ cd repo && omo status
 On omoplata repository at /…/repo
-No working changes tracked yet (scaffold).
+No workspaces registered (run `omo workspace add <name> <path>`).
 ```
 
 **Stash content as an object and read it back** (git's `hash-object` /
@@ -186,6 +186,74 @@ A file the change already tracks stays tracked, even if a pattern matches it. To
 stop tracking one, delete it, run `omo stack`, and create it again. To record a
 file a pattern excludes, add a `!pattern` line for it.
 
+#### Executable files and symlinks
+
+A snapshot records whether a file is executable and records a symlink as a link,
+without following it. Both survive landing and `omo git bridge`. If two people
+change the same symlink or binary file differently, the second landing is refused.
+
+On Windows, a symlink is checked out as a text file holding its target, and a
+file keeps the executable bit it had.
+
+An `omo` from before this was recorded cannot read a repository that uses it, so
+upgrade every machine that shares one. If an older `omo` imported your git
+repository, run `omo git import` again to bring the executable bits and symlinks
+back to `trunk`.
+
+#### Seeing what you changed
+
+`omo status` lists the files a workspace changed, and `omo diff` shows the lines:
+
+```console
+$ omo status
+On omoplata repository at /…/repo
+
+workspace w1 (change ws/w1)
+base: trunk when this change was started
+  M lib.txt
+  A sub/new.txt
+2 changed file(s)
+The working copy has edits that are not in a snapshot yet (`omo stack` records them).
+
+$ omo diff
+--- a/lib.txt
++++ b/lib.txt
+@@ -2,1 +2,1 @@
+-two
++TWO
+--- /dev/null
++++ b/sub/new.txt
+@@ -1,0 +1,1 @@
++fresh
+```
+
+Unlike `git status`, a snapshot does not empty the list. The comparison is with
+what `omo land` merges your change from: the change's last landing, or trunk when
+you started it. So the list is what you have not landed yet, and work that others
+landed in the meantime is not in it. `--queue <name>` compares with another queue.
+
+#### Deleting files
+
+Delete or rename a file in the workspace and land. `omo status` lists it with `D`,
+and the landing takes it off trunk and says so:
+
+```console
+$ omo land sub-1
+landed submission sub-1: Submission sub-1 landed in queue trunk
+reconciled/trunk: 12 file(s) merged clean, 0 carrying 0 conflict value(s)
+reconciled/trunk: 1 file(s) deleted: old.txt
+```
+
+Only a file the workspace had when you started it or last landed it counts as
+deleted. A workspace added without `--from` starts empty, so the trunk files it
+never had stay on trunk (ADR-0034).
+
+If someone else changed the file you deleted, or deleted the file you changed,
+the landing is refused with `modify/delete` and nothing lands. To delete the new
+version, copy it into your workspace, land, then delete it and land again.
+
+`omo push` does not carry deletions: the remote keeps the file and `omo` warns you.
+
 ### Stack surgery (`absorb` and `reorder`): not implemented yet
 
 The design (§5.9) calls for stacks of several changes, with `omo absorb` routing
@@ -250,6 +318,9 @@ way content enters a queue (`omo land`, `omo push`, `omo backport`):
 * **produced** — folding the landing onto the queue's *own* merged trunk
   (`reconciled/<queue>`) yields a conflict value;
 * **arriving** — the submission's content already contains one.
+
+The check looks at how a file is stored, not at its text (ADR-0032). A test or a
+document that contains `<<<<<<<` lines is not conflicted, and lands.
 
 Both apply to every file type: a line-driver conflict in a `.txt` or `.toml`
 counts exactly like a structural one in a `.rs`. Carrying is judged against the
@@ -903,7 +974,8 @@ the remaining two are deliberate omissions, not pending work:
 | `git cat-file -p` | `omo cat <id>` | Blob bytes, or a tree listing. |
 | `git repack -a -d` | `omo repack` | Folds loose objects and packs into one compressed pack (ADR-0024, ADR-0027) and prints its stored and uncompressed sizes; `--loose` reverses it for an older `omo`. Unreachable objects are kept. |
 | `git reflog expire` + `git gc --prune` | `omo op expire --keep N` + `omo gc` | Fold old op-log history into a checkpoint, then remove objects nothing names that are older than `--grace` (ADR-0029). |
-| `git diff` | `omo diff <base> <target>` | Unified-ish line diff. |
+| `git status` | `omo status` | Files the workspace changed since it last landed or started, snapshotted or not (ADR-0033). |
+| `git diff` | `omo diff` | The same changes as line diffs; `omo diff <base> <target>` compares two files. |
 | `git merge` | `omo merge <base> <left> <right>` | Three-way line merge; conflicts become values, exit non-zero. |
 | `git merge-file` | `omo merge-file <base> <left> <right>` | Tier-2 structural merge by extension, then kernel-checked (§6). |
 | `git update-ref` | `omo ref set <name> <commit>` | Appends a `SetRef` op to the log. |
@@ -1092,8 +1164,9 @@ reconciled/trunk: 3 file(s) merged clean, 0 carrying 0 conflict value(s)
 
 **Bridge the landing back into git.** `omo git bridge` writes one git commit per
 new trunk state since the last run, parented on the commit trunk came from, and
-fast-forwards `omo/trunk` (or `--branch <name>`) in the git repository. File
-modes and unchanged directories are carried over from the parent commit. The
+fast-forwards `omo/trunk` (or `--branch <name>`) in the git repository.
+Executable files and symlinks are written as such, and unchanged directories are
+reused from the parent commit. The
 commit subject is the submission title:
 
 ```console
@@ -1213,8 +1286,19 @@ d
 rebase: 1 conflict(s) carried
 ```
 
-The markers are a *rendering* of the conflict value; the structured conflict is
-the source of truth and travels with the change until someone resolves it.
+In a repository, the markers are a *rendering*. The stored conflict is a value
+with its base and both sides, and it travels with the change until someone
+resolves it (ADR-0032). In practice:
+
+- `omo switch reconciled/trunk` writes a carried conflict as a marker block. Edit
+  the block away and land the change to resolve it, or leave it and it is still
+  the same value.
+- If you remove only some of a block's markers, `omo submit` and `omo land` stop
+  and name the file, so a half-finished resolution cannot land.
+- If the file's own text contains seven-character markers, the real conflict is
+  written with longer ones, such as `<<<<<<<< left`. They stay that long in
+  this working copy even if you delete that text.
+- Marker lines you type into a file that has no conflict are only text.
 
 ### Finding and resolving carried values: `omo conflicts` and `omo resolve` (ADR-0011)
 
@@ -1266,7 +1350,8 @@ verified: a fresh materialization of reconciled/trunk (sha256:ff23…) no longer
 ```
 
 Guards: an empty resolution (which would delete both sides) is refused unless
-you pass `--allow-delete`; an edit that still contains marker lines is refused;
+you pass `--allow-delete`; an edit that still contains marker lines is refused
+unless you pass `--allow-markers` (for a file that is about markers);
 if `reconciled/<queue>` moves while you resolve, nothing is recorded. Pass
 `--pending` to submit the resolution for review instead of landing it. When a
 file carries several values, pick one with `--def` or `--index`.

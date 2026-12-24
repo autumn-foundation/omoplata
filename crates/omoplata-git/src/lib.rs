@@ -86,7 +86,8 @@ pub use export::{export_matches_source, export_repo, GitExport};
 pub use gate::{roundtrip_ok, verify_repo, GitReport};
 pub use gitdir::resolve_git_dir;
 pub use import::{
-    import_objects, import_objects_with_boundary, import_repo, mode_to_kind, GitImport,
+    import_objects, import_objects_with_boundary, import_repo, kind_to_mode, mode_to_kind,
+    GitImport,
 };
 pub use loose::{
     loose_path, oid_from_loose_path, pack_file_count, read_loose, walk_loose, write_loose,
@@ -94,7 +95,8 @@ pub use loose::{
 pub use map::{GitMap, MapEntry, MapKind};
 pub use native::{
     check_branch_writable, checked_out_branch, commit_tree, is_ancestor, update_branch,
-    write_git_commit, write_git_tree, write_git_tree_from, GitObjectSource, Signature, WriteStats,
+    write_git_commit, write_git_tree, write_git_tree_from, GitObjectSource, ParentTree, Signature,
+    WriteStats,
 };
 pub use object::{decode, encode, oid, GitCommit, GitObject, GitOid, GitTag, GitTreeEntry};
 pub use pack::{

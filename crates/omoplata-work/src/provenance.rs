@@ -15,8 +15,10 @@
 //! metadata, not repository state — losing one only means `omo resolve show`
 //! cannot print the base for that value.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use omoplata_algebra::{ConflictTerm, FileLine, FileTerm};
 use omoplata_store::{Blob, Object, Repository};
 use serde::{Deserialize, Serialize};
 
@@ -41,6 +43,11 @@ pub struct ConflictProvenance {
     pub onto: Vec<String>,
     /// The incoming change's lines (the block's right side).
     pub mine: Vec<String>,
+    /// Whether the value itself is stored in the tree, as a conflict object.
+    /// Records written before that existed lack the field; for them the only
+    /// copy of the value is marker text in a blob ([`LegacyValues`]).
+    #[serde(default)]
+    pub in_tree: bool,
 }
 
 /// The content key of a value with these two sides: the hex object id of a
@@ -73,6 +80,9 @@ fn record_path(dir: &Path, key: &str) -> PathBuf {
 
 /// Persist `record` under its content key (crash-atomic, idempotent).
 ///
+/// An existing record of a value held as marker text is kept: it is what
+/// identifies that value in the old trees that still hold it.
+///
 /// # Errors
 ///
 /// [`WorkError::Io`] if the directory or file cannot be written, and
@@ -84,6 +94,11 @@ pub fn save_provenance(repo: &Repository, record: &ConflictProvenance) -> Result
         source,
     })?;
     let path = record_path(&dir, &value_key(&record.onto, &record.mine));
+    if record.in_tree
+        && load_provenance(repo, &record.onto, &record.mine).is_some_and(|old| !old.in_tree)
+    {
+        return Ok(());
+    }
     let json = serde_json::to_vec_pretty(record).map_err(|e| WorkError::Decode(e.to_string()))?;
     omoplata_store::atomic_write(&path, &json).map_err(|e| WorkError::Io {
         path: path.clone(),
@@ -105,6 +120,111 @@ pub fn load_provenance(
     let path = record_path(&provenance_dir(repo), &value_key(left, right));
     let bytes = std::fs::read(path).ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+/// The conflicts recorded before trees could hold conflict values.
+///
+/// Their only copy is marker text in a landed file, indistinguishable by
+/// itself from a fixture or an example. The provenance record made when
+/// reconciliation produced each one tells them apart: marker text is a real
+/// conflict exactly when a record names its path and both its sides.
+#[derive(Debug, Default)]
+pub struct LegacyValues {
+    keys_by_path: HashMap<String, HashSet<String>>,
+}
+
+impl LegacyValues {
+    /// Load the records. Unreadable ones are skipped, as in
+    /// [`load_provenance`].
+    #[must_use]
+    pub fn load(repo: &Repository) -> Self {
+        let mut keys_by_path: HashMap<String, HashSet<String>> = HashMap::new();
+        let entries = std::fs::read_dir(provenance_dir(repo))
+            .into_iter()
+            .flatten();
+        for entry in entries.flatten() {
+            let record = std::fs::read(entry.path())
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<ConflictProvenance>(&bytes).ok());
+            if let Some(r) = record.filter(|r| !r.in_tree) {
+                let key = value_key(&r.onto, &r.mine);
+                keys_by_path.entry(r.path).or_default().insert(key);
+            }
+        }
+        Self { keys_by_path }
+    }
+
+    /// Whether some record names `path`.
+    #[must_use]
+    pub fn names(&self, path: &str) -> bool {
+        self.keys_by_path.contains_key(path)
+    }
+
+    /// The paths some record names.
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        self.keys_by_path.keys().map(String::as_str)
+    }
+
+    /// Turn the recorded conflicts in `path`'s marker text into values. Every
+    /// other file, and all other marker text, is returned as it is.
+    #[must_use]
+    pub fn lift(&self, path: &str, file: FileTerm) -> FileTerm {
+        let Some(keys) = self.keys_by_path.get(path) else {
+            return file;
+        };
+        if file.is_conflicted() {
+            return file;
+        }
+        let text = file.render();
+        let lines: Vec<&str> = text.split('\n').collect();
+        let mut out = Vec::with_capacity(lines.len());
+        let mut at = 0;
+        while let Some(line) = lines.get(at) {
+            if let Some((value, len)) = legacy_block(&lines[at..], keys) {
+                out.push(FileLine::Conflict(Box::new(value)));
+                at += len;
+            } else {
+                out.push(FileLine::Text((*line).to_owned()));
+                at += 1;
+            }
+        }
+        FileTerm::from_lines(out)
+    }
+}
+
+/// The recorded conflict whose marker block starts `lines`, and the number of
+/// lines it spans.
+fn legacy_block(lines: &[&str], keys: &HashSet<String>) -> Option<(ConflictTerm, usize)> {
+    let start = lines.first()?;
+    if !start.trim_start().starts_with("<<<<<<<") {
+        return None;
+    }
+    let sep = lines.iter().position(|l| l.trim_start() == "=======")?;
+    let end = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with(">>>>>>>"))
+        .filter(|end| *end > sep)?;
+    let side = |range: std::ops::Range<usize>| -> Vec<String> {
+        lines[range].iter().map(|l| (*l).to_owned()).collect()
+    };
+    let (left, right) = (side(1..sep), side(sep + 1..end));
+    if !keys.contains(&value_key(&left, &right)) {
+        return None;
+    }
+    // The old rendering left a definition's indentation on the start marker.
+    let indent = &start[..start.len() - start.trim_start().len()];
+    let lift = |mut side: Vec<String>| -> Vec<FileLine> {
+        if let Some(first) = side.first_mut() {
+            first.insert_str(0, indent);
+        }
+        side.into_iter().map(FileLine::Text).collect()
+    };
+    let value = ConflictTerm {
+        base: None,
+        left: lift(left),
+        right: lift(right),
+    };
+    Some((value, end + 1))
 }
 
 #[cfg(test)]
@@ -138,6 +258,7 @@ mod tests {
             change: "ws/w2".into(),
             base: Some("fn greeting() {}".into()),
             onto: lines(&["fn greeting() { 1 }"]),
+            in_tree: true,
             mine: lines(&["fn greeting() { 2 }"]),
         };
         save_provenance(&repo, &rec).unwrap();

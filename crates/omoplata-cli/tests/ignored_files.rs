@@ -79,6 +79,9 @@ fn walk(
             prefix.trim_end_matches('/').to_owned(),
             String::from_utf8_lossy(b.bytes()).into_owned(),
         )),
+        omoplata_store::Object::Conflict(file) => {
+            out.push((prefix.trim_end_matches('/').to_owned(), file.render()));
+        }
         omoplata_store::Object::Tree(t) => {
             for e in t.entries() {
                 walk(repo, &e.id, &format!("{prefix}{}/", e.name), out);
