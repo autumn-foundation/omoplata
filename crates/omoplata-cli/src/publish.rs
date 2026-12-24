@@ -388,10 +388,18 @@ pub(crate) fn cmd_publish(repo: Option<PathBuf>, request: Request) -> anyhow::Re
             Err(reason) => return Ok(Outcome::Conflict(reason)),
         };
         if parents.len() == 1 && parents[0].1 == tree {
-            return Ok(match plan {
-                Plan::Append { .. } => Outcome::UpToDate(parents[0].0),
-                _ => Outcome::Nothing,
-            });
+            if !matches!(plan, Plan::Append { .. }) {
+                return Ok(Outcome::Nothing);
+            }
+            let tip = parents[0].0;
+            // A change that adds nothing yet still joins the branch, or its later
+            // edits would be left out. Setting the ref again vouches for it too.
+            if changes.iter().any(|c| !on_branch.contains(c)) {
+                Published::record(&repo, &branch.name, changes.clone())?;
+                let note = format!("git publish {} to {}", tip.hex(), branch.name);
+                tx.log.set_ref(branch.held_ref(), held, Some(note));
+            }
+            return Ok(Outcome::UpToDate(tip));
         }
 
         let map_path = GitMap::path_in(&repo);

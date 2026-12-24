@@ -342,6 +342,29 @@ fn changes_of_a_stack_can_be_published_apart_or_together() {
 }
 
 #[test]
+fn a_change_that_adds_nothing_yet_still_joins_the_branch() {
+    let fix = Fixture::new();
+    fix.ok(&["new", "upper"]);
+    fix.edit("w/lib.rs", "n = 2", "n = 20");
+    fix.publish(&["upper", "-b", "pr"]).success();
+    // One change below, and one in a workspace newer than the branch.
+    fix.workspace("late");
+    for change in ["ws/w", "ws/late"] {
+        fix.publish(&[change, "-b", "pr"])
+            .success()
+            .stdout(predicate::str::contains("up to date"));
+    }
+    fix.edit("late/lib.rs", "n = 3", "n = 30");
+    fix.ok(&["switch", "ws/w", "--workspace", "w"]);
+    fix.edit("w/lib.rs", "n = 1", "n = 10");
+    fix.publish(&["upper", "-b", "pr"]).success();
+    let lib = fix.show("pr:lib.rs");
+    for edit in ["n = 10", "n = 20", "n = 30"] {
+        assert!(lib.contains(edit), "{edit} is missing: {lib}");
+    }
+}
+
+#[test]
 fn someone_elses_commit_is_never_taken_off_the_branch() {
     let fix = Fixture::new();
     fix.edit("w/lib.rs", "n = 1", "n = 10");
