@@ -11,7 +11,11 @@ mod check;
 mod dist;
 mod dogfood;
 mod edge;
+mod findings;
+mod fuzz;
+mod git;
 mod mergiraf;
+mod round_trip;
 mod validate;
 mod verus;
 mod ws;
@@ -69,6 +73,21 @@ enum Task {
         #[arg(long)]
         omo: Option<PathBuf>,
     },
+    /// Do random work with `omo` and compare every result with a model.
+    Fuzz(fuzz::Options),
+    /// Take real repositories from git to `omo` and back, and compare each step
+    /// with git.
+    RoundTrip(round_trip::Options),
+    /// File each finding of `fuzz` and `round-trip` as a GitHub issue, unless
+    /// one is open already (needs `gh` and `GH_TOKEN`).
+    ReportFindings {
+        /// Where the findings are. Default: `target/findings`.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Print the issues instead of filing them.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Run the Mergiraf-guarded tests with the pinned Mergiraf on PATH.
     Mergiraf {
         /// Install the pinned Mergiraf with `cargo install` when it is missing
@@ -117,7 +136,12 @@ fn run(task: Task) -> Result<()> {
         Task::Test => check::test(),
         Task::Coverage { fail_under, lcov } => check::coverage(fail_under, lcov.as_deref()),
         Task::Validate => validate::run(),
-        Task::Dogfood { omo } => dogfood::run(omo),
+        Task::Dogfood { omo } => dogfood::run(omo.as_deref()),
+        Task::Fuzz(options) => fuzz::run(&options),
+        Task::RoundTrip(options) => round_trip::run(&options),
+        Task::ReportFindings { dir, dry_run } => {
+            findings::report(&dir.unwrap_or_else(findings::default_dir), dry_run)
+        }
         Task::Mergiraf { install } => mergiraf::run(install),
         Task::Verus { step } => verus::run(step),
         Task::Dist {
@@ -148,6 +172,12 @@ mod tests {
             "cargo-xtask validate",
             "cargo-xtask dogfood",
             "cargo-xtask dogfood --omo target/release/omo",
+            "cargo-xtask fuzz --minutes 45",
+            "cargo-xtask fuzz --minutes 2 --seed 1",
+            "cargo-xtask fuzz --replay case.txt",
+            "cargo-xtask round-trip",
+            "cargo-xtask round-trip --repo https://localhost/r.git --at abc --commits 9",
+            "cargo-xtask report-findings",
             "cargo-xtask mergiraf --install",
             "cargo-xtask verus all",
             "cargo-xtask dist --target x86_64-pc-windows-msvc",

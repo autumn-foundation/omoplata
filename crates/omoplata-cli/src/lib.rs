@@ -2239,6 +2239,23 @@ pub(crate) fn land_core(
     ids: &[String],
     queue: &str,
 ) -> anyhow::Result<LandReport> {
+    for _ in 0..LAND_ATTEMPTS {
+        if let Some(report) = try_land(repo, ids, queue)? {
+            return Ok(report);
+        }
+    }
+    anyhow::bail!(
+        "the submitted changes kept moving while they were being checked; nothing landed, run \
+         it again"
+    )
+}
+
+/// How often [`land_core`] checks a submission again because its content moved.
+const LAND_ATTEMPTS: usize = 5;
+
+/// One attempt of [`land_core`]: `None`, with nothing recorded, if another
+/// process moved a change after the gates looked at it.
+fn try_land(repo: &Repository, ids: &[String], queue: &str) -> anyhow::Result<Option<LandReport>> {
     let queue = queue.to_owned();
     let registry = QueueRegistry::load(QueueRegistry::path_in(repo))?;
     let policy = registry.resolve(&queue)?;
@@ -2320,41 +2337,41 @@ pub(crate) fn land_core(
     // *structurally* — sharper than the definition-support batch check: two
     // line-disjoint edits to one definition merge, incompatible ones become
     // conflict values (§5.4) instead of refusing the batch.
-    let rec = reconcile_core(
-        repo,
-        &registry,
-        &log,
-        &policy,
-        &subs,
-        &std::collections::BTreeMap::new(),
-    )?;
-    if rec.carried > 0 && !policy.allow_carried {
-        anyhow::bail!(
-            "queue {} refuses carried conflict values ({} after reconciling the landing); \
-             land on a permissive queue or resolve the conflicting definition(s) first: {}",
-            policy.name,
-            rec.carried,
-            rec.conflicted.join(", ")
-        );
-    }
-
-    // Land each submission (per-change refs) and advance the reconciled head in
-    // one locked transaction, so the merged trunk moves with the landing.
     let single = QueueGates {
         carried_values: gates.carried_values,
         validated: gates.validated,
         keyring: gates.keyring.clone(),
     };
-    let results = OpLog::mutate_locked(repo, |op_log| {
-        let mut out = Vec::with_capacity(subs.len());
-        for sub in &subs {
-            out.push(land_submission_in_queue(
-                sub, &policy, &single, &mut cg, op_log,
-            )?);
-        }
-        write_reconciled_head(op_log, &policy.name, &rec.tip);
-        Ok(out)
-    })?;
+    let advanced = advance_head(
+        repo,
+        &registry,
+        &policy,
+        &subs,
+        &std::collections::BTreeMap::new(),
+        &refs,
+        |op_log, rec| {
+            if rec.carried > 0 && !policy.allow_carried {
+                anyhow::bail!(
+                    "queue {} refuses carried conflict values ({} after reconciling the \
+                     landing); land on a permissive queue or resolve the conflicting \
+                     definition(s) first: {}",
+                    policy.name,
+                    rec.carried,
+                    rec.conflicted.join(", ")
+                );
+            }
+            subs.iter()
+                .map(|sub| {
+                    Ok(land_submission_in_queue(
+                        sub, &policy, &single, &mut cg, op_log,
+                    )?)
+                })
+                .collect::<anyhow::Result<Vec<_>>>()
+        },
+    )?;
+    let Some((rec, results)) = advanced else {
+        return Ok(None);
+    };
 
     // Mechanical backport offers (ADR-0009): every sibling queue this landing
     // did not target. The offer is advisory; `omo backport` carries the
@@ -2373,7 +2390,7 @@ pub(crate) fn land_core(
         })
         .collect();
 
-    Ok(LandReport {
+    Ok(Some(LandReport {
         queue: policy.name.clone(),
         landed: results
             .iter()
@@ -2385,7 +2402,7 @@ pub(crate) fn land_core(
             .as_ref()
             .map(|_| gates.validated == Some(true)),
         backports,
-    })
+    }))
 }
 
 /// `omo reconcile <id...>` — fold several submissions into one merged tree
@@ -2695,6 +2712,42 @@ fn trunk_files(
     queue_base_files(repo, registry, refs, queue, None)
 }
 
+/// Merge `subs` onto the queue's head and advance the head, in one hold of the
+/// repository lock.
+///
+/// The head the merge starts from is read under the lock that covers the write.
+/// Read any earlier, a landing that finishes in between would be overwritten:
+/// both would succeed, and the head would hold only one of them.
+///
+/// `record` appends what else belongs to the landing, and may refuse it.
+/// `checked` is the refs the caller's gates looked at. If a change of `subs` has
+/// another tip by now, this records nothing and returns `None`.
+fn advance_head<T>(
+    repo: &Repository,
+    registry: &QueueRegistry,
+    policy: &QueuePolicy,
+    subs: &[Submission],
+    base_queues: &std::collections::BTreeMap<ChangeId, String>,
+    checked: &std::collections::BTreeMap<String, CommitId>,
+    record: impl FnOnce(&mut OpLog, &Reconciliation) -> anyhow::Result<T>,
+) -> anyhow::Result<Option<(Reconciliation, T)>> {
+    let _guard = repo.lock()?;
+    let path = oplog_path(repo);
+    let mut log = OpLog::load(&path)?;
+    let refs = log.refs_now();
+    let mut changes = subs.iter().flat_map(|sub| &sub.changes);
+    if changes.any(|change| refs.get(change.as_str()) != checked.get(change.as_str())) {
+        return Ok(None);
+    }
+    let rec = reconcile_core(repo, registry, &log, policy, subs, base_queues)?;
+    let first = log.next_seq();
+    let out = record(&mut log, &rec)?;
+    write_reconciled_head(&mut log, &policy.name, &rec.tip);
+    log.close_step(first);
+    log.save(&path)?;
+    Ok(Some((rec, out)))
+}
+
 /// Point `reconciled/<queue>` at a merged tree, appending a `SetRef` op.
 fn write_reconciled_head(op_log: &mut OpLog, queue: &str, tip: &ObjectId) {
     op_log.set_ref(
@@ -2702,6 +2755,12 @@ fn write_reconciled_head(op_log: &mut OpLog, queue: &str, tip: &ObjectId) {
         Some(CommitId::new(tip.to_string())),
         None,
     );
+}
+
+/// The error of a command that does not try again after [`advance_head`] found
+/// a change moved.
+fn moved_meanwhile() -> &'static str {
+    "a submitted change moved while it was being checked; nothing was recorded, run it again"
 }
 
 fn cmd_reconcile(
@@ -2718,30 +2777,27 @@ fn cmd_reconcile(
         .map(|id| load_submission(&repo, &SubmissionId::new(id)))
         .collect::<anyhow::Result<_>>()?;
 
-    let log = OpLog::load(oplog_path(&repo))?;
-    let rec = reconcile_core(
+    let refs = OpLog::load(oplog_path(&repo))?.refs_now();
+    let advanced = advance_head(
         &repo,
         &registry,
-        &log,
         &policy,
         &subs,
         &std::collections::BTreeMap::new(),
+        &refs,
+        |_, rec| {
+            // A strict queue keeps no carried values; a permissive one does (§5.4).
+            anyhow::ensure!(
+                rec.carried == 0 || policy.allow_carried,
+                "queue {} refuses carried conflict values ({} present after reconciliation); \
+                 reconcile against a permissive queue or resolve the conflicts first",
+                policy.name,
+                rec.carried
+            );
+            Ok(())
+        },
     )?;
-
-    // A strict queue keeps no carried values; a permissive one does (§5.4).
-    if rec.carried > 0 && !policy.allow_carried {
-        anyhow::bail!(
-            "queue {} refuses carried conflict values ({} present after reconciliation); \
-             reconcile against a permissive queue or resolve the conflicts first",
-            policy.name,
-            rec.carried
-        );
-    }
-
-    OpLog::mutate_locked(&repo, |op_log| {
-        write_reconciled_head(op_log, &policy.name, &rec.tip);
-        Ok(())
-    })?;
+    let (rec, ()) = advanced.with_context(moved_meanwhile)?;
 
     let code = if rec.carried > 0 {
         exit::CARRIED
@@ -2914,29 +2970,28 @@ fn cmd_backport(repo: Option<PathBuf>, id: String, to: String) -> anyhow::Result
     // it onto the target's merged trunk as a cherry-pick (base = the source
     // queue as the change was authored against it), refuse on a strict queue
     // if that would leave conflict values, and advance `reconciled/<to>`.
-    let rec = reconcile_core(
+    let advanced = advance_head(
         &repo,
         &registry,
-        &log,
         &policy,
         std::slice::from_ref(&sub),
         &source_queues,
+        &refs,
+        |op_log, rec| {
+            anyhow::ensure!(
+                rec.carried == 0 || policy.allow_carried,
+                "queue {} refuses carried conflict values ({} after reconciling the backport); \
+                 backport to a permissive queue or resolve the conflicting definition(s) first: {}",
+                policy.name,
+                rec.carried,
+                rec.conflicted.join(", ")
+            );
+            Ok(land_submission_in_queue(
+                &sub, &policy, &gates, &mut cg, op_log,
+            )?)
+        },
     )?;
-    if rec.carried > 0 && !policy.allow_carried {
-        anyhow::bail!(
-            "queue {} refuses carried conflict values ({} after reconciling the backport); \
-             backport to a permissive queue or resolve the conflicting definition(s) first: {}",
-            policy.name,
-            rec.carried,
-            rec.conflicted.join(", ")
-        );
-    }
-
-    let result = OpLog::mutate_locked(&repo, |op_log| {
-        let landed = land_submission_in_queue(&sub, &policy, &gates, &mut cg, op_log)?;
-        write_reconciled_head(op_log, &policy.name, &rec.tip);
-        Ok(landed)
-    })?;
+    let (rec, result) = advanced.with_context(moved_meanwhile)?;
     // Persist the certificates only once the backport has landed, so a refused
     // backport mutates nothing.
     save_submission(&repo, &sub)?;
@@ -3908,41 +3963,34 @@ fn land_pushed(
         }
     }
 
-    let rec = reconcile_core(
+    // The lock was released for validation, so a queued push may have arrived
+    // meanwhile: admit again, and store the record and land, under one hold of
+    // the lock (ADR-0026, W1/W6).
+    let advanced = advance_head(
         repo,
         &registry,
-        &log,
         &policy,
         std::slice::from_ref(submission),
         &std::collections::BTreeMap::new(),
+        &refs,
+        |op_log, rec| {
+            anyhow::ensure!(
+                rec.carried == 0 || policy.allow_carried,
+                "queue {} refuses carried conflict values ({} after reconciling the push): {}",
+                policy.name,
+                rec.carried,
+                rec.conflicted.join(", ")
+            );
+            let now = op_log.refs_now();
+            admit_pushed(repo, &now, &policy.name, submission, tips)?;
+            attest::require_unmoved(&now, tips)?;
+            save_submission(repo, submission)?;
+            Ok(land_submission_in_queue(
+                submission, &policy, &gates, &mut cg, op_log,
+            )?)
+        },
     )?;
-    if rec.carried > 0 && !policy.allow_carried {
-        anyhow::bail!(
-            "queue {} refuses carried conflict values ({} after reconciling the push): {}",
-            policy.name,
-            rec.carried,
-            rec.conflicted.join(", ")
-        );
-    }
-
-    // The lock was released for validation and reconciliation, so a queued
-    // push may have arrived meanwhile: admit again, and store the record and
-    // land, under one hold of the lock (ADR-0026, W1/W6).
-    let result = {
-        let _guard = repo.lock()?;
-        let log_path = oplog_path(repo);
-        let mut op_log = OpLog::load(&log_path)?;
-        let now = op_log.refs_now();
-        admit_pushed(repo, &now, &policy.name, submission, tips)?;
-        attest::require_unmoved(&now, tips)?;
-        save_submission(repo, submission)?;
-        let first = op_log.next_seq();
-        let landed = land_submission_in_queue(submission, &policy, &gates, &mut cg, &mut op_log)?;
-        write_reconciled_head(&mut op_log, &policy.name, &rec.tip);
-        op_log.close_step(first);
-        op_log.save(&log_path)?;
-        landed
-    };
+    let (rec, result) = advanced.with_context(moved_meanwhile)?;
     Ok(format!(
         "{} (reconciled/{} advanced to {})",
         result.message, policy.name, rec.tip
