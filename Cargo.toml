@@ -23,6 +23,15 @@ members = [
 lto = "fat"
 codegen-units = 1
 
+# What `cargo xtask fuzz` and `round-trip` test: fast enough for many cases, with
+# the assertions and overflow checks that a release build leaves out.
+[profile.checked]
+inherits = "release"
+lto = false
+codegen-units = 16
+debug-assertions = true
+overflow-checks = true
+
 [workspace.package]
 version = "0.1.0"
 edition = "2021"

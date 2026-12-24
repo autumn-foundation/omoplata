@@ -15,27 +15,21 @@ use std::path::{Path, PathBuf};
 
 use smop::prelude::*;
 
+use crate::git::{set_executable, symlink, Git, START};
 use crate::ws;
 
 /// The queue that refuses conflict values (the default for a registered queue).
 const STRICT: &str = "strict";
-/// The commit of the checkout under test, in the scratch git repository.
-const START: &str = "refs/heads/main";
 /// A line git writes around a conflict, and which our own tests and docs quote.
 const MARKER: &str = "^(<<<<<<<|>>>>>>>)";
 
 /// Build the debug `omo`, or take `omo`, and run the whole workflow with it.
-pub fn run(omo: Option<PathBuf>) -> Result<()> {
+pub fn run(omo: Option<&Path>) -> Result<()> {
     ensure!(
         cfg!(unix),
         "dogfood needs a filesystem with executable bits and symlinks"
     );
-    let omo = match omo {
-        Some(omo) => omo
-            .canonicalize()
-            .with_context(|| format!("no omo binary at {}", omo.display()))?,
-        None => ws::build_debug_omo()?,
-    };
+    let omo = ws::omo_or_build(omo, ws::build_debug_omo)?;
     let dir = fs::temp_dir()?;
     workflow(&Run::new(dir.path(), omo, &ws::root())?)?;
     println!("✓ dogfood: import, edit, land, backport, bridge and push all match git");
@@ -303,93 +297,6 @@ impl Run {
     }
 }
 
-/// A bare git repository, driven without the caller's settings and without the
-/// variables git sets for a hook.
-struct Git {
-    repo: PathBuf,
-}
-
-impl Git {
-    fn init(repo: PathBuf) -> Result<Self> {
-        fs::create_dir_all(&repo)?;
-        let git = Self { repo };
-        git.run(&["init", "-q", "--bare"])?;
-        git.run(&["symbolic-ref", "HEAD", START])?;
-        Ok(git)
-    }
-
-    fn cmd(&self, args: &[&str]) -> sh::CommandBuilder {
-        let mut cmd = sh::cmd("git")
-            .dir(&self.repo)
-            .env("GIT_DIR", &self.repo)
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE");
-        for setting in [
-            "core.autocrlf=false",
-            "core.excludesFile=/dev/null",
-            "core.quotePath=false",
-            "user.name=dogfood",
-            "user.email=dogfood@localhost",
-            "commit.gpgSign=false",
-            "push.negotiate=false",
-        ] {
-            cmd = cmd.args(["-c", setting]);
-        }
-        cmd.args(args)
-    }
-
-    fn run(&self, args: &[&str]) -> Result<()> {
-        self.cmd(args).run()
-    }
-
-    fn lines(&self, args: &[&str]) -> Result<Vec<String>> {
-        self.cmd(args).output_lines()
-    }
-
-    /// `git <args>` over the files in `dir`, with an index of its own.
-    fn over(&self, dir: &Path, args: &[&str]) -> sh::CommandBuilder {
-        self.cmd(args)
-            .dir(dir)
-            .env("GIT_WORK_TREE", dir)
-            .env("GIT_INDEX_FILE", self.repo.join("dogfood-index"))
-    }
-
-    /// Write the files of `rev` to the new directory `dir`.
-    fn export(&self, rev: &str, dir: &Path) -> Result<()> {
-        fs::create_dir_all(dir)?;
-        self.over(dir, &["read-tree", rev]).run()?;
-        self.over(dir, &["checkout-index", "-a"]).run()
-    }
-
-    /// The tree git records for the files in `dir`, less the ignored ones.
-    fn tree_of(&self, dir: &Path) -> Result<String> {
-        self.over(dir, &["read-tree", "--empty"]).run()?;
-        self.over(dir, &["add", "-A"]).run()?;
-        Ok(self.over(dir, &["write-tree"]).output()?.trim().to_string())
-    }
-
-    /// Commit the files in `dir` on top of `parent`, and return the commit.
-    fn commit(&self, dir: &Path, parent: &str) -> Result<String> {
-        let tree = self.tree_of(dir)?;
-        let args = ["commit-tree", &tree, "-p", parent, "-m", "From git"];
-        Ok(self.cmd(&args).output()?.trim().to_string())
-    }
-
-    /// Fail, naming every file that differs, unless `rev` holds what git
-    /// records for the files in `dir`. `what` names the side `omo` produced.
-    fn expect_same(&self, what: &str, rev: &str, dir: &Path) -> Result<()> {
-        let tree = self.tree_of(dir)?;
-        let diff = self.lines(&["diff-tree", "-r", "--no-renames", &tree, rev])?;
-        ensure!(
-            diff.is_empty(),
-            "{what} differs from git in {} file(s):\n{}",
-            diff.len(),
-            diff.join("\n")
-        );
-        Ok(())
-    }
-}
-
 /// The `A`, `M` and `D` lines of `omo status` as git's `--name-status` lines.
 fn status_changes(status: &str) -> Vec<String> {
     status
@@ -412,31 +319,6 @@ fn only_in<'a>(a: &'a [String], b: &[String]) -> Vec<&'a str> {
         .filter(|item| !b.contains(item))
         .map(String::as_str)
         .collect()
-}
-
-#[cfg(unix)]
-fn set_executable(path: &Path, executable: bool) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = if executable { 0o755 } else { 0o644 };
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-        .with_context(|| format!("cannot change the mode of {}", path.display()))
-}
-
-#[cfg(unix)]
-fn symlink(target: &str, link: &Path) -> Result<()> {
-    std::os::unix::fs::symlink(target, link)
-        .with_context(|| format!("cannot create the symlink {}", link.display()))
-}
-
-// `run` refuses to start on other systems; these let the crate build there.
-#[cfg(not(unix))]
-fn set_executable(_: &Path, _: bool) -> Result<()> {
-    bail!("no executable bits on this system")
-}
-
-#[cfg(not(unix))]
-fn symlink(_: &str, _: &Path) -> Result<()> {
-    bail!("no portable symlinks on this system")
 }
 
 #[cfg(all(test, unix))]

@@ -159,7 +159,8 @@ fn indent_of(c: &ConflictTerm) -> Option<&str> {
 
 /// A side as the structural driver's rendering and its [`Conflict`] agree on
 /// it: the driver cuts a definition's indentation off its first line, and
-/// renders a deleted definition as one blank line.
+/// before ADR-0039 it rendered a deleted definition as one blank line, which
+/// stored values can still hold.
 ///
 /// [`Conflict`]: omoplata_algebra::Conflict
 fn bare(side: &[FileLine]) -> Vec<FileLine> {
