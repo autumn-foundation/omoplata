@@ -1,0 +1,214 @@
+//! `omo dup`: likely duplicate work (§5.7). Between workspaces it compares only
+//! the definitions each one newly wrote (ADR-0038); given files, everything in
+//! them.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::PathBuf;
+
+use anyhow::Context;
+use omoplata_identity::ChangeId;
+use omoplata_sem::{
+    duplicate_work, find_duplicates, new_definitions, Embedder, FileEdit, NewDefinition,
+    DEFAULT_DIM, IN_FLIGHT_DIM,
+};
+use omoplata_store::{EntryKind, Object, ObjectId, Repository};
+use omoplata_work::{
+    copied_from, diff_trees, FileChange, FileVersion, OpLog, Workspace, WorkspaceRegistry,
+};
+
+use crate::changes::{parse_id, text, to_stdout, Base, Bases};
+use crate::{embed_corpus, oplog_path, resolve, with_embedder};
+
+/// `omo dup <file.rs>...`: every pair of similar definitions in `files`.
+pub(crate) fn cmd_dup_files(files: &[PathBuf], threshold: f32, real: bool) -> anyhow::Result<()> {
+    with_embedder(real, DEFAULT_DIM, |embedder| {
+        let (corpus, labels) = embed_corpus(embedder, files)?;
+        let dups = find_duplicates(&corpus, threshold);
+        to_stdout(|out| {
+            if dups.is_empty() {
+                writeln!(out, "no likely duplicate definitions")?;
+            }
+            for (i, j, score) in dups {
+                writeln!(out, "{score:.2}  {} ~ {}", labels[i], labels[j])?;
+            }
+            Ok(())
+        })
+    })
+}
+
+/// One side of a [`Flag`].
+struct Side {
+    workspace: String,
+    /// The change of the workspace's stack that has the definition.
+    change: ChangeId,
+    /// Whether that is the change the workspace is on.
+    current: bool,
+    definition: NewDefinition,
+}
+
+/// Two workspaces that seem to have written the same thing.
+struct Flag<'a> {
+    left: &'a Side,
+    right: &'a Side,
+    score: f32,
+}
+
+/// `omo dup [--queue Q]`: definitions that two workspaces both newly wrote.
+pub(crate) fn cmd_dup_workspaces(
+    repo: Option<PathBuf>,
+    queue: &str,
+    threshold: f32,
+    real: bool,
+) -> anyhow::Result<()> {
+    let repo = Repository::open(resolve(repo)?)?;
+    let reg = WorkspaceRegistry::load(WorkspaceRegistry::path_in(&repo))?;
+    let bases = Bases::load(&repo, queue)?;
+    let log = OpLog::load(oplog_path(&repo))?;
+    with_embedder(real, IN_FLIGHT_DIM, |embedder| {
+        let mut sides: Vec<Vec<Side>> = Vec::new();
+        for ws in reg.workspaces() {
+            if ws.working_dir.is_dir() {
+                sides.push(written_in(&repo, &bases, &log, ws, embedder, threshold)?);
+            } else {
+                eprintln!(
+                    "note: skipped workspace {}: its working directory {} is missing",
+                    ws.name,
+                    ws.working_dir.display()
+                );
+            }
+        }
+        let definitions: Vec<Vec<NewDefinition>> = sides
+            .iter()
+            .map(|s| s.iter().map(|side| side.definition.clone()).collect())
+            .collect();
+        let flags: Vec<Flag<'_>> = duplicate_work(&definitions, threshold)
+            .into_iter()
+            .map(|d| Flag {
+                left: &sides[d.left.0][d.left.1],
+                right: &sides[d.right.0][d.right.1],
+                score: d.score,
+            })
+            .collect();
+        eprintln!(
+            "compared {} new definition(s) in {} workspace(s)",
+            definitions.iter().map(Vec::len).sum::<usize>(),
+            definitions.len()
+        );
+        to_stdout(|out| write_flags(out, &flags))
+    })
+}
+
+fn write_flags(out: &mut dyn Write, flags: &[Flag<'_>]) -> anyhow::Result<()> {
+    if flags.is_empty() {
+        writeln!(out, "no likely duplicate definitions")?;
+    }
+    for Flag { left, right, score } in flags {
+        writeln!(out, "{score:.2}  {} ~ {}", label(left), label(right))?;
+    }
+    Ok(())
+}
+
+/// `workspace alice (src/lib.rs:Foo::load)`, with the change if it is another
+/// one of the workspace's stack.
+fn label(side: &Side) -> String {
+    let change = if side.current {
+        String::new()
+    } else {
+        format!(", change {}", side.change)
+    };
+    format!(
+        "workspace {}{change} ({}:{})",
+        side.workspace, side.definition.path, side.definition.def.path
+    )
+}
+
+/// What `ws` newly wrote: its working copy, and the other changes of its stack.
+fn written_in(
+    repo: &Repository,
+    bases: &Bases<'_>,
+    log: &OpLog,
+    ws: &Workspace,
+    embedder: &dyn Embedder,
+    threshold: f32,
+) -> anyhow::Result<Vec<Side>> {
+    let mut sides = Vec::new();
+    let mut add = |change: &ChangeId, base: &Base, files: &[FileChange]| -> anyhow::Result<()> {
+        if base.expired {
+            eprintln!(
+                "note: where {change} started has expired from the op log, so only its edits \
+                 since its last snapshot are compared"
+            );
+        }
+        // A workspace started from someone's change holds their definitions too.
+        let copied = copied_from(log, change)
+            .map(|tree| parse_id(tree.as_str()))
+            .transpose()?;
+        let edits = rust_edits(repo, files, copied.as_ref())?;
+        let written = new_definitions(embedder, &edits, threshold)?;
+        sides.extend(written.into_iter().map(|definition| Side {
+            workspace: ws.name.clone(),
+            change: change.clone(),
+            current: *change == ws.change,
+            definition,
+        }));
+        Ok(())
+    };
+
+    let base = bases.of(&ws.change)?;
+    add(&ws.change, &base, &bases.changes(ws, &base)?.changes)?;
+    for entry in log.graph().stack_of(&ws.change) {
+        if entry.change != ws.change {
+            let base = bases.of(&entry.change)?;
+            let tip = parse_id(entry.tip.as_str())?;
+            let files = diff_trees(repo, base.tree.as_ref(), Some(&tip))?;
+            add(&entry.change, &base, &files)?;
+        }
+    }
+    Ok(sides)
+}
+
+/// The Rust files among `files`, with their text before and after. `copied` is
+/// one more tree the change started from.
+fn rust_edits(
+    repo: &Repository,
+    files: &[FileChange],
+    copied: Option<&ObjectId>,
+) -> anyhow::Result<Vec<FileEdit>> {
+    let files = files.iter().filter(|f| f.path.ends_with(".rs"));
+    let copied: BTreeMap<String, FileVersion> = diff_trees(repo, None, copied)?
+        .into_iter()
+        .filter_map(|c| Some((c.path, c.new?)))
+        .collect();
+    files
+        .map(|file| {
+            let versions = file.old.iter().chain(copied.get(&file.path));
+            let old = versions.map(|v| source(repo, v));
+            Ok(FileEdit {
+                path: file.path.clone(),
+                old: old
+                    .filter_map(Result::transpose)
+                    .collect::<Result<_, _>>()?,
+                new: match &file.new {
+                    Some(version) => source(repo, version)?,
+                    None => None,
+                },
+            })
+        })
+        .collect()
+}
+
+/// The text of a source file. `None` for anything else, and for a file with
+/// conflicts: both sides of one are other people's work.
+fn source(repo: &Repository, version: &FileVersion) -> anyhow::Result<Option<String>> {
+    if !matches!(version.kind, EntryKind::Blob | EntryKind::Executable) {
+        return Ok(None);
+    }
+    let object = repo
+        .read_object(&version.id)
+        .with_context(|| format!("reading {}", version.id))?;
+    Ok(match object {
+        Object::Blob(blob) => text(blob.bytes()).map(str::to_owned),
+        Object::Tree(_) | Object::Conflict(_) => None,
+    })
+}

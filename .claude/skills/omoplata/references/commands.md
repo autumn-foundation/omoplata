@@ -162,7 +162,8 @@ omo revset 'landed(trunk) & ~landed(release-1.2)'
 
 | Command | What it does |
 |---|---|
-| `omo dup <files...> [--threshold T] [--real-embeddings] [--repo DIR]` | Flag likely duplicate work across Rust files by embedding similarity. Empty file list scans all registered workspaces. |
+| `omo dup [--queue Q] [--threshold T] [--real-embeddings] [--repo DIR]` | Flag work that two workspaces are both doing: compares the Rust definitions each one newly wrote, not what it only edited, moved or took over with `--from` (ADR-0038). |
+| `omo dup <files...> [--threshold T] [--real-embeddings]` | Flag similar definitions among everything in the given Rust files. |
 | `omo similar <query> <files...> [--real-embeddings]` | Rank definitions across the given Rust files by similarity to `<query>`, printing the top-k as `<score> <file>:<def>`. |
 
 Default embeddings are a deterministic offline hashing stand-in; `--real-embeddings`

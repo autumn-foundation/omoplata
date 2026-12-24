@@ -1214,8 +1214,8 @@ fn dup_scans_live_workspaces_across_agents() {
     let ws1_dir = tempfile::tempdir().unwrap();
     let ws2_dir = tempfile::tempdir().unwrap();
 
-    let code1 = "fn calculate_total(items: &[i32]) -> i32 {\n    let mut sum = 0;\n    for x in items { sum += x; }\n    sum\n}\n";
-    let code2 = "fn calculate_total(items: &[i32]) -> i32 {\n    let mut sum = 0;\n    for x in items { sum += x; }\n    sum\n}\n";
+    let code1 = "fn calculate_total(items: &[i32]) -> i32 {\n    let mut sum = 0;\n    for x in items {\n        if *x > 0 {\n            sum += x;\n        }\n    }\n    sum\n}\n";
+    let code2 = "fn calculate_total(items: &[i32]) -> i32 {\n    let mut sum = 0;\n    for x in items {\n        if *x > 0 {\n            sum += x;\n        }\n    }\n    sum\n}\n";
 
     std::fs::write(ws1_dir.path().join("calc_a.rs"), code1).unwrap();
     std::fs::write(ws2_dir.path().join("calc_b.rs"), code2).unwrap();

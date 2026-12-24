@@ -172,7 +172,7 @@ directory); `init`/`status` take a positional path.
 
 | Command | Description | Example |
 |---------|-------------|---------|
-| `omo dup [file.rs]... [--threshold T]` | Flag likely duplicate definitions across active workspaces or specified files (convergent work before textual collision). | `omo dup` |
+| `omo dup [file.rs]... [--threshold T]` | Flag work that two workspaces are both doing, before it collides: compares the definitions each one newly wrote (ADR-0038). Given files, compares everything in them. | `omo dup` |
 | `omo similar <query> <file.rs>... [--top K]` | Rank definitions by similarity to a free-text query. | `omo similar "area of rectangle" a.rs` |
 
 
