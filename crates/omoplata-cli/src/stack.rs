@@ -6,6 +6,7 @@
 //! stack, supplies the merge, records one [`OpKind::Restack`] per step, and
 //! brings the working copy along.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -126,6 +127,26 @@ pub(crate) fn other_editor<'a>(
     reg.workspaces()
         .iter()
         .find(|ws| ws.name != me && names.contains(&ws.change))
+}
+
+/// The pairs of workspaces that are editing the same stack, which should be none.
+pub(crate) fn shared_stacks(
+    reg: &WorkspaceRegistry,
+    graph: &SavedGraph,
+) -> BTreeSet<(String, String)> {
+    let mut pairs = BTreeSet::new();
+    for ws in reg.workspaces() {
+        let names = graph.stack_names(&ws.change);
+        if names.len() < 2 {
+            continue;
+        }
+        for other in reg.workspaces() {
+            if ws.name < other.name && names.contains(&other.change) {
+                pairs.insert((ws.name.clone(), other.name.clone()));
+            }
+        }
+    }
+    pairs
 }
 
 /// Refuse to put the workspace `me` on `change` if that is part of a stack that

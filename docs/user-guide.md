@@ -1000,6 +1000,10 @@ When a snapshot is undone, the workspace's files go back with it. Edits that are
 not in a snapshot yet are kept. If they do not apply to the older files, the undo
 is refused and nothing changes.
 
+An undo is also refused if two workspaces would end up editing the same stack.
+That can happen when you undo an undo after another workspace switched to one of
+the changes. Switch one workspace to another change first.
+
 ### Expiring history and collecting garbage (ADR-0029)
 
 Every snapshot stays in the store as long as the op log names it, and the log

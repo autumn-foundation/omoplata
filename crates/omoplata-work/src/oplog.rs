@@ -827,11 +827,13 @@ impl OpLog {
     /// directly by a ref.
     ///
     /// Undone operations count: undoing one moves refs, not the working copy.
+    /// But a change's name can be used again once `omo new` or `omo split` is
+    /// undone, and then the start is that of the change in effect (J10).
     #[must_use]
     pub fn start_of(&self, change: &str) -> Option<(u64, ChangeStart)> {
         let mut starts = self.checkpointed_starts();
-        for op in &self.ops {
-            record_start(&mut starts, op);
+        for (op, active) in self.ops.iter().zip(self.active(u64::MAX)) {
+            record_start(&mut starts, op, active);
         }
         starts.remove(change)
     }
@@ -884,8 +886,11 @@ impl OpLog {
         // changes with a ref at the horizon keep the view itself; any other
         // reads as `Expired` if a kept operation brings it back.
         let mut starts = self.checkpointed_starts();
-        for op in self.ops.iter().take_while(|op| op.seq < to) {
-            record_start(&mut starts, op);
+        // No kept undo crosses the horizon, so what is in effect now stays so.
+        for (op, active) in self.ops.iter().zip(self.active(to - 1)) {
+            if op.seq < to {
+                record_start(&mut starts, op, active);
+            }
         }
         let authored: BTreeMap<String, u64> = starts
             .iter()
@@ -1109,7 +1114,8 @@ impl OpLog {
 }
 
 /// Update `starts` with what `op` says about the change whose ref it moves.
-fn record_start(starts: &mut BTreeMap<String, (u64, ChangeStart)>, op: &Operation) {
+/// `active` says whether `op` is in effect.
+fn record_start(starts: &mut BTreeMap<String, (u64, ChangeStart)>, op: &Operation, active: bool) {
     match &op.kind {
         OpKind::Switch {
             change,
@@ -1159,7 +1165,12 @@ fn record_start(starts: &mut BTreeMap<String, (u64, ChangeStart)>, op: &Operatio
         OpKind::Rebase { change, .. } => forget_held(starts, change.as_str()),
         // Every change of a stack started where the stack did. That is what the
         // bottom one is merged from, whichever change that is by now.
-        OpKind::Restack { before, after, .. } => {
+        OpKind::Restack {
+            verb,
+            before,
+            after,
+            ..
+        } => {
             let origin = before.iter().find_map(|e| starts.get(e.change.as_str()));
             let (seq, start) = origin.map_or_else(
                 || (op.seq, ChangeStart::default()),
@@ -1172,6 +1183,12 @@ fn record_start(starts: &mut BTreeMap<String, (u64, ChangeStart)>, op: &Operatio
                     (*seq, start)
                 },
             );
+            // A new change may have the name of one whose making was undone.
+            if let (true, StackVerb::New { change } | StackVerb::Split { rest: change, .. }) =
+                (active, verb)
+            {
+                starts.remove(change.as_str());
+            }
             for entry in after {
                 starts
                     .entry(entry.change.to_string())

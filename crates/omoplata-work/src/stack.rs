@@ -14,7 +14,7 @@
 //!
 //! [`reorder`], [`fold`], [`split`] and [`insert`] never change the tree at the
 //! top of what they touch. The rules are proved in
-//! `verus/omoplata_stack_model.rs` (J1-J8). Merging trees needs the merge
+//! `verus/omoplata_stack_model.rs` (J1-J10). Merging trees needs the merge
 //! drivers, so the caller passes the merge in.
 
 use omoplata_identity::{ChangeId, CommitId};

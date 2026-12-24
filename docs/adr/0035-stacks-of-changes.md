@@ -81,7 +81,14 @@ once the change below it moves, and what landing one change of a stack means.
 
 8. **One workspace edits a stack at a time.** A verb rewrites the whole stack and
    one working copy. A second one would be left behind, and its next snapshot
-   would take the rewrite back.
+   would take the rewrite back. This holds for undo too. Redoing a step can bring
+   a stack back around a change that another workspace has switched to since, and
+   such an undo is refused.
+
+9. **A change starts where the step that made it says.** A name is free again once
+   the step that made its change is undone. So where a change started, which its
+   landing base depends on, comes from the `new` or `split` in effect and not from
+   the first one of that name.
 
 ## Proofs
 
@@ -97,6 +104,8 @@ once the change below it moves, and what landing one change of a stack means.
 | J6 | A stack depends only on what its authors wrote; amending and taking it back restores it. |
 | J7 | A change lands none of the unlanded edits below it, a whole stack lands as its top tree, two changes end there in either order, and a change that only moved lands nothing. |
 | J8 | Undoing to an operation restores the state right after it, for every log. |
+| J9 | An undo never adds a second editor to a stack, and is refused only if it would. |
+| J10 | A change starts where the step in effect that made it says, and going back to an earlier one of that name brings its start back. |
 
 ## Alternatives
 
