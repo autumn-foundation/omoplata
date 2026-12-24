@@ -38,6 +38,10 @@ pub struct FileEdit {
 /// A definition that a change newly wrote.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewDefinition {
+    /// Which of its workspace's changes wrote it. Changes of a stack have their
+    /// own version of each file, so byte ranges compare only within one.
+    /// [`new_definitions`] sets 0.
+    pub change: usize,
     /// The file it is in.
     pub path: String,
     /// The definition.
@@ -102,6 +106,7 @@ pub fn new_definitions<E: Embedder + ?Sized>(
         for (def, kept) in new_defs.into_iter().zip(kept) {
             if !kept && is_compared(&def, new) {
                 candidates.push(NewDefinition {
+                    change: 0,
                     path: edit.path.clone(),
                     vector: embedder.embed(&definition_text(new, &def)),
                     def,
@@ -211,7 +216,10 @@ fn is_same_definition(x: &NewDefinition, y: &NewDefinition) -> bool {
 
 fn encloses(outer: &NewDefinition, inner: &NewDefinition) -> bool {
     let (o, i) = (&outer.def.byte_range, &inner.def.byte_range);
-    outer.path == inner.path && o != i && o.start <= i.start && i.end <= o.end
+    (outer.change, &outer.path) == (inner.change, &inner.path)
+        && o != i
+        && o.start <= i.start
+        && i.end <= o.end
 }
 
 #[cfg(test)]
@@ -374,6 +382,25 @@ mod tests {
         let found = duplicate_work(&[a, b], THRESHOLD);
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!((found[0].left, found[0].right), ((0, 0), (1, 0)));
+    }
+
+    #[test]
+    fn ranges_from_two_changes_of_a_stack_are_not_nested() {
+        // The lower change wrote the reader at the top of the file, and the upper
+        // one put a longer function in front of it.
+        let stack = |reader: &str, scale: &str| {
+            let lower = load(reader, "Line");
+            let upper = format!("{}{lower}", SCALE.repeat(2).replacen("scale", scale, 1));
+            let mut defs = wrote(&[edit("a.rs", None, Some(&lower))]);
+            let mut top = wrote(&[edit("a.rs", Some(&lower), Some(&upper))]);
+            top.truncate(1);
+            top[0].def.byte_range.end = upper.len();
+            top[0].change = 1;
+            defs.append(&mut top);
+            defs
+        };
+        let found = duplicate_work(&[stack("read", "grow"), stack("load", "zoom")], THRESHOLD);
+        assert_eq!(found.len(), 2, "{found:?}");
     }
 
     proptest! {

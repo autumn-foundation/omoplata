@@ -132,7 +132,7 @@ fn written_in(
     embedder: &dyn Embedder,
     threshold: f32,
 ) -> anyhow::Result<Vec<Side>> {
-    let mut sides = Vec::new();
+    let (mut sides, mut changes) = (Vec::new(), 0);
     let mut add = |change: &ChangeId, base: &Base, files: &[FileChange]| -> anyhow::Result<()> {
         if base.expired {
             eprintln!(
@@ -144,13 +144,17 @@ fn written_in(
         let copied = copied_from(log, change)
             .map(|tree| parse_id(tree.as_str()))
             .transpose()?;
-        let edits = rust_edits(repo, files, copied.as_ref())?;
+        let edits = rust_edits(repo, files, base.tree.as_ref(), copied.as_ref())?;
         let written = new_definitions(embedder, &edits, threshold)?;
+        changes += 1;
         sides.extend(written.into_iter().map(|definition| Side {
+            definition: NewDefinition {
+                change: changes,
+                ..definition
+            },
             workspace: ws.name.clone(),
             change: change.clone(),
             current: *change == ws.change,
-            definition,
         }));
         Ok(())
     };
@@ -168,34 +172,47 @@ fn written_in(
     Ok(sides)
 }
 
-/// The Rust files among `files`, with their text before and after. `copied` is
-/// one more tree the change started from.
+/// The Rust files among `files`, the change's differences from `base`, with
+/// their text before and after.
+///
+/// `copied` is one more tree the change started from. What it has and `base` has
+/// not is included even if the change dropped it, because a definition may have
+/// moved from there.
 fn rust_edits(
     repo: &Repository,
     files: &[FileChange],
+    base: Option<&ObjectId>,
     copied: Option<&ObjectId>,
 ) -> anyhow::Result<Vec<FileEdit>> {
-    let files = files.iter().filter(|f| f.path.ends_with(".rs"));
-    let copied: BTreeMap<String, FileVersion> = diff_trees(repo, None, copied)?
-        .into_iter()
-        .filter_map(|c| Some((c.path, c.new?)))
+    // Path to the versions before and the version after.
+    let mut versions: BTreeMap<&str, (Vec<&FileVersion>, Option<&FileVersion>)> = files
+        .iter()
+        .map(|f| (f.path.as_str(), (f.old.iter().collect(), f.new.as_ref())))
         .collect();
-    files
-        .map(|file| {
-            let versions = file.old.iter().chain(copied.get(&file.path));
-            let old = versions.map(|v| source(repo, v));
-            Ok(FileEdit {
-                path: file.path.clone(),
-                old: old
-                    .filter_map(Result::transpose)
-                    .collect::<Result<_, _>>()?,
-                new: match &file.new {
-                    Some(version) => source(repo, version)?,
-                    None => None,
-                },
-            })
+    let copied = match copied {
+        Some(copied) => diff_trees(repo, Some(copied), base)?,
+        None => Vec::new(),
+    };
+    for theirs in &copied {
+        // A path that is not in `files` is as `base` has it.
+        let ours = theirs.new.as_ref();
+        let (old, _) = versions
+            .entry(&theirs.path)
+            .or_insert_with(|| (ours.into_iter().collect(), ours));
+        old.extend(&theirs.old);
+    }
+    let rust = versions.into_iter().filter(|(p, _)| p.ends_with(".rs"));
+    rust.map(|(path, (old, new))| {
+        let old = old.into_iter().map(|v| source(repo, v));
+        Ok(FileEdit {
+            path: path.to_owned(),
+            old: old
+                .filter_map(Result::transpose)
+                .collect::<Result<_, _>>()?,
+            new: new.map(|v| source(repo, v)).transpose()?.flatten(),
         })
-        .collect()
+    })
+    .collect()
 }
 
 /// The text of a source file. `None` for anything else, and for a file with

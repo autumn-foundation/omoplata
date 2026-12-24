@@ -187,6 +187,17 @@ fn a_workspace_started_from_another_does_not_repeat_its_work() {
 }
 
 #[test]
+fn moving_work_taken_over_from_another_is_not_new() {
+    let f = Fixture::new();
+    f.workspace("a", &["--from", "trunk"]);
+    f.write("a", "teams.rs", &reader("load_teams", "Team"));
+    f.snapshot("a");
+    f.workspace("b", &["--from", "ws/a"]);
+    std::fs::rename(f.wc("b").join("teams.rs"), f.wc("b").join("readers.rs")).unwrap();
+    assert_eq!(dup(f.root()), NONE);
+}
+
+#[test]
 fn every_change_of_a_stack_is_compared() {
     let f = Fixture::new();
     f.workspace("a", &["--from", "trunk"]);
