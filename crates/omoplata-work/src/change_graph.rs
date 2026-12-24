@@ -677,6 +677,33 @@ mod tests {
     }
 
     #[test]
+    fn a_reused_name_starts_where_its_own_stack_did() {
+        let mut log = OpLog::new();
+        commit(&mut log, "a", "t1");
+        new_on(&mut log, "a", "b");
+        let first = log.next_seq() - 1;
+        log.undo().unwrap();
+        log.set_ref("a", None, None);
+        commit(&mut log, "z", "t2");
+        let second = log.next_seq() - 1;
+        new_on(&mut log, "z", "b");
+        commit(&mut log, "b", "t3");
+        let expired = |log: &OpLog| {
+            let mut log = log.clone();
+            log.expire(u64::MAX, u64::MAX);
+            log.start_of("b").map(|(seq, _)| seq)
+        };
+        assert_eq!(log.start_of("b").unwrap().0, second);
+        assert_eq!(expired(&log), Some(second));
+
+        // Going back to the first `b` brings its start back.
+        log.undo_to(first).unwrap();
+        assert_eq!(names(&log.graph(), "b"), ["a", "b"]);
+        assert_eq!(log.start_of("b").unwrap().0, 0);
+        assert_eq!(expired(&log), Some(0));
+    }
+
+    #[test]
     fn a_damaged_graph_is_refused() {
         let node = |parent: &str| ChangeNode {
             parent: Some(change(parent)),

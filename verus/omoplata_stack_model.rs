@@ -28,6 +28,11 @@
 //       moved -> `j7_*`
 //   J8  undoing back to an operation restores exactly the state after it, over
 //       every log, undone undos included -> `j8_*`
+//   J9  an undo never makes two workspaces editors of one stack: it is refused if
+//       it would, and one that is not refused adds no such pair -> `j9_*`
+//   J10 a change starts where the operation in effect that made it says, even if
+//       its name was used before, and going back brings an old start back
+//       -> `j10_*`
 //
 // J3-J7 look at one path at a time: a tree is the content at that path, an
 // opaque int, and `drive` is whatever the merge driver makes of a real three-way
@@ -1009,6 +1014,157 @@ pub proof fn j8_undo_to_restores_the_state(log: Log, n: int)
             assert(l[i] == log[i]);
         }
     }
+}
+
+// ------------------------------------------------------ one editor per stack --
+
+/// What the workspaces are editing, and the stack each change is in. Only stacks
+/// of two or more changes count: several workspaces may be on a change that is on
+/// its own.
+pub struct Editing {
+    pub on: IMap<int, int>,
+    pub stack: IMap<int, int>,
+}
+
+/// `shared_stacks`: whether `a` and `b` are editing the same stack.
+pub open spec fn shares(e: Editing, a: int, b: int) -> bool {
+    &&& a != b
+    &&& e.on.contains_key(a) && e.on.contains_key(b)
+    &&& e.stack.contains_key(e.on[a]) && e.stack.contains_key(e.on[b])
+    &&& e.stack[e.on[a]] == e.stack[e.on[b]]
+}
+
+pub open spec fn one_editor(e: Editing) -> bool {
+    forall|a: int, b: int| !#[trigger] shares(e, a, b)
+}
+
+pub open spec fn adds_a_pair(old: Editing, new: Editing) -> bool {
+    exists|a: int, b: int| #[trigger] shares(new, a, b) && !shares(old, a, b)
+}
+
+/// `cmd_op_undo`: `new` is where the undo leads.
+pub open spec fn checked_undo(old: Editing, new: Editing) -> Editing {
+    if adds_a_pair(old, new) {
+        old
+    } else {
+        new
+    }
+}
+
+pub proof fn j9_an_undo_keeps_one_editor_per_stack(old: Editing, new: Editing)
+    ensures
+        one_editor(old) ==> one_editor(checked_undo(old, new)),
+        !adds_a_pair(old, checked_undo(old, new)),
+{
+    let out = checked_undo(old, new);
+    assert forall|a: int, b: int| one_editor(old) implies !#[trigger] shares(out, a, b) by {
+        assert(!shares(old, a, b));
+    }
+}
+
+/// An undo that leads to one editor per stack goes through, also from a state
+/// that was already wrong.
+pub proof fn j9_an_undo_is_refused_only_for_a_shared_stack(old: Editing, new: Editing)
+    requires
+        one_editor(new),
+    ensures
+        checked_undo(old, new) == new,
+{
+}
+
+/// The check is needed: with workspace 1 on change 10 and workspace 2 moved there
+/// since, redoing "11 on top of 10" gives the stack two editors.
+pub proof fn j9_a_redo_can_lead_to_two_editors()
+    ensures
+        ({
+            let old = Editing { on: imap![1int => 10int, 2int => 10int], stack: imap![] };
+            let new = Editing {
+                on: imap![1int => 11int, 2int => 10int],
+                stack: imap![10int => 0int, 11int => 0int],
+            };
+            one_editor(old) && shares(new, 1, 2)
+        }),
+{
+}
+
+// ------------------------------------------------------- where a change starts --
+
+/// Where `what` says its new change starts, if it makes the change at hand
+/// (`omo new`, `omo split`).
+pub uninterp spec fn makes(what: int) -> Option<int>;
+
+pub open spec fn made_by(log: Log, k: int) -> Option<int> {
+    match log[k] {
+        Op::Do(what) => makes(what),
+        Op::Undo(_) => None,
+    }
+}
+
+/// `start_of` over the first `n` operations: an operation in effect that makes
+/// the change sets the start, and an undone one only gives a first one.
+pub open spec fn start(log: Log, n: int) -> Option<int>
+    decreases n,
+{
+    if n <= 0 {
+        None
+    } else {
+        let before = start(log, n - 1);
+        match made_by(log, n - 1) {
+            Some(origin) if active(log, n - 1) || before is None => Some(origin),
+            _ => before,
+        }
+    }
+}
+
+/// Operation `k` is in effect and made the change, and none after it did.
+pub open spec fn made_last(log: Log, k: int) -> bool {
+    &&& 0 <= k < log.len()
+    &&& active(log, k)
+    &&& made_by(log, k) is Some
+    &&& forall|i: int|
+        k < i < log.len() && #[trigger] active(log, i) ==> made_by(log, i) is None
+}
+
+pub proof fn j10_a_change_starts_where_it_was_made(log: Log, k: int, n: int)
+    requires
+        made_last(log, k),
+        k < n <= log.len(),
+    ensures
+        start(log, n) == made_by(log, k),
+    decreases n,
+{
+    if n > k + 1 {
+        j10_a_change_starts_where_it_was_made(log, k, n - 1);
+    }
+}
+
+/// Going back to when `k` had made the change gives the start it had then,
+/// whatever was made under its name since.
+pub proof fn j10_going_back_brings_the_start_back(log: Log, n: int, k: int)
+    requires
+        well_formed(log),
+        0 <= n <= log.len(),
+        made_last(log.take(n), k),
+    ensures
+        start(undo_to(log, n), undo_to(log, n).len() as int) == start(log.take(n), n),
+{
+    let (l, t) = (undo_to(log, n), log.take(n));
+    earlier_from(log, n, k, k + 1);
+    assert(l[k] == t[k]);
+    assert forall|i: int| k < i < l.len() && #[trigger] active(l, i) implies made_by(
+        l,
+        i,
+    ) is None by {
+        if i < n {
+            earlier_from(log, n, i, i + 1);
+            assert(l[i] == t[i]);
+            assert(active(t, i));
+        } else if i < log.len() {
+            taken_back(log, n, i);
+        }
+    }
+    j10_a_change_starts_where_it_was_made(l, k, l.len() as int);
+    j10_a_change_starts_where_it_was_made(t, k, n);
 }
 
 fn main() {

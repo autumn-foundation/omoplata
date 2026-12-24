@@ -15,7 +15,7 @@ use omoplata_work::{
 
 use crate::changes::{parse_id, to_stdout, write_change_line, write_file_diff, Bases};
 use crate::git_bridge::submission_of_note;
-use crate::stack::{conflicts_in, state_of, transact, Tx};
+use crate::stack::{conflicts_in, shared_stacks, state_of, transact, Tx};
 use crate::{
     implied_workspace, load_submission, oplog_path, resolve, resolve_workspace, tree_merge,
 };
@@ -339,11 +339,12 @@ fn write_state(
 /// Takes the workspaces along: one whose change no longer exists goes back to
 /// the change it was on, and files follow a change whose snapshot was undone.
 /// Edits not in a snapshot are kept if they still apply; if they do not, the
-/// undo is refused.
+/// undo is refused. So is one that would leave a stack with two editors.
 pub(crate) fn cmd_op_undo(repo: Option<PathBuf>, to: Option<u64>) -> anyhow::Result<()> {
     let repo = Repository::open(resolve(repo)?)?;
     let lines = transact(&repo, |tx| {
         let (refs, active) = (tx.log.refs_now(), tx.log.active(u64::MAX));
+        let shared = shared_stacks(&tx.reg, &tx.log.graph());
         let first = tx.log.next_seq();
         let targets = match to {
             None => tx.log.undo_step()?,
@@ -385,6 +386,16 @@ pub(crate) fn cmd_op_undo(repo: Option<PathBuf>, to: Option<u64>) -> anyhow::Res
         for ws in tx.reg.workspaces().to_vec() {
             let tips = (refs.get(ws.change.as_str()), &after);
             follow(tx, &ws, &toggled, tips, &mut lines)?;
+        }
+        // Another workspace may have switched to a change that was on its own and
+        // is in a stack again now (J9).
+        let now_shared = shared_stacks(&tx.reg, &tx.log.graph());
+        if let Some((a, b)) = now_shared.difference(&shared).next() {
+            anyhow::bail!(
+                "workspaces {a} and {b} would be editing the same stack, and a stack is edited in \
+                 one workspace at a time. Switch one of them to another change or remove it, then \
+                 undo again (nothing was undone)"
+            );
         }
         Ok(lines)
     })?;

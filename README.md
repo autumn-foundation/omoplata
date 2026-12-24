@@ -284,7 +284,7 @@ shipped** — recorded here so the reductions stay honest:
 - **Stacks are real (ADR-0035).** A workspace holds a chain of changes saved in
   the op log. Editing a lower one rebases those above it and carries conflicts
   as values, `omo absorb` / `reorder` / `split` / `fold` rewrite the stack, and a
-  change can land before the ones below it. J1-J8 are Verus-checked. A push does
+  change can land before the ones below it. J1-J10 are Verus-checked. A push does
   not carry the stack, only the trees.
 - **Conflicts-as-values propagate through the merge path** (§5.4, P3): the Rust
   structural driver merges at definition granularity **recursing into

@@ -301,6 +301,69 @@ fn undo_to_an_undone_operation_moves_the_workspace_there() {
     assert_eq!(fix.current(), "c");
 }
 
+/// Undoing an undo can bring a stack back around a change that another workspace
+/// has switched to since.
+#[test]
+fn an_undo_that_gives_a_stack_two_editors_is_refused() {
+    let fix = Fixture::new();
+    let v = fix.root().join("v");
+    let path = v.to_str().unwrap();
+    fix.ok(&["workspace", "add", "v", path, "--from", "trunk"]);
+    fix.w(&["new", "b"]);
+    fix.ok(&["op", "undo"]);
+    fix.ok(&["switch", "ws/w", "--workspace", "v"]);
+    let state = || (fix.ok(&["op", "log"]), fix.ok(&["workspace", "list"]));
+    let before = state();
+    fix.run(&["op", "undo"])
+        .code(2)
+        .stderr(predicate::str::contains("workspaces v and w"))
+        .stderr(predicate::str::contains("nothing was undone"));
+    assert_eq!(state(), before);
+
+    // What the message says to do works.
+    fix.ok(&["switch", "ws/v", "--workspace", "v"]);
+    fix.ok(&["op", "undo"]);
+    assert_eq!(fix.stack(), "ws/w, b");
+    assert_eq!(fix.current(), "b");
+}
+
+/// A change made under the name of an undone one starts where its own stack did.
+#[test]
+fn a_reused_change_name_starts_over() {
+    let fix = Fixture::new();
+    fix.w(&["new", "b"]);
+    fix.ok(&["op", "undo"]);
+    let base = fix.root().join("base");
+    std::fs::write(base.join("extra.txt"), "newer trunk\n").unwrap();
+    fix.ok(&["stack", "--workspace", "base"]);
+    fix.land("base2", &["ws/base"]);
+    fix.ok(&["workspace", "remove", "w"]);
+    std::fs::remove_dir_all(&fix.wc).unwrap();
+    let path = fix.wc.to_str().unwrap();
+    fix.ok(&["workspace", "add", "w", path, "--from", "trunk"]);
+    fix.edit("notes.txt", "a\n", "A\n");
+    fix.w(&["new", "b"]);
+    fix.edit("notes.txt", "e\n", "E\n");
+    fix.w(&["stack"]);
+    fix.w(&["reorder", "0"]);
+    assert_eq!(fix.diff("b"), ["-e", "+E"]);
+
+    // Trunk drops the file, and landing `b` does not bring it back.
+    std::fs::remove_file(base.join("extra.txt")).unwrap();
+    fix.ok(&["stack", "--workspace", "base"]);
+    fix.land("base3", &["ws/base"]);
+    fix.land("s", &["b"]);
+    let trunk = fix.trunk();
+    assert!(
+        trunk.iter().all(|(name, _)| name != "extra.txt"),
+        "{trunk:?}"
+    );
+    assert!(
+        trunk.iter().any(|(_, text)| text == "a\nb\nc\nd\nE\n"),
+        "{trunk:?}"
+    );
+}
+
 #[test]
 fn undo_to_an_unknown_operation_is_an_error() {
     let fix = Fixture::new();
