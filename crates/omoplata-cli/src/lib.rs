@@ -1841,8 +1841,8 @@ fn save_submission(repo: &Repository, sub: &Submission) -> anyhow::Result<()> {
 pub(crate) fn load_submission(repo: &Repository, id: &SubmissionId) -> anyhow::Result<Submission> {
     let path = submission_path(repo, id);
     let bytes = std::fs::read(&path).with_context(|| format!("submission {} not found", id))?;
-    let sub: Submission = serde_json::from_slice(&bytes)?;
-    Ok(sub)
+    serde_json::from_slice(&bytes)
+        .map_err(|e| WorkError::Decode(format!("submission {id}: {e}")).into())
 }
 
 /// `omo switch <target>` — repoint a workspace at another change and
@@ -4370,7 +4370,7 @@ fn cmd_cat(repo: Option<PathBuf>, id: String) -> anyhow::Result<()> {
         Ok(oid) => oid,
         // A git oid (or unique prefix) of an imported object resolves through
         // the persisted id map (#32).
-        Err(_) => omoplata_git::GitMap::load(&omoplata_git::GitMap::path_in(&repo))?
+        Err(_) => git_bridge::load_map(&omoplata_git::GitMap::path_in(&repo))?
             .get_by_prefix(&id)
             .map(|(_, entry)| entry.omo.clone())
             .with_context(|| {
@@ -4620,7 +4620,7 @@ fn short_omo(id: &str) -> String {
 /// `omo git id <oid>` — the omo id of an imported or bridged git object (#32).
 fn cmd_git_id(repo: Option<PathBuf>, oid: &str) -> anyhow::Result<()> {
     let repo = Repository::open(resolve(repo)?)?;
-    let map = omoplata_git::GitMap::load(&omoplata_git::GitMap::path_in(&repo))?;
+    let map = git_bridge::load_map(&omoplata_git::GitMap::path_in(&repo))?;
     let (git, entry) = map.get_by_prefix(oid).with_context(|| {
         format!("no unique imported git object matches {oid:?} (import with `omo git import`)")
     })?;

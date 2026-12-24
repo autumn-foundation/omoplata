@@ -308,6 +308,29 @@ fn verify_counts_an_unreadable_git_object_as_corruption() {
 }
 
 #[test]
+fn damaged_state_of_omo_itself_is_corruption() {
+    for (file, args) in [
+        ("git/bridge/trunk.json", &["verify", "--git", "git"][..]),
+        ("git/map", &["git", "import", "git"]),
+        ("submissions/a.json", &["land", "a"]),
+        ("oplog.jsonl", &["verify"]),
+    ] {
+        let dir = repo();
+        let root = dir.path();
+        git_repo(root);
+        omo(root, &["git", "import", "git"]).success();
+        submit(root, "a", &[("b.txt", "x\n")]);
+        omo(root, &["verify", "--git", "git"]).success();
+        let path = root.join(".omoplata").join(file);
+        assert!(path.is_file(), "{file}");
+        std::fs::write(path, "{\"cut").unwrap();
+        omo(root, args).failure();
+        let s = stats(root, &[]);
+        assert_eq!(s["corruption"], "stop", "{file}: {s}");
+    }
+}
+
+#[test]
 fn a_git_repository_omo_cannot_read_is_an_interop_failure_not_corruption() {
     let dir = repo();
     let root = dir.path();

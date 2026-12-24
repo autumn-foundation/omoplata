@@ -30,10 +30,9 @@ pub enum WorkError {
         source: std::io::Error,
     },
 
-    /// A line of the persisted op log could not be decoded as an [`Operation`].
-    ///
-    /// [`Operation`]: crate::Operation
-    #[error("failed to decode operation log entry: {0}")]
+    /// A file of the repository's own state (the op log, a registry, a bridge's
+    /// agreement point) could not be decoded.
+    #[error("failed to decode repository state: {0}")]
     Decode(String),
 
     /// The object store failed while loading or storing a change's content
