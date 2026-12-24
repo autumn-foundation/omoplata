@@ -146,3 +146,61 @@ fn twelve_processes_hammering_refs_lose_no_updates() {
         );
     }
 }
+
+/// Agents that land at the same moment all reach trunk. Each landing merges onto
+/// the head it reads, so a head read before the lock is taken would drop what
+/// landed in between, with every command reporting success.
+#[test]
+fn landings_at_the_same_moment_all_reach_trunk() {
+    const AGENTS: usize = 6;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let omo = |args: &[&str]| {
+        let out = Command::new(omo_bin())
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .expect("spawn omo");
+        assert!(out.status.success(), "omo {args:?}: {out:?}");
+    };
+    omo(&["init", "."]);
+    omo(&["queue", "add", "release", "--allow-carried"]);
+    std::fs::create_dir(dir.path().join("base")).unwrap();
+    std::fs::write(dir.path().join("base/base.txt"), "base\n").unwrap();
+    omo(&["workspace", "add", "base", "base"]);
+    omo(&["submit", "base", "--title", "base", "ws/base"]);
+    omo(&["land", "base"]);
+    omo(&["backport", "base", "--to", "release"]);
+
+    let names: Vec<String> = (0..AGENTS).map(|n| format!("agent{n}")).collect();
+    for name in &names {
+        omo(&["workspace", "add", name, name, "--from", "trunk"]);
+        std::fs::write(dir.path().join(name).join(name), name).unwrap();
+        omo(&["submit", name, "--title", name, &format!("ws/{name}")]);
+    }
+    let at_once = |args: &(dyn Fn(&str) -> Vec<String> + Sync)| {
+        std::thread::scope(|scope| {
+            for name in &names {
+                scope.spawn(|| {
+                    let args = args(name);
+                    omo(&args.iter().map(String::as_str).collect::<Vec<_>>());
+                });
+            }
+        });
+    };
+    let words = |line: String| line.split(' ').map(String::from).collect::<Vec<_>>();
+    at_once(&|name| words(format!("land {name}")));
+    at_once(&|name| words(format!("backport {name} --to release")));
+
+    let mut expected = names.clone();
+    expected.push("base.txt".into());
+    for queue in ["trunk", "release"] {
+        let out = format!("{queue}-files");
+        omo(&["workspace", "add", &out, &out, "--from", queue]);
+        let mut files: Vec<String> = std::fs::read_dir(dir.path().join(&out))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        files.sort();
+        assert_eq!(files, expected, "{queue} lost a landing");
+    }
+}

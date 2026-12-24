@@ -66,6 +66,19 @@ never inspects a line's bytes (`diff`/`apply`/`commute` compare whole lines with
 abstraction is faithful because line-internal structure is invisible to the
 value layer.
 
+`omoplata_head_lock_model.rs` — verified as **`7 verified, 0 errors`**, with no `assume` / `admit` /
+`external_body`. It models processes that land on one queue at the same moment, and the repository
+lock (ADR-0039).
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **HL1** for any processes and any order of their steps, the head is the landings in log order, each merged onto the one before | `hl1_every_run_folds_the_log` | fully proven |
+| **HL2** a process that dies while landing changes nothing | `hl2_a_crash_changes_nothing` | fully proven |
+| **HL3** with reads outside the lock, two landings can end at a head without the first | `hl3_a_read_before_the_lock_loses_a_landing` | fully proven |
+
+The merge is opaque. The shipping code (`advance_head` in `crates/omoplata-cli/src/lib.rs`) is guarded
+by `crates/omoplata-cli/tests/concurrency.rs`, which races real processes, and by `cargo xtask fuzz`.
+
 ### Scope, stated honestly
 
 - **I1b is fully machine-checked** on a faithful single-hunk diff (common-prefix
