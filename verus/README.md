@@ -463,3 +463,23 @@ landings and pushes.
 The merge driver is opaque. The shipping code (`crates/omoplata-work/src/relanding.rs`,
 `crates/omoplata-work/src/oplog.rs`, `reconcile_core` in `crates/omoplata-cli/src/lib.rs`) is guarded by
 unit and property tests and by `crates/omoplata-cli/tests/deletions.rs`.
+
+`omoplata_stack_model.rs` — verified as **`32 verified, 0 errors`**, with no `assume` / `admit` /
+`external_body`. It models stacks of changes, the change graph saved in the op log, landing one change
+of a stack, and undoing back to an operation (ADR-0035). Stacks and landings are modelled one path at a
+time.
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **J1** (I6) a replaced or folded revision names a newer one that exists | `j1_*` | fully proven |
+| **J2** the parents form separate chains: no cycle, no two children of one change | `j2_every_rewrite_keeps_the_chains` | fully proven |
+| **J3** every verb leaves the stack in step, with the right changes in it | `j3_*` | fully proven |
+| **J4** no verb changes the tree at the top, or the changes above those it works on | `j4_*` | fully proven |
+| **J5** swapping two independent changes twice is the identity | `j5_*` | fully proven |
+| **J6** a stack depends only on what its authors wrote, so taking an amend back restores it | `j6_*` | fully proven |
+| **J7** a change lands none of the edits below it, either landing order gives the top tree, and a change that only moved lands nothing | `j7_*` | fully proven |
+| **J8** undoing to an operation restores the state right after it, for every log | `j8_*` | fully proven |
+
+The merge driver is opaque. The shipping code (`stack.rs`, `change_graph.rs` and `oplog.rs` in
+`crates/omoplata-work/src/`, `crates/omoplata-cli/src/stack.rs`) is guarded by property tests of J1-J6
+and J8, and by `crates/omoplata-cli/tests/stacks.rs`.

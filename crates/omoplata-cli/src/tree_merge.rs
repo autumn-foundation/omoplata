@@ -390,6 +390,69 @@ pub(crate) fn merge_trees(
     })
 }
 
+/// Replay the edit `base -> tip` onto `onto`: the tree of `onto` with that edit
+/// applied, for a change whose place in its stack moved (ADR-0035).
+///
+/// Text changed on both sides is merged through the gate, and what does not
+/// merge is carried as conflict values, so one conflict does not stop a stack.
+/// A path that cannot hold one is the only thing that does; then the paths and
+/// the reasons are returned, in words, and there is no tree.
+pub(crate) fn rebase_tree(
+    repo: &Repository,
+    base: &ObjectId,
+    onto: &ObjectId,
+    tip: &ObjectId,
+) -> anyhow::Result<Result<ObjectId, String>> {
+    if onto == base || onto == tip {
+        return Ok(Ok(tip.clone()));
+    }
+    if tip == base {
+        return Ok(Ok(onto.clone()));
+    }
+    let base = flatten_values(repo, base)?;
+    let onto = flatten_values(repo, onto)?;
+    let tip = flatten_values(repo, tip)?;
+    let paths: BTreeSet<&String> = base.keys().chain(onto.keys()).chain(tip.keys()).collect();
+    let mut result = TreeFiles::new();
+    let mut blocked = Vec::new();
+    for path in paths {
+        let (b, o, t) = (base.get(path), onto.get(path), tip.get(path));
+        let file = match (trivial_merge(b, o, t), t) {
+            (Some(pick), _) => pick.cloned(),
+            (None, Some(theirs)) if b.is_none() || o.is_some() => {
+                match merge_file(repo, path, b, o, theirs)? {
+                    Ok(merged) => Some(merged.file),
+                    Err(kind) => {
+                        blocked.push((path.clone(), kind));
+                        None
+                    }
+                }
+            }
+            (None, _) => {
+                blocked.push((path.clone(), ConflictKind::ModifyDelete));
+                None
+            }
+        };
+        if let Some(file) = file {
+            result.insert(path.clone(), file);
+        }
+    }
+    for (file, _) in file_directory_collisions(&result) {
+        blocked.push((file, ConflictKind::FileDirectory));
+    }
+    if blocked.is_empty() {
+        return Ok(Ok(build_tree(repo, &result)?));
+    }
+    let blocked: Vec<String> = blocked
+        .iter()
+        .map(|(path, kind)| format!("{path} ({})", kind.as_str()))
+        .collect();
+    Ok(Err(format!(
+        "both changed {} and it cannot hold a conflict value",
+        blocked.join(", ")
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;

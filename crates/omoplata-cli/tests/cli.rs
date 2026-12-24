@@ -1205,68 +1205,6 @@ fn stack_submit_land_e2e_cli_test() {
         .stdout(predicate::str::contains("landed submission sub-1"));
 }
 
-/// `absorb` and `reorder` need multi-change stacks, which do not exist yet.
-/// Until they do, both must refuse and leave the repository alone, including
-/// not snapshotting the dirty working copy.
-#[test]
-fn absorb_and_reorder_refuse_without_touching_the_repo() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    omo().arg("init").arg(root).assert().success();
-    let wc = root.join("wc");
-    std::fs::create_dir_all(&wc).unwrap();
-    std::fs::write(wc.join("file.txt"), "one\n").unwrap();
-    omo()
-        .args(["workspace", "add", "w1", wc.to_str().unwrap(), "--repo"])
-        .arg(root)
-        .assert()
-        .success();
-    omo()
-        .args(["stack", "--workspace", "w1", "--repo"])
-        .arg(root)
-        .assert()
-        .success();
-    std::fs::write(wc.join("file.txt"), "two\n").unwrap();
-
-    let oplog = root.join(".omoplata").join("oplog.jsonl");
-    let before = std::fs::read(&oplog).unwrap();
-
-    // `ws/w1` is a real change and `no-such-change` is not; index 0 is the
-    // workspace's only change and 7 is out of range. None may report success.
-    for (command, arg) in [
-        ("absorb", "ws/w1"),
-        ("absorb", "no-such-change"),
-        ("reorder", "0"),
-        ("reorder", "7"),
-    ] {
-        omo()
-            .args([command, arg, "--workspace", "w1", "--repo"])
-            .arg(root)
-            .assert()
-            .code(2)
-            .stdout(predicate::str::is_empty())
-            .stderr(predicate::str::contains(format!(
-                "`omo {command}` is not implemented yet"
-            )))
-            .stderr(predicate::str::contains("nothing was changed"));
-        assert_eq!(std::fs::read(&oplog).unwrap(), before, "{command} {arg}");
-        assert_eq!(
-            std::fs::read_to_string(wc.join("file.txt")).unwrap(),
-            "two\n"
-        );
-    }
-}
-
-#[test]
-fn help_marks_absorb_and_reorder_as_not_implemented() {
-    omo()
-        .arg("--help")
-        .assert()
-        .success()
-        .stdout(predicate::str::is_match(r"(?m)^\s+absorb\s+Not implemented yet").unwrap())
-        .stdout(predicate::str::is_match(r"(?m)^\s+reorder\s+Not implemented yet").unwrap());
-}
-
 #[test]
 fn dup_scans_live_workspaces_across_agents() {
     let repo_dir = tempfile::tempdir().unwrap();
