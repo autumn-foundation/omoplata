@@ -26,7 +26,8 @@ reused or dropped its version.
    from it. A definition rewritten into something else does count as new.
 
 3. **A workspace started from another change does not repeat its work.** After
-   `omo workspace add --from <change>`, that tree counts as a second base.
+   `omo workspace add --from <change>`, that tree counts as a second base, also
+   after `omo op expire`.
 
 4. **Every change of a stack is compared**, each with its own base, and changes of
    one workspace are never compared with each other.

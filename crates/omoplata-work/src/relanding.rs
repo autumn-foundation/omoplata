@@ -58,13 +58,9 @@ pub struct ChangeOrigin<'a> {
 /// is another change's if that change had the same tree before.
 #[must_use]
 pub fn copied_from(log: &OpLog, change: &ChangeId) -> Option<CommitId> {
-    let (started, start) = log.start_of(change.as_str())?;
-    let held = start.held?;
-    let is_copy = log.graph().changes().any(|(other, node)| {
-        let mut before = node.revisions.iter().filter(|r| r.seq < started);
-        other != change && before.any(|r| r.tree == held)
-    });
-    is_copy.then_some(held)
+    let (seq, start) = log.start_of(change.as_str())?;
+    let is_copy = start.is_copy(change.as_str(), seq, &log.graph());
+    start.held.filter(|_| is_copy)
 }
 
 /// Choose `change`'s merge base for a fold onto `queue`, given the live `refs`

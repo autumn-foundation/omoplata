@@ -175,6 +175,11 @@ fn a_workspace_started_from_another_does_not_repeat_its_work() {
     f.write("a", "lib.rs", &varied("Team::parse(line.trim())?"));
     f.write("b", "lib.rs", &varied("Team::parse(line)?.checked()?"));
     assert_eq!(dup(f.root()), NONE);
+    // Expiry drops the version of `a` that `b` started from, but not that it did.
+    f.snapshot("a");
+    f.snapshot("b");
+    omo(f.root(), &["op", "expire", "--keep", "0"]);
+    assert_eq!(dup(f.root()), NONE);
     // What `b` adds itself is its own.
     f.append("b", "lib.rs", &reader("load_roles", "Role"));
     f.append("a", "lib.rs", &reader("read_roles", "Role"));
