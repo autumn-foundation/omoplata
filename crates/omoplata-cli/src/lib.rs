@@ -8,13 +8,16 @@ use std::path::PathBuf;
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 
+mod absorb;
 mod attest;
 mod changes;
 mod exit;
 mod git_bridge;
+mod history;
 mod landq;
 mod report;
 mod resolve;
+mod stack;
 pub mod sync;
 mod tree_merge;
 use omoplata_algebra::{
@@ -34,8 +37,8 @@ use omoplata_sem::{
 };
 use omoplata_store::{EntryKind, Object, ObjectId, Repository};
 use omoplata_work::{
-    auto_snapshot, build_tree, flatten_values, land_submission_in_queue, AuthoredBase, BatchGates,
-    LandingQueue, MapContext, OpKind, OpLog, QueueGates, QueuePolicy, QueueRegistry, RebaseEngine,
+    build_tree, flatten_values, land_submission_in_queue, AuthoredBase, BatchGates, LandingQueue,
+    MapContext, OpKind, OpLog, QueueGates, QueuePolicy, QueueRegistry, RebaseEngine,
     RemoteRegistry, TreeFile, TreeFiles, WorkError, Workspace, WorkspaceRegistry,
 };
 use tree_merge::{ConflictKind, MergedFile};
@@ -321,10 +324,12 @@ enum Command {
         #[command(subcommand)]
         action: WorkspaceCommand,
     },
-    /// Snapshot a workspace's working copy and show its current change (§5.9).
+    /// Snapshot a workspace's working copy and show its stack of changes (§5.9).
     ///
-    /// A workspace holds exactly one change today, so the stack shown always
-    /// has one entry.
+    /// Records the edits on disk into the change the workspace is on, and rebases
+    /// the changes above it. A rebase that conflicts carries conflict values
+    /// instead of stopping. Lists the stack with the top change first; `@` marks
+    /// the workspace's change and the number is what `omo reorder` takes.
     Stack {
         /// Which workspace to show (defaults to current directory workspace).
         #[arg(long)]
@@ -357,25 +362,147 @@ enum Command {
         #[arg(long)]
         repo: Option<PathBuf>,
     },
-    /// Not implemented yet: always fails. Will route working-copy edits into stack changes (§5.9).
-    Absorb {
-        /// Target change IDs to absorb hunks into.
-        #[arg(required = true)]
-        target: Vec<String>,
-        /// Which workspace to operate on.
+    /// Start a new change on top of the workspace's current one (§5.9).
+    ///
+    /// Snapshots the working copy into the current change first. The files on
+    /// disk stay as they are, and edits from now on go into the new change. If
+    /// the current change is not the top of its stack, the new one goes right
+    /// above it. Go back to a lower change with `omo switch <change>`.
+    New {
+        /// The change's id (defaults to `ws/<workspace>.<n>`).
+        name: Option<String>,
+        /// Which workspace to operate on (defaults to the only one, or the one
+        /// containing the current directory).
         #[arg(long)]
         workspace: Option<String>,
         /// Repository directory (defaults to current directory).
         #[arg(long)]
         repo: Option<PathBuf>,
     },
-    /// Not implemented yet: always fails. Will swap adjacent changes in a stack (§5.9).
+    /// Move edits into the changes below that they belong to (§5.9).
+    ///
+    /// Takes the edits made since the last snapshot, or with `--all` every edit
+    /// in the current change. An edit inside a Rust definition goes to the last
+    /// change that touched that definition; any other goes to the change that
+    /// wrote the lines around it. Edits that belong to no single change, such as
+    /// new files and new definitions, stay in the current change and are listed
+    /// with the reason. The files on disk do not change.
+    Absorb {
+        /// Only absorb into these changes.
+        change: Vec<String>,
+        /// Absorb every edit in the current change, not only those made since
+        /// its last snapshot.
+        #[arg(long)]
+        all: bool,
+        /// Which workspace to operate on (defaults to the only one, or the one
+        /// containing the current directory).
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Queue the stack was started from (defaults to `trunk`).
+        #[arg(long, default_value = "trunk")]
+        queue: String,
+        /// Repository directory (defaults to current directory).
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
+    /// Swap two neighboring changes in a stack (§5.9).
+    ///
+    /// Swaps the changes at `index` and `index + 1`, counted from 0 at the
+    /// bottom as `omo stack` numbers them. What the two do together stays the
+    /// same. If they edit the same lines, the change that is now lower carries
+    /// conflict values and the command exits with 3.
     Reorder {
         /// Index `i` of the change to swap with `i + 1`.
         index: usize,
-        /// Which workspace's stack to reorder.
+        /// Which workspace to operate on (defaults to the only one, or the one
+        /// containing the current directory).
         #[arg(long)]
         workspace: Option<String>,
+        /// Queue the stack was started from (defaults to `trunk`).
+        #[arg(long, default_value = "trunk")]
+        queue: String,
+        /// Repository directory (defaults to current directory).
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
+    /// Split a change in two by path (§5.9).
+    ///
+    /// The change keeps its edits to `paths`, and the rest move into a new change
+    /// right on top of it. Splitting the change the workspace is on leaves the
+    /// workspace on the new one, with the files on disk as they are.
+    Split {
+        /// Files or directories whose edits stay in the change.
+        #[arg(required = true)]
+        paths: Vec<String>,
+        /// The change to split (defaults to the workspace's current one).
+        #[arg(long)]
+        change: Option<String>,
+        /// The new change's id (defaults to `ws/<workspace>.<n>`).
+        #[arg(long)]
+        name: Option<String>,
+        /// Which workspace to operate on (defaults to the only one, or the one
+        /// containing the current directory).
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Queue the stack was started from (defaults to `trunk`).
+        #[arg(long, default_value = "trunk")]
+        queue: String,
+        /// Repository directory (defaults to current directory).
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
+    /// Merge a change into the one below it (§5.9).
+    ///
+    /// The lower change keeps its id and has both edits. The other is gone from
+    /// the stack; `omo log <change>` still shows where it went.
+    Fold {
+        /// The change to fold down (defaults to the workspace's current one).
+        change: Option<String>,
+        /// Which workspace to operate on (defaults to the only one, or the one
+        /// containing the current directory).
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Repository directory (defaults to current directory).
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
+    /// Show a workspace's stack and what landed on a queue.
+    ///
+    /// Lists the stack with the top change first, then the queue's landings with
+    /// the newest first. Without `--workspace`, lists every workspace unless the
+    /// current directory picks one. With a change, lists that change's revisions
+    /// instead. Records nothing in the op log; `omo op log` has every operation.
+    Log {
+        /// Show this change's revisions and landings.
+        change: Option<String>,
+        /// Show only this workspace's stack.
+        #[arg(long, conflicts_with = "change")]
+        workspace: Option<String>,
+        /// Queue whose landings to list (defaults to `trunk`).
+        #[arg(long, default_value = "trunk")]
+        queue: String,
+        /// List at most this many landings or revisions.
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+        /// Repository directory (defaults to current directory).
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
+    /// Show one change: its state and the edits it makes.
+    ///
+    /// The edits are against the change below it in its stack, or for the bottom
+    /// change against the queue as it was when the change was started. Shows the
+    /// last snapshot; `omo diff` includes edits not in one yet.
+    Show {
+        /// The change, or `<change>@<seq>` for the revision that operation made
+        /// (defaults to the workspace's current change).
+        change: Option<String>,
+        /// Which workspace's change to show.
+        #[arg(long, conflicts_with = "change")]
+        workspace: Option<String>,
+        /// Queue the bottom change was started from (defaults to `trunk`).
+        #[arg(long, default_value = "trunk")]
+        queue: String,
         /// Repository directory (defaults to current directory).
         #[arg(long)]
         repo: Option<PathBuf>,
@@ -1069,8 +1196,17 @@ enum OpCommand {
         #[arg(long)]
         repo: Option<PathBuf>,
     },
-    /// Undo the most recent operation still in effect.
+    /// Undo the most recent step still in effect.
+    ///
+    /// A step is what one command recorded: undoing a landing takes back all of
+    /// it. A snapshot that a stack command takes first is a step of its own, so
+    /// undoing the command keeps the edits. Files follow a change whose snapshot
+    /// is undone, and edits not in a snapshot are kept. Undo records new
+    /// operations, so an undo can be undone.
     Undo {
+        /// Go back to right after operation SEQ, undoing everything since.
+        #[arg(long, value_name = "SEQ")]
+        to: Option<u64>,
         /// Repository directory (defaults to the current directory).
         #[arg(long)]
         repo: Option<PathBuf>,
@@ -1202,15 +1338,67 @@ fn run() -> anyhow::Result<i32> {
             WorkspaceCommand::List { repo } => cmd_workspace_list(repo).map(|()| 0),
             WorkspaceCommand::Remove { name, repo } => cmd_workspace_remove(repo, name).map(|()| 0),
         },
-        Command::Stack { workspace, repo } => cmd_stack(repo, workspace).map(|()| 0),
+        Command::Stack { workspace, repo } => {
+            stack::cmd_stack(repo, workspace.as_deref()).map(|()| 0)
+        }
         Command::Switch {
             target,
             workspace,
             force,
             repo,
         } => cmd_switch(repo, target, workspace, force).map(|()| 0),
-        Command::Absorb { .. } => stack_verb_not_implemented("absorb"),
-        Command::Reorder { .. } => stack_verb_not_implemented("reorder"),
+        Command::New {
+            name,
+            workspace,
+            repo,
+        } => stack::cmd_new(repo, name, workspace.as_deref()),
+        Command::Absorb {
+            change,
+            all,
+            workspace,
+            queue,
+            repo,
+        } => absorb::cmd_absorb(repo, &change, all, workspace.as_deref(), &queue),
+        Command::Reorder {
+            index,
+            workspace,
+            queue,
+            repo,
+        } => stack::cmd_reorder(repo, index, workspace.as_deref(), &queue),
+        Command::Split {
+            paths,
+            change,
+            name,
+            workspace,
+            queue,
+            repo,
+        } => stack::cmd_split(
+            repo,
+            &paths,
+            change.as_deref(),
+            name,
+            workspace.as_deref(),
+            &queue,
+        ),
+        Command::Fold {
+            change,
+            workspace,
+            repo,
+        } => stack::cmd_fold(repo, change.as_deref(), workspace.as_deref()),
+        Command::Log {
+            change,
+            workspace,
+            queue,
+            limit,
+            repo,
+        } => history::cmd_log(repo, change.as_deref(), workspace.as_deref(), &queue, limit)
+            .map(|()| 0),
+        Command::Show {
+            change,
+            workspace,
+            queue,
+            repo,
+        } => history::cmd_show(repo, change.as_deref(), workspace.as_deref(), &queue).map(|()| 0),
         Command::Submit {
             id,
             title,
@@ -1314,7 +1502,7 @@ fn run() -> anyhow::Result<i32> {
         },
         Command::Op { action } => match action {
             OpCommand::Log { repo } => cmd_op_log(repo).map(|()| 0),
-            OpCommand::Undo { repo } => cmd_op_undo(repo).map(|()| 0),
+            OpCommand::Undo { to, repo } => history::cmd_op_undo(repo, to).map(|()| 0),
             OpCommand::Expire { keep, before, repo } => {
                 cmd_op_expire(repo, keep, before).map(|()| 0)
             }
@@ -1443,6 +1631,14 @@ fn cmd_workspace_add(
         }
         None => None,
     };
+    {
+        // The new workspace starts its change over, which would take it out of
+        // the stack another workspace has it in.
+        let graph = OpLog::load(oplog_path(&repo))?.graph();
+        let reg = WorkspaceRegistry::load(WorkspaceRegistry::path_in(&repo))?;
+        let change = ChangeId::new(format!("ws/{name}"));
+        stack::require_free(&reg, &graph, &change, &name)?;
+    }
     std::fs::create_dir_all(&path)
         .with_context(|| format!("creating workspace directory {}", path.display()))?;
     let working_dir = path
@@ -1612,30 +1808,6 @@ pub(crate) fn load_submission(repo: &Repository, id: &SubmissionId) -> anyhow::R
     Ok(sub)
 }
 
-/// `omo stack [--workspace <name>]` — snapshot a workspace and show its change (§5.9).
-fn cmd_stack(repo: Option<PathBuf>, workspace: Option<String>) -> anyhow::Result<()> {
-    let repo = Repository::open(resolve(repo)?)?;
-    let reg = WorkspaceRegistry::load(WorkspaceRegistry::path_in(&repo))?;
-    let ws = resolve_workspace(&reg, workspace.as_deref())?.clone();
-
-    // Auto-snapshot dirty working copy into tip commit.
-    OpLog::mutate_locked(&repo, |log| {
-        let _ = auto_snapshot(&repo, log, &ws)?;
-        Ok(())
-    })?;
-
-    let log = OpLog::load(oplog_path(&repo))?;
-    let tip = log.refs_now().get(ws.change.as_str()).cloned();
-    println!("workspace: {} (change: {})", ws.name, ws.change);
-    if let Some(tip_commit) = tip {
-        println!("  tip commit: {tip_commit}");
-    } else {
-        println!("  tip commit: (empty)");
-    }
-    println!("  stack changes: [{}]", ws.change);
-    Ok(())
-}
-
 /// `omo switch <target>` — repoint a workspace at another change and
 /// materialize its live tip into the working copy (§5.9).
 ///
@@ -1660,6 +1832,9 @@ fn cmd_switch(
         resolve_switch_target(&refs, &reg, &queues, &target).with_context(|| {
             format!("cannot switch to {target:?}: no matching workspace, change, or landed ref")
         })?;
+
+    let graph = OpLog::load(oplog_path(&repo))?.graph();
+    stack::require_free(&reg, &graph, &change_id, &ws.name)?;
 
     // Never clobber un-snapshotted edits: they live only in the working copy
     // until `omo stack` records them onto the current change.
@@ -1796,20 +1971,8 @@ fn change_id_of_ref(refname: &str) -> ChangeId {
     ChangeId::new(rest)
 }
 
-/// Refuse a stack verb that has no implementation (§5.9).
-///
-/// `omo absorb` and `omo reorder` need a stack of more than one change, and a
-/// workspace holds exactly one. They fail before opening the repository, so a
-/// refusal never snapshots the working copy.
-fn stack_verb_not_implemented(verb: &str) -> anyhow::Result<i32> {
-    anyhow::bail!(
-        "`omo {verb}` is not implemented yet: a workspace holds a single change, so there is no \
-         stack to work on (nothing was changed)"
-    )
-}
-
-/// Snapshot the workspaces editing any of `changes`, so what is submitted or
-/// landed is what is on disk.
+/// Snapshot the workspaces editing the stacks of any of `changes`, so what is
+/// submitted or landed is what is on disk.
 ///
 /// A workspace that cannot be snapshotted (say, its directory is gone) keeps
 /// its last recorded content, with one exception: a half-resolved conflict is
@@ -1819,28 +1982,40 @@ fn snapshot_workspaces_of<'a>(
     repo: &Repository,
     changes: impl IntoIterator<Item = &'a ChangeId>,
 ) -> anyhow::Result<()> {
-    let Ok(reg) = WorkspaceRegistry::load(WorkspaceRegistry::path_in(repo)) else {
-        return Ok(());
-    };
-    let changes: Vec<&ChangeId> = changes.into_iter().collect();
-    let mut half_resolved = None;
-    let _ = OpLog::mutate_locked(repo, |op_log| {
-        for change_id in &changes {
-            for ws in reg.workspaces() {
-                if &ws.change == *change_id || ws.name == change_id.as_str() {
-                    if let Err(e @ WorkError::HalfResolved { .. }) = auto_snapshot(repo, op_log, ws)
-                    {
-                        half_resolved = Some(anyhow::Error::from(e).context(format!(
-                            "workspace {} holds a half-resolved conflict",
-                            ws.name
-                        )));
-                    }
+    let changes: BTreeSet<&ChangeId> = changes.into_iter().collect();
+    let blocked = stack::transact(repo, |tx| {
+        let mut blocked = Vec::new();
+        for ws in tx.reg.workspaces().to_vec() {
+            let stack = tx.log.graph().stack_names(&ws.change);
+            let named = |id: &ChangeId| changes.contains(id);
+            if !named(&ws.change)
+                && !named(&ChangeId::new(ws.name.clone()))
+                && !stack.iter().any(named)
+            {
+                continue;
+            }
+            match stack::record(tx, &ws) {
+                Ok(recorded) => blocked.extend(recorded.blocked),
+                Err(e)
+                    if matches!(
+                        e.downcast_ref::<WorkError>(),
+                        Some(WorkError::HalfResolved { .. })
+                    ) =>
+                {
+                    return Err(e.context(format!(
+                        "workspace {} holds a half-resolved conflict",
+                        ws.name
+                    )));
                 }
+                Err(_) => {}
             }
         }
-        Ok(())
-    });
-    half_resolved.map_or(Ok(()), Err)
+        Ok(blocked)
+    })?;
+    for blocked in &blocked {
+        stack::warn_blocked(Some(blocked));
+    }
+    Ok(())
 }
 
 /// `omo submit <id> --title <title> <changes...>` — create submission (§5.10).
@@ -1853,10 +2028,15 @@ fn cmd_submit(
     pending: bool,
 ) -> anyhow::Result<()> {
     let repo = Repository::open(resolve(repo)?)?;
-    let change_ids: Vec<ChangeId> = changes.into_iter().map(ChangeId::new).collect();
+    let mut change_ids: Vec<ChangeId> = changes.into_iter().map(ChangeId::new).collect();
     let author_str = author.unwrap_or_else(|| "agent".to_string());
 
     snapshot_workspaces_of(&repo, &change_ids)?;
+    let graph = OpLog::load(oplog_path(&repo))?.graph();
+    stack::require_not_folded(&graph, &change_ids)?;
+    // Landing goes through a submission's changes in order, and a push sends
+    // them in this one.
+    stack::order_by_stack(&graph, &mut change_ids);
 
     let mut sub = Submission::new(
         SubmissionId::new(&id),
@@ -2074,16 +2254,29 @@ pub(crate) fn land_core(
     let mut cg = ChangeGraph::new();
     let log = OpLog::load(oplog_path(repo))?;
     let refs = log.refs_now();
+    let graph = log.graph();
+    let landing: Vec<ChangeId> = subs.iter().flat_map(|sub| sub.changes.clone()).collect();
+    stack::require_not_folded(&graph, &landing)?;
     let mut sub_tips: Vec<(SubmissionId, Vec<ObjectId>)> = Vec::new();
     for sub in &subs {
         let mut tips = Vec::new();
         for change_id in &sub.changes {
+            if let Some(below) = stack::left_behind(&graph, &policy.name, change_id, &landing) {
+                eprintln!(
+                    "note: {change_id} lands without {below}, the change below it in its stack"
+                );
+            }
             if let Some(tip) = refs.get(change_id.as_str()) {
                 cg.add_change(omoplata_identity::Change::new(
                     change_id.clone(),
                     vec![tip.clone()],
                     Phase::Draft,
                 ));
+                // What a change below carries does not count if one above it lands
+                // too: that one may have resolved it.
+                if stack::covered(&graph, change_id, &landing) {
+                    continue;
+                }
                 if let Ok(oid) = tip.as_str().parse::<ObjectId>() {
                     tips.push(oid);
                 }
@@ -2247,7 +2440,11 @@ fn reconcile_core(
     // against an older trunk no longer looks like it reverted what landed
     // since. For simultaneous work `base_C` equals the head, collapsing to
     // the previous behavior.
-    for change_id in subs.iter().flat_map(|sub| &sub.changes) {
+    //
+    // A change stacked on another comes after it: its base is that change.
+    let mut order: Vec<ChangeId> = subs.iter().flat_map(|s| s.changes.clone()).collect();
+    stack::order_by_stack(&log.graph(), &mut order);
+    for change_id in &order {
         let Some(tip) = refs_now.get(change_id.as_str()) else {
             continue;
         };
@@ -2268,6 +2465,16 @@ fn reconcile_core(
         )?;
         // Nothing recorded to compare with: the head is as good as it gets.
         let base = base.unwrap_or_else(|| acc.clone());
+        let edit = stack::LandingEdit {
+            base,
+            content,
+            held,
+        };
+        let stack::LandingEdit {
+            base,
+            content,
+            held,
+        } = stack::below_landed(repo, log, registry, &policy.name, change_id, edit)?;
 
         // Deletions first, so a directory the change turned into a file is
         // empty by the time the file goes in (ADR-0034).
@@ -2359,6 +2566,7 @@ fn reconcile_core(
 ///
 /// A change already landed on this queue diffs from its own landed tip
 /// (ADR-0023): that content is in the head now, so only the edit since is new.
+/// A change stacked on another diffs from that one ([`stack::stacked_base`]).
 /// Otherwise the base is the queue's landed state as of when the change was
 /// started. A backport names the *source* queue it was authored against as
 /// `base_queue` instead, so the three-way is a cherry-pick onto the target
@@ -2377,6 +2585,9 @@ fn landing_base(
             .parse::<ObjectId>()
             .map_err(|_| anyhow::anyhow!("change {change}: {id} is not a valid object id"))
     };
+    if let Some((base, _)) = stack::stacked_base(repo, log, registry, queue, change)? {
+        return Ok((Some(flatten_values(repo, &base)?), Some(base)));
+    }
     let origin =
         omoplata_work::change_origin(log, refs, queue, change, |q| registry.get(q).is_some());
     let base = match origin.base {
@@ -2599,6 +2810,8 @@ fn cmd_backport(repo: Option<PathBuf>, id: String, to: String) -> anyhow::Result
     };
 
     let log = OpLog::load(oplog_path(&repo))?;
+    let graph = log.graph();
+    stack::require_not_folded(&graph, &sub.changes)?;
     let refs = log.refs_now();
     let mut cg = ChangeGraph::new();
     let mut tips: Vec<ObjectId> = Vec::new();
@@ -2662,6 +2875,9 @@ fn cmd_backport(repo: Option<PathBuf>, id: String, to: String) -> anyhow::Result
             vec![tip.clone()],
             Phase::Draft,
         ));
+        if stack::covered(&graph, change_id, &sub.changes) {
+            continue;
+        }
         if let Ok(oid) = tip.as_str().parse::<ObjectId>() {
             tips.push(oid);
         }
@@ -3359,6 +3575,9 @@ fn cmd_push(
     // Resolve each change's tip in the local op log.
     let log = OpLog::load(oplog_path(&local))?;
     let local_refs = log.refs_now();
+    let graph = log.graph();
+    stack::require_not_folded(&graph, &sub.changes)?;
+    stack::warn_of_push(&graph, &queue, &sub.changes, &name);
     let mut tips: Vec<(ChangeId, CommitId)> = Vec::new();
     for change_id in &sub.changes {
         let tip = local_refs
@@ -3708,8 +3927,10 @@ fn land_pushed(
         admit_pushed(repo, &now, &policy.name, submission, tips)?;
         attest::require_unmoved(&now, tips)?;
         save_submission(repo, submission)?;
+        let first = op_log.next_seq();
         let landed = land_submission_in_queue(submission, &policy, &gates, &mut cg, &mut op_log)?;
         write_reconciled_head(&mut op_log, &policy.name, &rec.tip);
+        op_log.close_step(first);
         op_log.save(&log_path)?;
         landed
     };
@@ -3887,55 +4108,6 @@ fn cmd_op_log(repo: Option<PathBuf>) -> anyhow::Result<()> {
             cp.authored.len(),
             cp.next
         );
-    }
-    Ok(())
-}
-
-/// `omo op undo` — undo the last op, reporting what was undone and the effect.
-///
-/// The whole load -> undo -> save cycle runs under the repository's exclusive
-/// advisory lock ([`OpLog::mutate_locked`], ADR-0008) so a concurrent writer's
-/// update cannot be lost. The `Undo` entry, target summary, and the resulting
-/// ref-change lines are computed inside the locked section and printed after it.
-fn cmd_op_undo(repo: Option<PathBuf>) -> anyhow::Result<()> {
-    let repo = Repository::open(resolve(repo)?)?;
-    let outcome = OpLog::mutate_locked(&repo, |log| {
-        let before = log.refs_now();
-
-        let undo_op = log.undo()?;
-        // `undo` only ever appends an `Undo` variant; `None` marks the (unreachable)
-        // case so it can be surfaced as an error outside the lock, keeping the
-        // closure free of `anyhow`.
-        let (undo_seq, target_seq) = match &undo_op.kind {
-            OpKind::Undo { target_seq } => (undo_op.seq, *target_seq),
-            _ => return Ok(None),
-        };
-        let target_summary = log
-            .get(target_seq)
-            .map_or_else(|| format!("#{target_seq}"), |op| op.kind.summary());
-
-        let after = log.refs_now();
-        let mut lines = Vec::new();
-        for (name, old) in &before {
-            match after.get(name) {
-                None => lines.push(format!("  ref {name}: {old} -> (deleted)")),
-                Some(new) if new != old => lines.push(format!("  ref {name}: {old} -> {new}")),
-                Some(_) => {}
-            }
-        }
-        for (name, new) in &after {
-            if !before.contains_key(name) {
-                lines.push(format!("  ref {name}: (created) -> {new}"));
-            }
-        }
-        Ok(Some((undo_seq, target_seq, target_summary, lines)))
-    })?
-    .ok_or_else(|| anyhow::anyhow!("internal error: undo did not append an Undo"))?;
-
-    let (undo_seq, target_seq, target_summary, lines) = outcome;
-    println!("#{undo_seq} undo of #{target_seq}: {target_summary}");
-    for line in lines {
-        println!("{line}");
     }
     Ok(())
 }

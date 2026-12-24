@@ -52,8 +52,10 @@ use omoplata_identity::{ChangeId, CommitId, Phase};
 use omoplata_store::Repository;
 use serde::{Deserialize, Serialize};
 
+use crate::change_graph::SavedGraph;
 use crate::error::WorkError;
 use crate::landed_ref::PUBLIC_PREFIX;
+use crate::stack::{StackEntry, StackVerb};
 
 /// The kind of a repository mutation recorded in the [`OpLog`].
 ///
@@ -188,6 +190,28 @@ pub enum OpKind {
         /// The resolved tree, as a [`CommitId`].
         tree: CommitId,
     },
+    /// Rewrite a workspace's stack of changes (§5.9, ADR-0035): start a change on
+    /// top of another, or amend, absorb, reorder, split or fold.
+    ///
+    /// One operation moves every change it touches, so an undo takes the whole
+    /// step back. When folded it points the ref of each change in `after` at its
+    /// tip and removes the refs of changes that are only in `before`. It names
+    /// both states in full, so it is invertible on its own like every other
+    /// variant (I7).
+    Restack {
+        /// The workspace whose stack it is.
+        workspace: String,
+        /// What was done.
+        verb: StackVerb,
+        /// The change the workspace was editing before.
+        from: ChangeId,
+        /// The change the workspace is editing after.
+        to: ChangeId,
+        /// The stack before, bottom first.
+        before: Vec<StackEntry>,
+        /// The stack after, bottom first.
+        after: Vec<StackEntry>,
+    },
     /// Invert the operation at transaction time `target_seq`.
     ///
     /// This is how undo (and, when `target_seq` names another `Undo`, redo) is
@@ -268,6 +292,15 @@ impl OpKind {
                     .map_or_else(|| path.clone(), |d| format!("{path} {d}"));
                 format!("resolve [{queue}] {at} ({choice}) {change} -> {tree}")
             }
+            OpKind::Restack {
+                workspace,
+                verb,
+                after,
+                ..
+            } => {
+                let names: Vec<&str> = after.iter().map(|e| e.change.as_str()).collect();
+                format!("stack [{workspace}] {verb}: [{}]", names.join(", "))
+            }
             OpKind::Undo { target_seq } => format!("undo #{target_seq}"),
         }
     }
@@ -291,6 +324,11 @@ pub struct Operation {
     /// clock by this library, keeping the log deterministic).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time: Option<String>,
+    /// The first operation of the step this one belongs to, if the step took
+    /// more than one (ADR-0035). A landing, say, moves the landed refs and the
+    /// queue's head; [`OpLog::undo_step`] takes them back together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<u64>,
 }
 
 /// An append-only, bi-temporal operation log (§5.6).
@@ -342,6 +380,11 @@ pub struct Checkpoint {
     /// anything to say.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub starts: BTreeMap<String, ChangeStart>,
+    /// The change graph as of the horizon (ADR-0035): each live change's parent
+    /// and current revision. Checkpoints written before it was kept had no stacks
+    /// to lose; loading one makes the graph from its refs.
+    #[serde(default, skip_serializing_if = "SavedGraph::is_empty")]
+    pub graph: SavedGraph,
 }
 
 /// How a change's current content came to be (ADR-0034): what landing needs to
@@ -505,6 +548,7 @@ impl OpLog {
             kind,
             note,
             time,
+            step: None,
         });
         // `idx` is the index just pushed to, so this never panics.
         &self.ops[idx]
@@ -540,36 +584,109 @@ impl OpLog {
     /// exercised by the `undo_restores_prior_ref_state` and `redo_reapplies`
     /// tests.
     pub fn undo(&mut self) -> Result<&Operation, WorkError> {
-        let target = self
-            .ops
-            .iter()
-            .rev()
-            .find(|op| self.is_active(op.seq, u64::MAX))
-            .map(|op| op.seq)
-            .ok_or(WorkError::NothingToUndo)?;
+        let target = self.newest_active().ok_or(WorkError::NothingToUndo)?.seq;
         Ok(self.append(OpKind::Undo { target_seq: target }, None))
     }
 
-    /// Whether the operation at `seq` is currently in effect, considering only
-    /// operations with `seq' <= limit`.
+    fn newest_active(&self) -> Option<&Operation> {
+        let active = self.active(u64::MAX);
+        self.ops
+            .iter()
+            .zip(active)
+            .rev()
+            .find_map(|(op, active)| active.then_some(op))
+    }
+
+    /// Undo the most recent **step** still in effect: the newest active
+    /// operation and the others recorded with it ([`Operation::step`]), newest
+    /// first. Returns the operations undone. Undoing an undone step redoes it.
     ///
-    /// An operation is inactive iff an **odd** number of *active* `Undo`
-    /// operations target it. The recursion terminates because every `Undo`
-    /// targeting `seq` has a strictly greater `seq` (you can only undo an
-    /// operation already in the log).
-    fn is_active(&self, seq: u64, limit: u64) -> bool {
-        let mut active_undos = 0u64;
-        for op in &self.ops {
-            if op.seq > limit {
-                break;
+    /// # Errors
+    ///
+    /// [`WorkError::NothingToUndo`] if no operation is in effect.
+    pub fn undo_step(&mut self) -> Result<Vec<u64>, WorkError> {
+        let newest = self.newest_active().ok_or(WorkError::NothingToUndo)?;
+        let step = newest.step.unwrap_or(newest.seq);
+        let targets: Vec<u64> = self
+            .ops
+            .iter()
+            .zip(self.active(u64::MAX))
+            .filter(|(op, active)| *active && (op.seq == step || op.step == Some(step)))
+            .map(|(op, _)| op.seq)
+            .rev()
+            .collect();
+        for target_seq in &targets {
+            let target_seq = *target_seq;
+            self.append(OpKind::Undo { target_seq }, None);
+        }
+        Ok(targets)
+    }
+
+    /// Undo every operation after `seq`, newest first, so that the refs and the
+    /// change graph are what they were right after it (J8). Returns the
+    /// operations undone; those that were undos bring back what they undid.
+    ///
+    /// # Errors
+    ///
+    /// [`WorkError::NoSuchOperation`] if `seq` is not in the log or lies before
+    /// an expired horizon.
+    pub fn undo_to(&mut self, seq: u64) -> Result<Vec<u64>, WorkError> {
+        let next = self.next_seq();
+        if seq >= next || seq.saturating_add(1) < self.first_seq() {
+            return Err(WorkError::NoSuchOperation(seq));
+        }
+        let targets: Vec<u64> = (seq + 1..next).rev().collect();
+        for target_seq in &targets {
+            let target_seq = *target_seq;
+            self.append(OpKind::Undo { target_seq }, None);
+        }
+        Ok(targets)
+    }
+
+    /// Record that the operations from `first` on were one step, so that
+    /// [`undo_step`](Self::undo_step) takes them back together.
+    pub fn close_step(&mut self, first: u64) {
+        for op in &mut self.ops {
+            if op.seq > first && op.step.is_none() {
+                op.step = Some(first);
             }
+        }
+    }
+
+    /// For each kept operation, whether it is in effect considering only
+    /// operations with `seq <= limit`; one after `limit` never is.
+    ///
+    /// An operation is in effect unless an **odd** number of undos that are in
+    /// effect target it. Undos only name older operations, so walking from the
+    /// newest down has settled every undo of an operation before reaching it.
+    #[must_use]
+    pub fn active(&self, limit: u64) -> Vec<bool> {
+        let first = self.first_seq();
+        let mut undone = vec![false; self.ops.len()];
+        let mut active = vec![false; self.ops.len()];
+        for (i, op) in self.ops.iter().enumerate().rev() {
+            if op.seq > limit || undone[i] {
+                continue;
+            }
+            active[i] = true;
             if let OpKind::Undo { target_seq } = op.kind {
-                if target_seq == seq && self.is_active(op.seq, limit) {
-                    active_undos += 1;
+                let target = target_seq
+                    .checked_sub(first)
+                    .and_then(|t| usize::try_from(t).ok());
+                if let Some(undone) = target.and_then(|t| undone.get_mut(t)) {
+                    *undone = !*undone;
                 }
             }
         }
-        active_undos.is_multiple_of(2)
+        active
+    }
+
+    /// The operations in effect considering only those with `seq <= limit`.
+    fn in_effect(&self, limit: u64) -> impl Iterator<Item = &Operation> {
+        self.ops
+            .iter()
+            .zip(self.active(limit))
+            .filter_map(|(op, active)| active.then_some(op))
     }
 
     /// Fold the active [`OpKind::SetRef`] operations with `seq <= limit` into a
@@ -583,13 +700,7 @@ impl OpLog {
             .as_ref()
             .map(|c| c.refs.clone())
             .unwrap_or_default();
-        for op in &self.ops {
-            if op.seq > limit {
-                break;
-            }
-            if !self.is_active(op.seq, limit) {
-                continue;
-            }
+        for op in self.in_effect(limit) {
             match &op.kind {
                 OpKind::SetRef { name, new, .. } => match new {
                     Some(commit) => {
@@ -624,10 +735,46 @@ impl OpLog {
                 OpKind::Resolve { change, tree, .. } => {
                     refs.insert(change.to_string(), tree.clone());
                 }
+                // A `Restack` moves every change of the stack at once.
+                // Deactivating it restores `before` via the prior ops (I7).
+                OpKind::Restack { before, after, .. } => {
+                    for entry in before {
+                        refs.remove(entry.change.as_str());
+                    }
+                    for entry in after {
+                        refs.insert(entry.change.to_string(), entry.tip.clone());
+                    }
+                }
                 OpKind::SetPhase { .. } | OpKind::Undo { .. } => {}
             }
         }
         refs
+    }
+
+    fn fold_graph(&self, limit: u64) -> SavedGraph {
+        let mut graph = self
+            .checkpoint
+            .as_ref()
+            .map(|c| c.graph.clone())
+            .unwrap_or_default();
+        for op in self.in_effect(limit) {
+            graph.apply(op);
+        }
+        graph
+    }
+
+    /// The change graph: every change's parent and revisions (§5.3, ADR-0035),
+    /// respecting undos.
+    #[must_use]
+    pub fn graph(&self) -> SavedGraph {
+        self.fold_graph(u64::MAX)
+    }
+
+    /// The change graph as believed at transaction time `seq`, or `None` when
+    /// `seq` lies before an expired horizon, as for [`refs_at`](Self::refs_at).
+    #[must_use]
+    pub fn graph_at(&self, seq: u64) -> Option<SavedGraph> {
+        (seq.saturating_add(1) >= self.first_seq()).then(|| self.fold_graph(seq))
     }
 
     /// The current ref state: all operations folded, respecting undos.
@@ -731,6 +878,7 @@ impl OpLog {
         }
         // `to - 1` is at or after the old horizon's `next - 1`, so it folds.
         let refs = self.fold_refs(to - 1);
+        let graph = self.fold_graph(to - 1).trimmed(&refs);
         // Every change whose first snapshot is folded keeps that snapshot's
         // seq, so a later snapshot is never mistaken for its first. Only
         // changes with a ref at the horizon keep the view itself; any other
@@ -790,6 +938,7 @@ impl OpLog {
             views,
             first,
             starts: kept_starts,
+            graph,
         });
         ExpireStats {
             from,
@@ -818,6 +967,8 @@ impl OpLog {
     /// committed result. The lock releases even if the process dies mid-section,
     /// so there is no stale lock to clean up.
     ///
+    /// What `f` appends is one step: `omo op undo` takes it back together.
+    ///
     /// `f` receives the freshly-loaded log and returns whatever value the caller
     /// needs (e.g. the appended operation's `seq`); that value is returned once
     /// the log has been persisted.
@@ -835,7 +986,9 @@ impl OpLog {
         let _guard = repo.lock()?;
         let path = Self::path_in(repo);
         let mut log = OpLog::load(&path)?;
+        let first = log.next_seq();
         let out = f(&mut log)?;
+        log.close_step(first);
         log.save(&path)?;
         Ok(out)
     }
@@ -907,7 +1060,12 @@ impl OpLog {
             if n == 0 && line.trim_start().starts_with("{\"checkpoint\"") {
                 let head: CheckpointLine =
                     serde_json::from_str(line).map_err(|e| WorkError::Decode(e.to_string()))?;
-                checkpoint = Some(head.checkpoint);
+                let mut head = head.checkpoint;
+                if head.graph.is_empty() {
+                    let seq = head.next.saturating_sub(1);
+                    head.graph = SavedGraph::from_refs(&head.refs, seq);
+                }
+                checkpoint = Some(head);
                 continue;
             }
             let op: Operation =
@@ -922,6 +1080,12 @@ impl OpLog {
     /// Kept operations must number consecutively from the horizon, and every
     /// kept `Undo` must name a kept operation below it (H3).
     fn check_seqs(&self) -> Result<(), WorkError> {
+        if let Some(checkpoint) = &self.checkpoint {
+            checkpoint
+                .graph
+                .check()
+                .map_err(|e| WorkError::Decode(format!("op log checkpoint: {e}")))?;
+        }
         let first = self.first_seq();
         for (i, op) in self.ops.iter().enumerate() {
             let want = first.saturating_add(i as u64);
@@ -993,6 +1157,27 @@ fn record_start(starts: &mut BTreeMap<String, (u64, ChangeStart)>, op: &Operatio
             None => forget_held(starts, name),
         },
         OpKind::Rebase { change, .. } => forget_held(starts, change.as_str()),
+        // Every change of a stack started where the stack did. That is what the
+        // bottom one is merged from, whichever change that is by now.
+        OpKind::Restack { before, after, .. } => {
+            let origin = before.iter().find_map(|e| starts.get(e.change.as_str()));
+            let (seq, start) = origin.map_or_else(
+                || (op.seq, ChangeStart::default()),
+                |(seq, start)| {
+                    let start = ChangeStart {
+                        restarted: start.restarted,
+                        held: start.held.clone(),
+                        ..ChangeStart::default()
+                    };
+                    (*seq, start)
+                },
+            );
+            for entry in after {
+                starts
+                    .entry(entry.change.to_string())
+                    .or_insert_with(|| (seq, start.clone()));
+            }
+        }
         OpKind::SetPhase { .. } | OpKind::Undo { .. } => {}
     }
 }
@@ -1013,11 +1198,12 @@ fn landed_view(mut refs: BTreeMap<String, CommitId>) -> BTreeMap<String, CommitI
 
 /// The highest horizon at or below `requested` that no kept `Undo` crosses:
 /// no operation at or after it undoes one before it (H3,
-/// `verus/omoplata_gc_model.rs::safe_horizon`).
+/// `verus/omoplata_gc_model.rs::safe_horizon`). It does not cut a step in two
+/// either, or undoing the step would take back only half of it (ADR-0035).
 ///
-/// One pass from the newest operation down: an undo that names an operation
-/// below the current horizon lowers the horizon to that operation. Undos only
-/// name older operations, so every operation at or above the final horizon has
+/// One pass from the newest operation down: an undo or a step that names an
+/// operation below the current horizon lowers the horizon to that operation. Both
+/// only name older operations, so every operation at or above the final horizon has
 /// been checked against a horizon at least as high.
 #[must_use]
 pub fn safe_horizon(ops: &[Operation], requested: u64) -> u64 {
@@ -1026,11 +1212,11 @@ pub fn safe_horizon(ops: &[Operation], requested: u64) -> u64 {
         if op.seq < h {
             break;
         }
-        if let OpKind::Undo { target_seq } = op.kind {
-            if target_seq < h {
-                h = target_seq;
-            }
-        }
+        let named = match op.kind {
+            OpKind::Undo { target_seq } => target_seq,
+            _ => op.seq,
+        };
+        h = h.min(named).min(op.step.unwrap_or(op.seq));
     }
     h
 }
@@ -1580,5 +1766,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_step_is_undone_and_redone_whole() {
+        let mut log = OpLog::new();
+        log.set_ref("a", Some(commit("1")), None);
+        let first = log.next_seq();
+        log.set_ref("public/trunk/a", Some(commit("1")), None);
+        log.set_ref("reconciled/trunk", Some(commit("1")), None);
+        log.close_step(first);
+        let landed = log.refs_now();
+
+        let undo = log.next_seq();
+        assert_eq!(log.undo_step().unwrap(), [2, 1]);
+        log.close_step(undo);
+        assert_eq!(log.refs_now().into_keys().collect::<Vec<_>>(), ["a"]);
+        log.undo_step().unwrap();
+        assert_eq!(log.refs_now(), landed);
+    }
+
+    #[test]
+    fn undo_to_refuses_operations_the_log_does_not_have() {
+        let mut log = OpLog::new();
+        for tree in ["1", "2", "3"] {
+            log.set_ref("a", Some(commit(tree)), None);
+        }
+        assert!(matches!(log.undo_to(3), Err(WorkError::NoSuchOperation(3))));
+        assert_eq!(log.undo_to(2).unwrap(), Vec::<u64>::new());
+        log.expire(2, u64::MAX);
+        assert!(log.undo_to(0).is_err());
+        assert_eq!(log.undo_to(1).unwrap(), [2]);
+        assert_eq!(log.refs_now()["a"], commit("2"));
+    }
+
+    #[test]
+    fn the_horizon_does_not_cut_a_step_in_two() {
+        let mut log = OpLog::new();
+        log.set_ref("a", Some(commit("1")), None);
+        log.set_ref("b", Some(commit("1")), None);
+        log.set_ref("c", Some(commit("1")), None);
+        log.close_step(1);
+        assert_eq!(safe_horizon(log.operations(), 2), 1);
+        assert_eq!(safe_horizon(log.operations(), 1), 1);
+        assert_eq!(safe_horizon(log.operations(), 3), 3);
     }
 }

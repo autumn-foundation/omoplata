@@ -172,8 +172,8 @@ workspace: w1 (change: ws/w1)
   stack changes: [ws/w1]
 ```
 
-A workspace holds exactly one change today, so `stack changes` always lists one
-entry.
+A workspace starts with one change. `omo new` puts more on top of it (see
+[Stacks](#stacks-several-changes-in-one-workspace-adr-0035)).
 
 #### Ignored files
 
@@ -254,18 +254,97 @@ version, copy it into your workspace, land, then delete it and land again.
 
 `omo push` does not carry deletions: the remote keeps the file and `omo` warns you.
 
-### Stack surgery (`absorb` and `reorder`): not implemented yet
+### Stacks: several changes in one workspace (ADR-0035)
 
-The design (§5.9) calls for stacks of several changes, with `omo absorb` routing
-working copy edits to the change that last touched each definition and
-`omo reorder` swapping adjacent changes. Neither works yet, because there are no
-multi-change stacks for them to act on. Both commands exit 2 and leave the
-repository and working copy untouched:
+A stack is a chain of changes, each on top of the one below. Use one when a task
+has parts that should be reviewed or landed on their own. `omo new` starts a
+change on top of the current one:
 
 ```console
-$ omo absorb ws/w1
-error: `omo absorb` is not implemented yet: a workspace holds a single change, so there is no stack to work on (nothing was changed)
+$ omo stack                       # the first part, in ws/w1
+$ omo new parser                  # ...edit...
+started change parser on top of ws/w1 in workspace w1
+$ omo new                         # ...edit...
+started change ws/w1.2 on top of parser in workspace w1
+
+$ omo stack
+workspace: w1 (change: ws/w1.2)
+  tip commit: sha256:72573fc5…
+  stack changes: [ws/w1, parser, ws/w1.2]
+  @ 2  ws/w1.2  draft
+    1  parser  draft
+    0  ws/w1  draft
 ```
+
+`@` is the change you are editing. `omo status`, `omo diff` and `omo show` compare
+each change with the one below it.
+
+**Editing a lower change.** Switch to it, edit, and snapshot. The changes above
+are rebased:
+
+```console
+$ omo switch parser
+$ omo stack                       # after an edit
+rebased ws/w1.2
+...
+```
+
+If the edit collides with a change above, that change carries a conflict value
+and nothing stops. Take the edit back and the conflict is gone, because every
+rebase starts from what you wrote and not from the last rebase. A file that
+cannot hold a conflict value (binary, symlink, or deleted on one side) makes the
+change above wait on its old version, and `omo` says so.
+
+**Absorbing fixes.** Often you are at the top and fix something that belongs
+lower down. `omo absorb` moves the edits made since your last snapshot to where
+they belong:
+
+```console
+$ omo absorb
+absorbed into ws/w1: src/lib.rs:2 (fn one)
+absorbed into parser: src/lib.rs:6 (fn two)
+left in ws/w1.2: src/lib.rs:12: no change below wrote what it edits
+```
+
+An edit inside a Rust definition goes to the last change that touched that
+definition. Any other edit goes to the change that wrote the lines around it.
+`omo` does not guess: new files, new definitions, lines from two changes and
+edits that would not apply cleanly stay where they are, with the reason. Your
+files do not change. Name changes to absorb only into those, and pass `--all` to
+move edits you have already snapshotted.
+
+**Rearranging.**
+
+| Command | Effect |
+|---------|--------|
+| `omo reorder 0` | Swap the changes numbered 0 and 1. If they edit the same lines, the lower one carries a conflict value and the exit code is 3. |
+| `omo split src/a.rs` | Keep the edits to `src/a.rs` in the current change and move the rest into a new one on top. |
+| `omo fold` | Merge the current change into the one below. |
+
+None of these changes what the stack does as a whole: the tree at the top stays
+the same. They refuse to rewrite a change that has landed. Each is one step for
+`omo op undo`. To undo a reorder that conflicted, use that rather than a second
+`omo reorder`.
+
+**Landing.** Submit the whole stack or any part of it, in one submission or
+several:
+
+```console
+$ omo submit s1 --title "Parser" ws/w1 parser ws/w1.2
+$ omo land s1
+```
+
+A change lands only its own edits. You can land one before the changes below it,
+and `omo land` notes which one it left behind. After a landing you can keep
+editing the stack and submit the changes you touched again.
+
+**Limits.** A stack is edited in one workspace at a time; to build on someone's
+stack, use `omo workspace add <name> <path> --from <change>`. `omo push` sends
+trees without the stack, so push one submission per change, bottom first.
+
+**Reading history.** `omo log` shows the stack and what landed on a queue,
+`omo log <change>` lists a change's revisions, and `omo show <change>` its edits.
+`omo show <change>@<seq>` shows an older revision.
 
 ### Submissions and Landing
 
@@ -907,6 +986,20 @@ The undo (`#2`) removed the `feature` ref, and the log keeps *all three* entries
 history is a bi-temporal record you can query and invert, not a mutable pointer
 you rewrite. (More on the op log vs the reflog in §6.)
 
+`omo op undo` takes back one **step**: everything one command recorded. A landing
+comes back whole. A snapshot that a stack command such as `omo absorb` takes
+first is a step of its own, so undoing the command keeps your edits. Running
+`omo op undo` again undoes the undo. To go further back, name the operation to
+return to:
+
+```console
+$ omo op undo --to 4
+```
+
+When a snapshot is undone, the workspace's files go back with it. Edits that are
+not in a snapshot yet are kept. If they do not apply to the older files, the undo
+is refused and nothing changes.
+
 ### Expiring history and collecting garbage (ADR-0029)
 
 Every snapshot stays in the store as long as the op log names it, and the log
@@ -981,7 +1074,11 @@ the remaining two are deliberate omissions, not pending work:
 | `git update-ref` | `omo ref set <name> <commit>` | Appends a `SetRef` op to the log. |
 | `git show-ref` | `omo ref list` | Lists refs as `name commit` (`(no refs)` on stderr when empty). |
 | `git reflog` | `omo op log` | Bi-temporal op log, newest first (§6). |
-| *(no clean analog)* | `omo op undo` | True inverse of the last op; not just a pointer you read. |
+| *(no clean analog)* | `omo op undo [--to SEQ]` | True inverse of the last step, or of everything after `SEQ`; not just a pointer you read. |
+| `git log` | `omo log [change]` | The stack and the queue's landings, or one change's revisions (ADR-0035). |
+| `git show` | `omo show [change[@seq]]` | A change's edits against the change below it. |
+| `git commit --fixup` + `git rebase --autosquash` | `omo absorb` | Finds the change each edit belongs to and moves it there. |
+| `git rebase -i` | `omo reorder` / `omo split` / `omo fold` | One step each, and each can be undone. |
 | `git rev-list` / set ops | `omo revset '<expr>'` | `a & b`, `a \| b`, `~a`, `all()`, `heads()`, `draft()`, `public()`, `landed(q)`, `queued(q)`. |
 | *(GitHub merge queue)* | `omo queue enqueue <id>` (or `omo push <remote> <id> --enqueue`) + `omo queue run --watch [--batch N]` | Ordered landing by one runner through the queue's policy; refusals are recorded and skipped (ADR-0020); `--batch` lands contiguous entries together and bisects a refused batch (ADR-0025); a queued push is frozen until it lands or is withdrawn (ADR-0026). |
 | `git rebase` | `omo rebase <base> <mine> <onto>` | Never fails; overlaps carried as conflict values. |
@@ -1618,8 +1715,10 @@ lower `--threshold` (e.g. `0.5`) when using `--real-embeddings`.
 This build implements the design doc's core end to end but is explicit about
 what is not yet the real thing:
 
-- **No multi-change stacks.** A workspace holds one change, `omo stack` always
-  shows that one, and `omo absorb` / `omo reorder` return an error (§3).
+- **Stacks stay in one repository.** `omo push` sends each change's tree but not
+  what it is stacked on, so the remote may see a conflict between changes of one
+  submission that edit the same lines (§3). `omo split` works by whole files, and
+  `omo absorb` knows definitions only in Rust.
 - **No `commit` / `branch` verbs — by design.** Workspaces (M2) landed
   (`omo workspace`, `omo stack`, `omo switch`, auto-snapshotting), so the everyday
   path is workspaces + changes + submissions, not the hand-assembled `hash-object`
@@ -1651,7 +1750,8 @@ what is not yet the real thing:
   multi-hunk, length-changing patches through the coordinate rebase) verify with
   no `assume`/`admit`/`external_body`. `omo git push`'s ref-update rule and the
   "remote stays connected" property of its packs are checked too (P1-P5,
-  `verus/omoplata_push_model.rs`). The remaining invariants — I1a, I6, I7,
+  `verus/omoplata_push_model.rs`). So is I6 on the saved change graph (J1,
+  `verus/omoplata_stack_model.rs`). The remaining invariants — I1a, I7,
   the rest of I8, I11, I12 — are guarded by **property and round-trip tests** against
   the shipping code, not yet proven. The Verus module checks a faithful model of
   the algorithm; the shipping functions stay trusted-by-testing with the proptests

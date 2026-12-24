@@ -908,7 +908,7 @@ fn registry_names(repo: &Repository) -> Vec<String> {
 }
 
 /// The submission id in a landing note (`land change X via submission S`).
-fn submission_of_note(note: &str) -> Option<String> {
+pub(crate) fn submission_of_note(note: &str) -> Option<String> {
     let rest = note.split_once(" via submission ")?.1;
     rest.split_whitespace().next().map(ToOwned::to_owned)
 }

@@ -30,8 +30,8 @@ mental shifts decide whether you use it well:
    fails and never blocks. An unresolved conflict rides through as a first-class
    value you resolve *later*, when convenient. Landing throughput never waits on
    resolution.
-3. **There are no branches.** The primary object is the **change**.
-   (Multi-change stacks are not implemented; `omo absorb` / `omo reorder` always fail.)
+3. **There are no branches.** The primary objects are the **change** and the
+   **stack** of changes in a workspace.
    You do not `git branch` / `commit`. You register a **workspace**, edit files,
    and the working copy **auto-snapshots** into a change; to move a workspace onto
    another change you `omo switch`, not `git checkout`.
@@ -62,6 +62,30 @@ policy demands approval. Approvals accumulate per distinct reviewer: a queue
 registered with `--min-approvals 2`, `--reviewer NAME` or `--exclude-author`
 needs that many different approvers, that person, or someone other than the
 author (stderr says `not approved enough for queue …` and what is missing).
+
+### Stacks: several changes in one workspace
+
+Split a task into changes that are reviewed and landed on their own:
+
+```sh
+omo new parser                    # start a change on top of the current one
+omo stack                         # snapshot, rebase the changes above, list the stack
+omo switch ws/w1                  # edit a lower change; `omo stack` rebases the rest
+omo absorb                        # move fixes made at the top to the change each belongs to
+omo reorder 0                     # swap changes 0 and 1 (0 is the bottom); exit 3 = conflict carried
+omo split src/a.rs                # keep src/a.rs here, move the rest to a new change on top
+omo fold                          # merge the current change into the one below
+omo log; omo show parser          # the stack and landings; one change's edits
+omo submit s1 -t "Parser" ws/w1 parser && omo land s1   # any subset, in any order
+```
+
+- `omo absorb` never guesses: read its `left in …` lines for edits it did not
+  move. It only takes edits made since the last snapshot unless you pass `--all`.
+- One workspace edits a stack at a time. To build on another agent's stack, use
+  `omo workspace add <name> <dir> --from <change>`.
+- `omo op undo` takes back one command and brings the files along;
+  `omo op undo --to <SEQ>` goes back to right after that operation.
+- `omo push` does not carry the stack. Push one submission per change, bottom first.
 
 ## Multi-agent / swarm development — the payoff
 

@@ -76,9 +76,10 @@ pub enum WorkError {
     #[error("unknown change: {0}")]
     UnknownChange(String),
 
-    /// A stack index was out of bounds.
-    #[error("invalid stack index: {0}")]
-    InvalidStackIndex(usize),
+    /// [`OpLog::undo_to`](crate::OpLog::undo_to) was given an operation the log
+    /// does not have (any more).
+    #[error("no operation #{0} in the log")]
+    NoSuchOperation(u64),
 
     /// A submission was not approved and cannot be landed.
     #[error("submission {0} is not approved")]

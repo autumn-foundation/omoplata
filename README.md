@@ -13,8 +13,8 @@ else degrades to an honest, first-class conflict.
 > CLI — an 8-crate workspace covering the object store, patch algebra, definition
 > identity, the bi-temporal operation log, Tier-2 merge drivers, git interop, and
 > the semantic layer, plus the **working model** (§5.9: per-agent workspaces,
-> auto-snapshotting, `omo switch`; multi-change stacks with `absorb`/`reorder` are
-> not implemented yet) and the **review-and-landing layer** (§5.10,
+> auto-snapshotting, `omo switch`, stacks of changes with `absorb`, `reorder`,
+> `split` and `fold`) and the **review-and-landing layer** (§5.10,
 > ADR-0009: submissions with approvals, named merge queues with per-queue policy,
 > Tier-0 batch landing at definition granularity, and certified backports). It is
 > honest about its reductions: the merge kernel's
@@ -91,10 +91,15 @@ directory); `init`/`status` take a positional path.
 | `omo workspace list` | List all active registered workspaces and their working directories. | `omo workspace list` |
 | `omo workspace remove <name>` | Unregister a workspace. | `omo workspace remove w1` |
 | `omo diff [--workspace WS] [--queue Q]` | Show a workspace's changes against the same base as `omo status`, as line diffs (ADR-0033). | `omo diff --workspace w1` |
-| `omo stack [--workspace WS]` | Auto-snapshot working copy modifications into a tree commit (P4), leaving out files `.gitignore` excludes unless they are already tracked (ADR-0030), and show the workspace's change. A workspace holds one change today, so the stack always has one entry. | `omo stack --workspace w1` |
+| `omo stack [--workspace WS]` | Auto-snapshot working copy modifications into a tree commit (P4), leaving out files `.gitignore` excludes unless they are already tracked (ADR-0030), rebase the changes above the edited one, and show the stack (ADR-0035). | `omo stack --workspace w1` |
 | `omo switch <target> [--workspace WS] [--force]` | Repoint a workspace at another change (a teammate's `ws/<name>`, a change id, or a landed change) and materialize its live tip into the working dir — the one-liner to switch to someone's work and pull in what landed since. Refuses to clobber uncommitted edits unless `--force`; ignored files stay on disk. | `omo switch ws/agent-2 --workspace agent-1` |
-| `omo absorb <change...>` | **Not implemented yet**: always fails (exit 2) and changes nothing. Will route working copy edits to stack changes by definition identity. | `omo absorb c1 c2` |
-| `omo reorder <index>` | **Not implemented yet**: always fails (exit 2) and changes nothing. Will swap adjacent changes in a stack. | `omo reorder 0` |
+| `omo new [name] [--workspace WS]` | Start a new change on top of the current one. Edits from then on go into it. | `omo new parser` |
+| `omo absorb [change...] [--all]` | Move the edits made since the last snapshot (`--all`: every edit in the current change) into the change below that last touched the definition, or that wrote the lines around them. What belongs to no single change stays, with the reason. Files on disk do not change. | `omo absorb` |
+| `omo reorder <index>` | Swap the changes at `index` and `index + 1`, counted from 0 at the bottom. Exits 3 if a change now carries conflict values. | `omo reorder 0` |
+| `omo split <path...> [--change C] [--name N]` | Keep the edits to the paths in the change and move the rest into a new change on top of it. | `omo split src/lexer.rs` |
+| `omo fold [change]` | Merge a change into the one below it. | `omo fold` |
+| `omo log [change] [--queue Q] [-n N]` | Show a workspace's stack and what landed on a queue, or one change's revisions. | `omo log` |
+| `omo show [change[@seq]]` | Show one change: its state and its edits against the change below it. | `omo show parser` |
 
 ### Submissions and Merge Queue (§5.10)
 
@@ -147,7 +152,7 @@ directory); `init`/`status` take a positional path.
 | `omo ref set <name> <commit> [--repo DIR]` | Point a ref at a commit (appends a `SetRef` op to the log). | `omo ref set main sha256:…` |
 | `omo ref list [--repo DIR]` | List the current refs as `name commit`. | `omo ref list` |
 | `omo op log [--repo DIR]` | Print the bi-temporal operation log, newest first. | `omo op log` |
-| `omo op undo [--repo DIR]` | Undo the most recent operation still in effect (total, invertible undo). | `omo op undo` |
+| `omo op undo [--to SEQ] [--repo DIR]` | Undo the most recent step still in effect, such as a whole landing, or everything after operation `SEQ`. Files follow a change whose snapshot is undone; edits not in a snapshot are kept (ADR-0035). | `omo op undo` |
 | `omo op expire (--keep N \| --before SEQ) [--repo DIR]` | Fold the oldest operations into a checkpoint that keeps the refs and each live change's authoring base; undo and as-of queries stop at the horizon (ADR-0029). | `omo op expire --keep 1000` |
 | `omo revset <expr> [--repo DIR]` | Evaluate a revset expression (`a & b`, `a \| b`, `~a`, `all()`, `heads()`, `draft()`, `public()`, `landed(<queue>)`, `queued(<queue>)`, `id:<hex>`). `landed(release-1.2) & ~landed(trunk)` is the "needs backporting to trunk" query; `queued()` is what waits in the trunk landing queue (ADR-0020). | `omo revset 'landed(trunk) & ~landed(release-1.2)'` |
 
@@ -211,7 +216,7 @@ trusted-by-testing, with the proptests as their differential oracle.
 |-----------|---------|-------|---------------|
 | I1b | Diff faithfulness: `apply(a, diff(a,b)) == b` | `omoplata-algebra` | **Verus-checked (model)** + property test (round-trip) |
 | I5 | Commutation soundness: commuting patches yield the same tree in either order | `omoplata-algebra` | **Verus-checked (model), general length-changing case** + property test (both orders) |
-| I6 | Supersession well-formedness: the change graph is acyclic, no orphaned obsolescence | `omoplata-identity` | Unit/graph-invariant tests |
+| I6 | Supersession well-formedness: the change graph is acyclic, no orphaned obsolescence | `omoplata-work` (saved graph), `omoplata-identity` | **Verus-checked (model, J1)** + property tests over random op logs |
 | I7 | Op-log invertibility: `undo ∘ op ≡ identity` on repository state | `omoplata-work` | Property/unit tests |
 | I9 | Git round-trip fidelity: `export(import(x)) ≡ x` bit-identically | `omoplata-git` | Round-trip gate (tested, not proven — as designed) |
 | I11 | Trivia conservation: merged comment tokens equal the union of both sides modulo base | `omoplata-drivers` | Structural-merge tests |
@@ -229,7 +234,8 @@ the definitive statement of what is *not* yet the real thing:
   machine-checked** in Verus against a faithful `Seq<int>` model
   ([`verus/`](verus/), `verified, 0 errors`), and **I5 (commutation
   soundness) is proven in general**, for multi-hunk, length-changing patches
-  through the coordinate rebase. I1a, I6, I7, the rest of I8 beyond `commute`,
+  through the coordinate rebase. I6 is checked on
+  the saved change graph (ADR-0035). I1a, I7, the rest of I8 beyond `commute`,
   I11 and I12 remain proof obligations guarded by property tests, not yet
   machine-checked. The Verus module checks a *model* of the algorithm shape; the
   shipping `diff`/`apply`/`commute` stay trusted-by-testing, with the proptests
@@ -275,8 +281,11 @@ shipped** — recorded here so the reductions stay honest:
   rule), `omo land a b c` batches **pairwise-disjoint changes at definition
   granularity** (two agents editing different definitions of one file batch),
   and `omo backport` carries approval forward under an identity certificate.
-  Multi-change stacks are the exception: a workspace holds one change, and
-  `omo absorb` / `omo reorder` return an error until stacks exist.
+- **Stacks are real (ADR-0035).** A workspace holds a chain of changes saved in
+  the op log. Editing a lower one rebases those above it and carries conflicts
+  as values, `omo absorb` / `reorder` / `split` / `fold` rewrite the stack, and a
+  change can land before the ones below it. J1-J8 are Verus-checked. A push does
+  not carry the stack, only the trees.
 - **Conflicts-as-values propagate through the merge path** (§5.4, P3): the Rust
   structural driver merges at definition granularity **recursing into
   `impl`/`mod`/`trait` members**, carries pre-existing conflict values through

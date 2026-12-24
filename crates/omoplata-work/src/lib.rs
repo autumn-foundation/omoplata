@@ -21,6 +21,10 @@
 //!   carried as **values**, never blocking. [`RebaseEngine::history`] exposes the
 //!   two axes as one jointly-queryable surface.
 //!
+//! * **Stacks** ([`stack`]) and the **saved change graph** ([`SavedGraph`]) —
+//!   §5.9, ADR-0035. A workspace's chain of changes, the rules of the verbs that
+//!   rewrite it, and every change's parent and revisions as a fold of the op log.
+//!
 //! * The **revset** engine ([`revset`]) — §5.8, the `RV` node of the §4
 //!   architecture. A small revision-set query language over commits and refs:
 //!   `a & b`, `a | b`, `~a`, parentheses, the functions `all()` / `heads()` /
@@ -44,6 +48,7 @@
 //! executable unit tests. No `unwrap`/`expect`/`panic` appears in non-test code.
 
 mod autorebase;
+mod change_graph;
 mod changes;
 mod error;
 mod file_kind;
@@ -60,11 +65,12 @@ mod queue;
 mod relanding;
 mod remote;
 mod revset;
-mod stack;
+pub mod stack;
 mod tree_files;
 mod workspace;
 
 pub use autorebase::{ChangeHistory, RebaseEngine, RebaseOutcome, RebaseRecord, StackItem};
+pub use change_graph::{ChangeNode, FoldedInto, LandedAs, Revision, RevisionKind, SavedGraph};
 pub use changes::{
     diff_trees, tree_paths, workspace_changes, FileChange, FileVersion, WorkspaceChanges,
 };
@@ -96,7 +102,7 @@ pub use queue::{
 pub use relanding::{change_origin, deleted_paths, trivial_merge, ChangeBase, ChangeOrigin};
 pub use remote::{copy_closure, Remote, RemoteRegistry};
 pub use revset::{eval, parse, query, MapContext, RevExpr, RevsetContext};
-pub use stack::Stack;
+pub use stack::{Blocked, StackEntry, StackVerb, Version};
 pub use tree_files::{
     build_tree, flatten_tree, flatten_values, read_term, read_terms, term_object, TreeFile,
     TreeFiles,
