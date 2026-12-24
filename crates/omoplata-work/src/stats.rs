@@ -316,9 +316,30 @@ impl Journal {
         Ok(journal)
     }
 
-    /// Add the records of `other`, from another clone of the repository.
+    /// Add the records of `other`, from another clone of the repository or an
+    /// older copy of this journal.
+    ///
+    /// A record both have is taken once. Replayed after a dismissal of the same
+    /// second, a copied incident would otherwise look like one that came back.
     pub fn join(&mut self, other: Self) {
-        self.records.extend(other.records);
+        let line = |r: &Record| serde_json::to_string(r).unwrap_or_default();
+        let mut held: BTreeMap<String, usize> = BTreeMap::new();
+        for record in &self.records {
+            *held.entry(line(record)).or_default() += 1;
+        }
+        self.records
+            .extend(
+                other
+                    .records
+                    .into_iter()
+                    .filter(|record| match held.get_mut(&line(record)) {
+                        Some(left) if *left > 0 => {
+                            *left -= 1;
+                            false
+                        }
+                        _ => true,
+                    }),
+            );
         self.records.sort_by_key(|r| r.at);
         self.unreadable += other.unreadable;
     }
@@ -850,6 +871,33 @@ mod tests {
         let read: Vec<Event> = journal.records.iter().map(|r| r.event.clone()).collect();
         assert_eq!(read[..4], events);
         assert_eq!((journal.records[4].at, &read[4]), (9, &check()));
+    }
+
+    #[test]
+    fn an_older_copy_does_not_bring_back_a_dismissed_incident() {
+        let of = |events: &[Event]| Journal {
+            records: events
+                .iter()
+                .map(|event| Record {
+                    at: 5,
+                    event: event.clone(),
+                })
+                .collect(),
+            unreadable: 0,
+        };
+        let dismissed = Event::Dismissed {
+            incident: "i".to_owned(),
+            reason: "r".to_owned(),
+        };
+        let old = of(&[incident("i", true)]);
+        let new = of(&[incident("i", true), dismissed.clone()]);
+        let again = of(&[incident("i", true), dismissed, incident("i", true)]);
+        for (a, b, open) in [(&old, &new, 0), (&new, &old, 0), (&again, &new, 1)] {
+            let mut joined = a.clone();
+            joined.join(b.clone());
+            let t = tally(&joined.records, 0);
+            assert_eq!(t.open_incidents(true).count(), open);
+        }
     }
 
     #[test]

@@ -284,6 +284,30 @@ fn verify_checks_the_bridged_commit_against_what_landed() {
 }
 
 #[test]
+fn verify_counts_an_unreadable_git_object_as_corruption() {
+    let dir = repo();
+    let root = dir.path();
+    let git_dir = git_repo(root);
+    let git_path = git_dir.to_str().unwrap();
+    omo(root, &["git", "import", git_path]).success();
+    let blob = Process::new("git")
+        .current_dir(&git_dir)
+        .args(["rev-parse", "HEAD:a.txt"])
+        .output()
+        .unwrap();
+    let hex = String::from_utf8(blob.stdout).unwrap();
+    let object = git_dir
+        .join(".git/objects")
+        .join(&hex[..2])
+        .join(hex[2..].trim());
+    std::fs::remove_file(&object).unwrap();
+    std::fs::write(&object, "not zlib").unwrap();
+    let text = stdout(omo(root, &["verify", "--git", git_path]).code(1));
+    assert!(text.contains("verify: FAIL"), "{text}");
+    assert_eq!(stats(root, &[])["corruption"], "stop");
+}
+
+#[test]
 fn a_git_repository_omo_cannot_read_is_an_interop_failure_not_corruption() {
     let dir = repo();
     let root = dir.path();

@@ -297,7 +297,7 @@ pub(crate) fn cmd_verify(repo: Option<PathBuf>, git: Option<&Path>) -> anyhow::R
     if let Some(git) = git {
         if let Err(e) = verify_git(&repo, git) {
             // Damage is this command's finding; anything else is its failure.
-            if classify(&e) == Some(true) {
+            if classify(&e) == Some(true) || is_unreadable(&e) {
                 record(&repo, &[incident(format!("{e:#}"), true)]);
             } else if !e.is::<Differs>() {
                 return Err(e);
@@ -308,6 +308,17 @@ pub(crate) fn cmd_verify(repo: Option<PathBuf>, git: Option<&Path>) -> anyhow::R
     }
     println!("verify: {}", if code == exit::OK { "PASS" } else { "FAIL" });
     Ok(code)
+}
+
+/// Whether git's stored bytes are broken. Met on import, that is a source omo
+/// could not read; in the repository omo bridges to, it is damage.
+fn is_unreadable(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<GitError>(),
+            Some(GitError::Zlib(_) | GitError::Pack(_))
+        )
+    })
 }
 
 /// A bridged commit differs from what landed. Already recorded when raised.

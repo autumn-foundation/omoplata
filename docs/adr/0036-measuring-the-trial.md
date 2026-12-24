@@ -64,7 +64,8 @@ it.
 5. **Corruption is looked for.** It is any of:
    * an object whose bytes do not hash to its id, a broken pack, or a file of
      omo's own that no longer parses, met by any command;
-   * a git object that does not round-trip (I9);
+   * a git object that does not round-trip (I9), or, in the repository that
+     `omo verify --git` checks, one whose stored bytes cannot be unpacked;
    * a git commit that does not hold exactly the omo tree it stands for. Every
      bridged commit and every imported ref is compared path by path. The
      comparison reads both trees in full and ignores the id map, so it does not
