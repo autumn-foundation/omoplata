@@ -46,6 +46,7 @@ outcomes go to **stderr**.
 | `omo serve [--addr A] [--token T] [--repo DIR]` | Serve a repository as a networked landing authority over HTTP (ADR-0010): clients `omo fetch http://<addr>` and `omo push http://<addr> <id>`. `--token` (or `OMO_TOKEN`) requires `Authorization: Bearer <T>` on every request and answers `401` otherwise; without it the server is open (loopback / trusted network). TLS is terminated at a fronting proxy/tunnel, not built in — a token on a bare HTTP hop only makes sense behind one. `--addr 127.0.0.1:0` picks a free port (printed on startup). Runs until interrupted. |
 | `omo reconcile <id...> [--queue Q] [--repo DIR]` | Reconcile *without* landing: fold submissions into one merged tree against a queue's landed base, carrying same-definition conflicts as **values** (§5.4) rather than refusing (git rejects a non-fast-forward; omoplata merges), and write a `reconciled/<queue>` head to `omo switch` onto. `omo land`/`omo push` do this automatically in the landing transaction; use `reconcile` only to preview or build a merged trunk without landing. Exit 0 clean, 3 carrying values, 2 error; `--json` for scripts; strict queue refuses. ADR-0010 Phase 3. |
 | `omo new [name] [--workspace WS] [--repo DIR]` | Start a change on top of the current one (default id `ws/<ws>.<n>`). Snapshots first; files stay as they are. |
+| `omo update [--workspace WS] [--queue Q] [--repo DIR]` | Replay the stack onto the queue as it is now (after others landed, or after `omo git import` of a newer main). Exit 3 if a change newly carries conflict values; the files show them. Refuses a landed change. |
 | `omo absorb [change...] [--all] [--workspace WS] [--queue Q] [--repo DIR]` | Move edits made since the last snapshot (`--all`: every edit in the current change) into the change below that last touched the definition, or wrote the lines around them. Prints `absorbed into …` and `left in …: <reason>` per edit. Never changes files on disk. |
 | `omo reorder <index> [--workspace WS] [--queue Q] [--repo DIR]` | Swap changes `index` and `index + 1` (0 is the bottom). Exit 3 if a change newly carries conflict values. |
 | `omo split <path...> [--change C] [--name N] [--workspace WS] [--queue Q] [--repo DIR]` | Keep the edits to the paths; move the rest into a new change on top. |
@@ -174,5 +175,11 @@ lexical overlap.
 
 `omo git <subcommand>` — the round-trip gate (`export(import(x)) == x`) and
 import. Fetch works over local `file://`/path transport with full packfile/delta
-decoding. Push (`receive-pack`) and networked (http/ssh) transports are not yet
-implemented.
+decoding. Networked (http/ssh) transports are not implemented; use `git push`.
+
+| Command | What it does |
+|---------|--------------|
+| `omo git import <git-dir> [--trunk REF] [--merge]` | Import history and seed or fast-forward `trunk` from `REF` (`HEAD`, a branch, or `origin/main`). |
+| `omo git publish <git-dir> [change...] -b BRANCH [-m MSG] [--author A] [--workspace WS]` | Write changes that have not landed as a commit on `BRANCH`, on top of the main that trunk was imported from (ADR-0037). Default: the workspace's current change. Exit 1: conflicts with main, nothing written, run `omo update`. Exit 2 "content that omo does not hold": run `omo git pull`. |
+| `omo git pull <git-dir> -b BRANCH [--workspace WS]` | Merge what others committed to `BRANCH` into the workspace's change, or continue a branch from another omo repository. Exit 3 if it now carries conflict values. |
+| `omo git bridge <git-dir> [--queue Q] [--branch B]` | Write what *landed* on a queue as git commits. |

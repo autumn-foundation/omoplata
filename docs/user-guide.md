@@ -295,6 +295,21 @@ rebase starts from what you wrote and not from the last rebase. A file that
 cannot hold a conflict value (binary, symlink, or deleted on one side) makes the
 change above wait on its old version, and `omo` says so.
 
+**Following trunk.** A workspace stays on the content it was started from. `omo
+update` replays its stack onto trunk as it is now, and the files follow:
+
+```console
+$ omo update
+rebased ws/w1
+rebased parser
+updated [ws/w1, parser] in workspace w1 to the latest trunk
+```
+
+If trunk and a change edited the same lines, the files show the conflict, the
+change carries it as a value, and the exit code is 3. Edit the markers away to
+resolve it, or go back with `omo op undo`. A change that has landed is refused:
+start a new workspace from trunk for new work.
+
 **Absorbing fixes.** Often you are at the top and fix something that belongs
 lower down. `omo absorb` moves the edits made since your last snapshot to where
 they belong:
@@ -1091,6 +1106,9 @@ the remaining two are deliberate omissions, not pending work:
 | `git fast-import` (ish) | `omo git import <git-dir>` | Walks the commit DAG behind the I9 gate; records `git/*` refs and seeds `trunk`. Shallow clones work. |
 | `git rev-parse` (git → omo id) | `omo git id <git-oid>` | The omo id of an imported git object (a commit's is its root tree). |
 | `git commit` of omo work | `omo git bridge <git-dir>` | Writes omo landings as git commits on `omo/trunk`. |
+| `git push` of a feature branch | `omo git publish <git-dir> -b <branch>` | Writes a change as a commit on top of main; then `git push`. |
+| `git pull` on a feature branch | `omo git pull <git-dir> -b <branch>` | Merges what others pushed to the branch into your change. |
+| `git rebase origin/main` | `omo update` | Replays the whole stack onto the latest trunk; conflicts are carried. |
 | `git push <remote> <refspec>` | `omo git push <remote> <refspec> [--from <git-dir>]` | Real pkt-line / receive-pack over local transport; fast-forward only unless `+`/`--force`. |
 | `git pull` (merge) into omo work | `omo git import <git-dir> --merge` | Merges git work into a diverged trunk through the kernel gate; the bridge writes the merge commit. |
 | `git cat-file --batch` → objects | `omo git export <git-dir> <out>` | Writes a byte-identical git object dir. |
@@ -1342,6 +1360,37 @@ the other changed, both changed a binary file, or one added a file where the
 other added a directory), import lists each path as
 `conflict (<kind>): <path>`, exits 1, and leaves trunk alone. Merge
 `omo/trunk` into the git branch in git instead; the next import fast-forwards.
+
+### Changes as pull requests (ADR-0037)
+
+`omo git bridge` publishes what landed in omo. If pull requests are merged on a
+git host instead, let `trunk` follow `main` and publish changes before they land:
+
+```console
+$ git fetch --prune origin
+$ omo git import . --trunk origin/main --repo ../store
+$ omo workspace add parser ../parser --from trunk --repo ../store
+# ...edit in ../parser...
+$ omo git publish . -b parser --workspace parser -m 'Add the parser' --repo ../store
+published [ws/parser] to parser at 5b1120f
+push it with `git push origin parser`
+```
+
+The branch holds one commit on top of `main` with this change's edits. Other
+changes, landed in omo or not, are not on it. Name changes before `-b` to publish
+several, or one from the middle of a stack. Publish again after more edits and the
+branch gets another commit, so a push never needs `--force`.
+
+- **`main` moved.** Fetch and import again. The next publish merges `main` into the
+  branch. If that conflicts, publish exits with 1 and writes nothing. Run `omo
+  update`, resolve the conflict in the workspace, and publish again.
+- **Someone pushed to the branch.** Publish refuses rather than take their commit
+  off. `git fetch`, then `omo git pull . -b parser` merges it into your change. The
+  same command continues a branch in a new omo repository.
+- **The pull request was merged.** `git fetch --prune`, import, delete the local
+  branch, and start a new workspace from trunk.
+
+The branch must not be checked out: use `git switch --detach` in the clone.
 
 **Shallow clones** (`git clone --depth N`, the CI default) import too. Their
 boundary commits become roots, exactly as git treats them, and

@@ -68,6 +68,10 @@ enum Task {
         /// Test this `omo` binary instead of building one.
         #[arg(long)]
         omo: Option<PathBuf>,
+        /// The git repository whose `HEAD` to use. Needed in an omo workspace,
+        /// which has no `.git`.
+        #[arg(long)]
+        git: Option<PathBuf>,
     },
     /// Run the Mergiraf-guarded tests with the pinned Mergiraf on PATH.
     Mergiraf {
@@ -117,7 +121,7 @@ fn run(task: Task) -> Result<()> {
         Task::Test => check::test(),
         Task::Coverage { fail_under, lcov } => check::coverage(fail_under, lcov.as_deref()),
         Task::Validate => validate::run(),
-        Task::Dogfood { omo } => dogfood::run(omo),
+        Task::Dogfood { omo, git } => dogfood::run(omo, git.as_deref()),
         Task::Mergiraf { install } => mergiraf::run(install),
         Task::Verus { step } => verus::run(step),
         Task::Dist {
@@ -148,6 +152,7 @@ mod tests {
             "cargo-xtask validate",
             "cargo-xtask dogfood",
             "cargo-xtask dogfood --omo target/release/omo",
+            "cargo-xtask dogfood --git ../omoplata",
             "cargo-xtask mergiraf --install",
             "cargo-xtask verus all",
             "cargo-xtask dist --target x86_64-pc-windows-msvc",

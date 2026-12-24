@@ -13,10 +13,19 @@ Run the same task locally that CI runs:
 - `cargo xtask fmt --fix` — format before committing.
 - `cargo xtask coverage` — line coverage (needs cargo-llvm-cov).
 - `cargo xtask validate` — P9 dynamic validation of `omo merge-file --validate`.
-- `cargo xtask dogfood` — import, edit, land and bridge this repo with `omo`.
+- `cargo xtask dogfood` — import, edit, land, bridge and publish this repo with
+  `omo`. In an omo workspace, add `--git <clone>`.
 - `cargo xtask mergiraf --install` — Mergiraf certificate tests (pinned 0.18.0).
 - `cargo xtask verus all` — build Verus (~10 min first time) and check models.
 - `cargo xtask dist --target <triple>` — release build, smoke test, archive.
+
+## Daily workflow
+
+Develop omoplata in omoplata: edit in an `omo` workspace started from `trunk`,
+which mirrors `origin/main`, and publish it with `omo git publish . -b <branch>`,
+then `git push`. Do not commit in the git clone or run `omo land` on this
+repository. The commands, and what to do about conflicts and review commits, are
+in `docs/daily-use.md`. If `omo` fails, file an issue and fall back to git.
 
 ## Conventions
 

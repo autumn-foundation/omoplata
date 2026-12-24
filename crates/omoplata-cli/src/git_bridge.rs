@@ -145,7 +145,7 @@ impl BridgeState {
         Ok(())
     }
 
-    fn commit_oid(&self) -> anyhow::Result<Option<GitOid>> {
+    pub(crate) fn commit_oid(&self) -> anyhow::Result<Option<GitOid>> {
         self.commit
             .as_deref()
             .map(GitOid::from_hex)
@@ -238,7 +238,8 @@ pub(crate) struct ImportRecord {
 /// Seed the working model from an import (issue #32). See the module docs.
 ///
 /// `trunk_ref` names the git ref whose tip becomes omo `trunk`: `HEAD`
-/// (default), a full ref name, or a branch name.
+/// (default), a full ref name, a branch name, or a remote's branch
+/// (`origin/main`).
 pub(crate) fn record_import(
     repo: &Repository,
     import: &GitImport,
@@ -598,7 +599,9 @@ fn pick_trunk(import: &GitImport, wanted: &str) -> Option<(String, GitOid)> {
             .find(|(n, _)| n == name)
             .and_then(|(n, oid)| Some((n.clone(), import.peel_to_commit(*oid)?)))
     };
-    let mut candidates = vec![wanted.to_owned(), format!("refs/heads/{wanted}")];
+    let mut candidates = ["", "refs/heads/", "refs/remotes/"]
+        .map(|prefix| format!("{prefix}{wanted}"))
+        .to_vec();
     if wanted == "HEAD" {
         candidates.extend(["refs/heads/main".to_owned(), "refs/heads/master".to_owned()]);
     }
@@ -915,7 +918,9 @@ pub(crate) fn submission_of_note(note: &str) -> Option<String> {
 
 /// Submission titles from `.omoplata/submissions/*.json`: by submission id,
 /// and by change id (for landings recorded before notes named the submission).
-fn submission_titles(repo: &Repository) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+pub(crate) fn submission_titles(
+    repo: &Repository,
+) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
     let mut by_sub = BTreeMap::new();
     let mut by_change = BTreeMap::new();
     let Ok(entries) = std::fs::read_dir(repo.control_dir().join("submissions")) else {

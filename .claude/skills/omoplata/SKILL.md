@@ -79,6 +79,8 @@ omo log; omo show parser          # the stack and landings; one change's edits
 omo submit s1 -t "Parser" ws/w1 parser && omo land s1   # any subset, in any order
 ```
 
+- `omo update` brings the stack onto the latest trunk. Exit 3 means conflicts to
+  resolve in the files; `omo op undo` goes back.
 - `omo absorb` never guesses: read its `left in …` lines for edits it did not
   move. It only takes edits made since the last snapshot unless you pass `--all`.
 - One workspace edits a stack at a time. To build on another agent's stack, use
@@ -270,6 +272,22 @@ omo land sub-42 --queue release-1.2       # gated on approval, carried-conflict 
   trunk's pre-ADR-0022 `public/<change>`); workspace tips are `ws/<name>`.
   Inspect with `omo ref list` and the history with `omo op log` (a true
   bi-temporal log — `omo op undo` is a real inverse, not a reflog pointer).
+
+## When git's main is the authority (pull requests)
+
+If the project merges pull requests on GitHub, do not `omo land`. Let `trunk` mirror
+`main` and publish each change to its own branch:
+
+```sh
+git fetch --prune origin && omo git import . --trunk origin/main
+omo workspace add fix ../fix --from trunk        # edit there
+omo git publish . -b fix --workspace fix -m "Fix it" && git push origin fix
+```
+
+Exit 1 from `publish` means a conflict with main: `omo update`, resolve, publish
+again. "Content that omo does not hold" means someone pushed to the branch: `git
+fetch`, then `omo git pull . -b fix`. After the merge, start a new workspace. The
+omoplata repository itself is developed this way: `docs/daily-use.md`.
 
 ## When you're unsure
 

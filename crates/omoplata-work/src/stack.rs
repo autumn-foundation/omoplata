@@ -35,8 +35,10 @@ pub struct StackEntry {
     /// The change.
     pub change: ChangeId,
     /// The tree the change edits: the tip of the change below when that was
-    /// last in step. `None` for the bottom change, which edits the landing
-    /// queue's state as of when the stack was started (ADR-0023).
+    /// last in step. The bottom change has one only if the stack was brought
+    /// onto a newer state of its queue ([`rebase_onto`]). Otherwise it is `None`:
+    /// that change edits the landing queue's state as of when the stack was
+    /// started (ADR-0023).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<CommitId>,
     /// The change's current tree.
@@ -85,6 +87,11 @@ pub enum StackVerb {
         /// The change that now holds both edits.
         into: ChangeId,
     },
+    /// Replayed the whole stack onto a newer state of its queue.
+    Update {
+        /// The tree the bottom change edits now.
+        onto: CommitId,
+    },
 }
 
 impl std::fmt::Display for StackVerb {
@@ -96,6 +103,7 @@ impl std::fmt::Display for StackVerb {
             Self::Reorder { down, up } => write!(f, "reorder {down} below {up}"),
             Self::Split { change, rest } => write!(f, "split {change} into {change} and {rest}"),
             Self::Fold { change, into } => write!(f, "fold {change} into {into}"),
+            Self::Update { onto } => write!(f, "update onto {onto}"),
         }
     }
 }
@@ -178,7 +186,7 @@ pub fn in_step(entries: &[StackEntry]) -> bool {
 pub fn sync<E>(entries: &mut [StackEntry], mut merge: impl Merge<E>) -> Result<Option<Blocked>, E> {
     for i in 1..entries.len() {
         let onto = entries[i - 1].tip.clone();
-        // Only a bottom change has no base, so the floor is never read here.
+        // Every change above the bottom has a base, so the floor is not read.
         if entries[i].base.as_ref() == Some(&onto) {
             continue;
         }
@@ -189,6 +197,31 @@ pub fn sync<E>(entries: &mut [StackEntry], mut merge: impl Merge<E>) -> Result<O
         }
     }
     Ok(None)
+}
+
+/// Replay the whole stack onto `onto`, a newer version of `floor`, the tree the
+/// bottom change edits. The bottom change edits `onto` from then on.
+///
+/// Stops like [`sync`] at a change that cannot be replayed. If that is the
+/// bottom one, nothing moved.
+///
+/// # Errors
+///
+/// Whatever `merge` returns.
+pub fn rebase_onto<E>(
+    entries: &mut [StackEntry],
+    floor: &CommitId,
+    onto: &CommitId,
+    mut merge: impl Merge<E>,
+) -> Result<Option<Blocked>, E> {
+    let Some(bottom) = entries.first_mut() else {
+        return Ok(None);
+    };
+    match replay(&bottom.change, source_of(bottom, floor), onto, &mut merge)? {
+        Ok(entry) => *bottom = entry,
+        Err(blocked) => return Ok(Some(blocked)),
+    }
+    sync(entries, merge)
 }
 
 /// Put a new, empty change `change` right above entry `at`.
@@ -356,6 +389,21 @@ mod tests {
     }
 
     #[test]
+    fn rebasing_onto_a_newer_queue_moves_every_change() {
+        let mut s = stack(&["1000", "1100"]);
+        assert_eq!(rebase_onto(&mut s, &floor(), &id("0030"), merge), Ok(None));
+        assert_eq!(tips(&s), ["1030", "1130"]);
+        assert_eq!(s[0].base, Some(id("0030")));
+        // A binary file that changed on both sides blocks, and nothing moved.
+        let original = stack(&["0001", "1001"]);
+        let mut s = original.clone();
+        let blocked = rebase_onto(&mut s, &floor(), &id("0002"), merge).unwrap();
+        assert_eq!(blocked.unwrap().change, ChangeId::new("a"));
+        assert_eq!(s, original);
+        assert_eq!(rebase_onto(&mut [], &floor(), &floor(), merge), Ok(None));
+    }
+
+    #[test]
     fn a_conflict_is_carried_and_goes_away_with_its_cause() {
         let original = stack(&["1000", "2000", "2100"]);
         let mut s = original.clone();
@@ -457,6 +505,27 @@ mod tests {
             let halves = split(&s, at, id(&part), ChangeId::new("new"));
             let whole = fold(&halves, at + 1);
             prop_assert_eq!(tips(&whole), tips(&s));
+        }
+
+        /// J6 for the queue below the stack: going through other states of the
+        /// queue on the way to `last` makes no difference.
+        #[test]
+        fn rebase_onto_does_not_depend_on_the_route(
+            s in stacks(),
+            detour in proptest::collection::vec("[0-3]{3}0", 0..4),
+            last in "[0-3]{3}0",
+        ) {
+            let mut direct = s.clone();
+            rebase_onto(&mut direct, &floor(), &id(&last), merge).unwrap();
+            prop_assert!(in_step(&direct));
+            prop_assert_eq!(direct[0].base.clone(), Some(id(&last)));
+            let mut routed = s;
+            let mut below = floor();
+            for onto in detour.iter().chain([&last]) {
+                rebase_onto(&mut routed, &below, &id(onto), merge).unwrap();
+                below = id(onto);
+            }
+            prop_assert_eq!(routed, direct);
         }
 
         /// J6: where a change ends up depends on what is below it now, not on

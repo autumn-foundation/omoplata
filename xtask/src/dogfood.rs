@@ -3,7 +3,9 @@
 //! The run imports this checkout's `HEAD`, lets two agents edit it at the same
 //! time, lands both, bridges the result to git, pushes it, takes a commit back
 //! from git and lands once more. A second landing queue, which refuses conflict
-//! values, takes the same work as backports.
+//! values, takes the same work as backports. Then a change goes out the way this
+//! repository is developed (ADR-0037): on a pull request branch that gets a
+//! commit from someone else and is squash merged.
 //!
 //! Git is the oracle. Every edit is also made in a plain directory, and
 //! `git add -A` over that directory says which tree `omo` must produce. One
@@ -24,8 +26,9 @@ const START: &str = "refs/heads/main";
 /// A line git writes around a conflict, and which our own tests and docs quote.
 const MARKER: &str = "^(<<<<<<<|>>>>>>>)";
 
-/// Build the debug `omo`, or take `omo`, and run the whole workflow with it.
-pub fn run(omo: Option<PathBuf>) -> Result<()> {
+/// Build the debug `omo`, or take `omo`, and run the whole workflow with it on
+/// the `HEAD` of `git`, by default this checkout.
+pub fn run(omo: Option<PathBuf>, git: Option<&Path>) -> Result<()> {
     ensure!(
         cfg!(unix),
         "dogfood needs a filesystem with executable bits and symlinks"
@@ -36,9 +39,20 @@ pub fn run(omo: Option<PathBuf>) -> Result<()> {
             .with_context(|| format!("no omo binary at {}", omo.display()))?,
         None => ws::build_debug_omo()?,
     };
+    let source = match git {
+        Some(git) => git
+            .canonicalize()
+            .with_context(|| format!("no git repository at {}", git.display()))?,
+        None => ws::root(),
+    };
+    ensure!(
+        source.join(".git").exists() || source.join("HEAD").exists(),
+        "{} is not a git repository; name one with `--git`",
+        source.display()
+    );
     let dir = fs::temp_dir()?;
-    workflow(&Run::new(dir.path(), omo, &ws::root())?)?;
-    println!("✓ dogfood: import, edit, land, backport, bridge and push all match git");
+    workflow(&Run::new(dir.path(), omo, &source)?)?;
+    println!("✓ dogfood: import, edit, land, backport, bridge, push and pull request branches all match git");
     Ok(())
 }
 
@@ -93,7 +107,62 @@ fn workflow(run: &Run) -> Result<()> {
     run.land("alice", "trunk")?;
     run.omo(&["resolve", "list"])?;
     run.expect_landed("trunk", &expected)?;
-    run.publish()
+    run.publish()?;
+    pull_requests(run, &expected)
+}
+
+/// Two changes go to pull request branches. The first gets a commit from
+/// someone else and is squash merged; the second is brought up to date after.
+fn pull_requests(run: &Run, expected: &Path) -> Result<()> {
+    println!("== a change goes to a pull request branch ==");
+    let carol = run.checkout("carol", "trunk")?;
+    let dave = run.checkout("dave", "trunk")?;
+    let git = run.path("git");
+    let publish = |name: &str| {
+        let args = ["-b", name, "--workspace", name, "-m", name];
+        run.omo(&[&["git", "publish", &git], &args[..]].concat())
+    };
+    for dir in [&carol, expected] {
+        fs::append(dir.join("README.md"), "From Carol.\n")?;
+        fs::remove(dir.join("dogfood.bin"))?;
+        set_executable(&dir.join("dogfood.sh"), true)?;
+    }
+    publish("carol")?;
+    run.git
+        .expect_same("the branch", "refs/heads/carol", expected)?;
+
+    println!("== someone else commits to it, and it is squash merged ==");
+    fs::write_string(expected.join("review.txt"), "From a reviewer.\n")?;
+    let commit = run.git.commit(expected, "refs/heads/carol")?;
+    run.git.run(&["update-ref", "refs/heads/carol", &commit])?;
+    run.omo(&["git", "pull", &git, "-b", "carol", "--workspace", "carol"])?;
+    run.git
+        .expect_same("the workspace after a pull", &commit, &carol)?;
+    let squashed = run.git.commit(expected, "refs/heads/omo/trunk")?;
+    run.git.run(&["update-ref", START, &squashed])?;
+    run.git.run(&["update-ref", "-d", "refs/heads/carol"])?;
+    run.omo(&["git", "import", &git, "--trunk", START])?;
+
+    println!("== the next change moves onto the new main ==");
+    for dir in [&dave, expected] {
+        let path = dir.join("Cargo.toml");
+        let text = fs::read_string(&path)?;
+        fs::write_string(&path, format!("# From Dave.\n{text}"))?;
+    }
+    run.omo(&["update", "--workspace", "dave"])?;
+    let tree = run.git.tree_of(expected)?;
+    run.git.expect_same("the updated workspace", &tree, &dave)?;
+    publish("dave")?;
+    run.git
+        .expect_same("the next branch", "refs/heads/dave", expected)?;
+    let range = format!("{START}..refs/heads/dave");
+    let commits = run.git.lines(&["rev-list", &range])?;
+    ensure!(
+        commits.len() == 1,
+        "the next pull request has {} commits, not only its own",
+        commits.len()
+    );
+    run.git.run(&["fsck", "--strict", "--no-dangling"])
 }
 
 /// Files of the repository that the edits need, found so that the run does not

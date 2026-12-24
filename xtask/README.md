@@ -14,7 +14,7 @@ runs the same on Linux, macOS and Windows runners. See ADR-0028.
 | `cargo xtask test` | `cargo test --all` | part of `ci` |
 | `cargo xtask coverage [--fail-under N] [--lcov PATH]` | line coverage via cargo-llvm-cov (xtask itself excluded) | `ci.yml` / `coverage` |
 | `cargo xtask validate` | P9: a passing `--validate` accepts, a failing one demotes | `ci.yml` / `dynamic-validation` |
-| `cargo xtask dogfood [--omo PATH]` | import, edit, land, backport, bridge and push this repository's `HEAD` with `omo`, comparing each result with git | `ci.yml` / `dogfood` |
+| `cargo xtask dogfood [--omo PATH] [--git DIR]` | import, edit, land, backport, bridge, push and publish this repository's `HEAD` with `omo`, comparing each result with git | `ci.yml` / `dogfood` |
 | `cargo xtask mergiraf [--install]` | Mergiraf certificate tests against pinned Mergiraf 0.18.0 | `ci.yml` / `mergiraf` |
 | `cargo xtask verus all\|setup\|verify` | build Verus and check every `verus/omoplata_*_model.rs` | `ci.yml` / `verus-verification` |
 | `cargo xtask dist --target T [--install-deps]` | release build, smoke test, `dist/omo-T.{tar.gz,zip}` | `edge.yml` / `build` |

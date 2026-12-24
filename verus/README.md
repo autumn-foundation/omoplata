@@ -483,3 +483,20 @@ time.
 The merge driver is opaque. The shipping code (`stack.rs`, `change_graph.rs` and `oplog.rs` in
 `crates/omoplata-work/src/`, `crates/omoplata-cli/src/stack.rs`) is guarded by property tests of J1-J6
 and J8, and by `crates/omoplata-cli/tests/stacks.rs`.
+
+`omoplata_publish_model.rs` — verified as **`15 verified, 0 errors`**, with no `assume` / `admit` /
+`external_body`. It models publishing changes to pull request branches that others commit to as well
+(ADR-0037).
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **O1** a publish builds on a branch only if omo holds its content or main has it | `o1_*` | fully proven |
+| **O2** a branch only moves forward, over every history | `o2_*` | fully proven |
+| **O3** a publish replaces only content omo had taken in, over every history with pulls, undos and other people's commits | `o3_*` | fully proven |
+| **O4** a refused publish changes nothing, and a pull ends the refusal | `o4_*` | fully proven |
+| **O5** the published content is main with the changes' edits and nothing else | `o5_*` | fully proven |
+| **O6** after an update, the workspace is what gets published | `o6_*` | fully proven |
+
+The merge driver is opaque, and so is the set of changes a branch was published from. The shipping code
+(`crates/omoplata-cli/src/publish.rs`, `rebase_onto` in `crates/omoplata-work/src/stack.rs`) is guarded
+by a property test, by `crates/omoplata-cli/tests/publish.rs` and by `cargo xtask dogfood`.
