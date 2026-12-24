@@ -522,6 +522,22 @@ fn reorder_of_dependent_edits_carries_a_conflict() {
     assert_eq!(fix.diff("top"), ["-lower", "+upper"]);
 }
 
+/// The exit code reports a new conflict even if another change in the stack
+/// carries as many already.
+#[test]
+fn reorder_reports_each_new_conflict() {
+    let fix = Fixture::new();
+    fix.edit("notes.txt", "a\n", "a1\n");
+    fix.w(&["new", "b"]);
+    fix.edit("notes.txt", "a1\n", "a2\n");
+    fix.w(&["new", "c"]);
+    fix.edit("notes.txt", "e\n", "e1\n");
+    fix.w(&["new", "d"]);
+    fix.edit("notes.txt", "e1\n", "e2\n");
+    fix.run(&["reorder", "2", "--workspace", "w"]).code(3);
+    fix.run(&["reorder", "0", "--workspace", "w"]).code(3);
+}
+
 #[test]
 fn verbs_refuse_what_they_cannot_do() {
     let fix = Fixture::stacked();

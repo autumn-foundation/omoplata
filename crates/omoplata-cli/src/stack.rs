@@ -333,13 +333,13 @@ pub(crate) fn finish(
     let target = position(&after, &to).map(|i| after[i].tip.clone());
     let target = target.with_context(|| format!("change {to} is not in the stack"))?;
     report_replayed(tx.repo, &entries, &after)?;
-    let count = |entries: &[StackEntry]| -> anyhow::Result<usize> {
-        entries
-            .iter()
-            .map(|e| conflicts_in(tx.repo, &e.tip))
-            .try_fold(0, |max, n| Ok(max.max(n?)))
-    };
-    let conflicts = count(&after)? > count(&entries)?;
+    let mut conflicts = false;
+    for old in &entries {
+        if let Some(new) = after.iter().find(|e| e.change == old.change) {
+            conflicts |= new.tip != old.tip
+                && conflicts_in(tx.repo, &new.tip)? > conflicts_in(tx.repo, &old.tip)?;
+        }
+    }
     tx.check_out(&ws.working_dir, &target, &entries[at].tip);
     push_step(tx, &ws, verb, to.clone(), entries, after);
     tx.reg.set_change(&ws.name, to)?;
