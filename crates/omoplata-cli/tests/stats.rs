@@ -331,6 +331,22 @@ fn damaged_state_of_omo_itself_is_corruption() {
 }
 
 #[test]
+fn damage_is_recorded_in_the_repository_the_command_named() {
+    for named in [&["status"][..], &["verify", "--repo"]] {
+        let (here, there) = (repo(), repo());
+        std::fs::write(there.path().join(".omoplata/oplog.jsonl"), "{\"cut").unwrap();
+        let path = there.path().to_str().unwrap();
+        omo(here.path(), &[named, &[path]].concat()).failure();
+        assert_eq!(stats(there.path(), &[])["corruption"], "stop", "{named:?}");
+        assert_eq!(
+            stats(here.path(), &[])["corruption"],
+            "no_data",
+            "{named:?}"
+        );
+    }
+}
+
+#[test]
 fn a_git_repository_omo_cannot_read_is_an_interop_failure_not_corruption() {
     let dir = repo();
     let root = dir.path();

@@ -1298,9 +1298,12 @@ pub fn main() -> ! {
     std::process::exit(code);
 }
 
-/// The `--repo` given to whichever subcommand `matches` ends in.
+/// The repository given to whichever subcommand `matches` ends in: its `--repo`,
+/// or the positional path that `omo status` takes instead. A `path` of any other
+/// command names something else, such as a file.
 fn repo_arg(matches: &clap::ArgMatches) -> Option<PathBuf> {
     match matches.subcommand() {
+        Some(("status", sub)) => sub.try_get_one("path").ok().flatten().cloned(),
         Some((_, sub)) => repo_arg(sub),
         None => matches.try_get_one("repo").ok().flatten().cloned(),
     }
