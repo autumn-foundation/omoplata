@@ -463,3 +463,26 @@ fn a_pull_that_conflicts_only_in_a_change_above_says_so() {
     assert_eq!(fix.read("w/notes.txt"), "A\nb\ntheirs\nd\ne\n");
     fix.publish(&["ws/w", "-b", "pr"]).success();
 }
+
+#[test]
+fn expired_history_does_not_forget_what_omo_holds() {
+    let fix = Fixture::new();
+    fix.edit("w/lib.rs", "n = 1", "n = 10");
+    fix.publish_ok("w");
+    // A newer main lets the publish be folded into the checkpoint.
+    fix.push_to("main", "notes.txt", "a\n", "A\n");
+    fix.sync();
+    fix.ok(&["op", "expire", "--keep", "0"]);
+    fix.edit("w/lib.rs", "n = 10", "n = 11");
+    fix.publish_ok("w");
+    assert!(fix.show("pr:lib.rs").contains("n = 11"));
+
+    // It does remember that a workspace was made anew.
+    fix.push_to("main", "notes.txt", "e\n", "E\n");
+    fix.sync();
+    fix.ok(&["workspace", "remove", "w"]);
+    std::fs::remove_dir_all(fix.path("w")).unwrap();
+    fix.workspace("w");
+    fix.ok(&["op", "expire", "--keep", "0"]);
+    fix.publish(&["-b", "pr"]).code(2);
+}

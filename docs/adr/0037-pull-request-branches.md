@@ -52,7 +52,8 @@ from landing.
 6. **What omo holds of a branch is a ref,** `git/published/<branch>`, set in the
    same undo step as the edits it speaks for. Undoing a pull also undoes the claim,
    and the next publish asks for the pull again. The claim is void if the workspace
-   was made anew since.
+   was made anew since. A checkpoint (ADR-0029) keeps when the claim was made, so
+   expiring history does not void it.
 
 ```mermaid
 flowchart LR

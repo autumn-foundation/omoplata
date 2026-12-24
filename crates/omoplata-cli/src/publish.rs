@@ -29,7 +29,7 @@ use omoplata_git::{
 };
 use omoplata_identity::{ChangeId, CommitId};
 use omoplata_store::{ObjectId, Repository};
-use omoplata_work::{flatten_values, OpKind, OpLog, SavedGraph, StackVerb, WorkspaceRegistry};
+use omoplata_work::{flatten_values, OpLog, SavedGraph, StackVerb, WorkspaceRegistry};
 
 use crate::changes::parse_id;
 use crate::git_bridge::{signature, submission_titles, BridgeState};
@@ -91,7 +91,7 @@ impl Branch {
 
     /// The omo ref that says which content of this branch omo holds.
     fn held_ref(&self) -> String {
-        format!("git/published/{}", self.name)
+        format!("{}{}", omoplata_work::PUBLISHED_PREFIX, self.name)
     }
 }
 
@@ -224,14 +224,7 @@ fn tree_of(import: &GitImport, commit: GitOid) -> anyhow::Result<ObjectId> {
 fn held_content(log: &OpLog, branch: &Branch, from: &[ChangeId]) -> Option<CommitId> {
     let name = branch.held_ref();
     let tree = log.refs_now().get(&name)?.clone();
-    let active = log.active(u64::MAX);
-    let ops = log.operations().iter().zip(active).rev();
-    let since = ops
-        .filter(|(op, active)| {
-            *active && matches!(&op.kind, OpKind::SetRef { name: n, .. } if *n == name)
-        })
-        .map(|(op, _)| op.seq)
-        .next()?;
+    let since = log.set_at(&name)?;
     let started_over = |c: &ChangeId| {
         let start = log.start_of(c.as_str());
         start.is_none_or(|(seq, _)| seq > since)
