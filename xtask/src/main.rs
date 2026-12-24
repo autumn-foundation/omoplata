@@ -9,6 +9,7 @@
 
 mod check;
 mod dist;
+mod dogfood;
 mod edge;
 mod mergiraf;
 mod validate;
@@ -61,6 +62,13 @@ enum Task {
     },
     /// P9 dynamic validation: both sides of `omo merge-file --validate`.
     Validate,
+    /// Import, edit, land and bridge this repository's `HEAD` with `omo`, and
+    /// compare every result with git.
+    Dogfood {
+        /// Test this `omo` binary instead of building one.
+        #[arg(long)]
+        omo: Option<PathBuf>,
+    },
     /// Run the Mergiraf-guarded tests with the pinned Mergiraf on PATH.
     Mergiraf {
         /// Install the pinned Mergiraf with `cargo install` when it is missing
@@ -109,6 +117,7 @@ fn run(task: Task) -> Result<()> {
         Task::Test => check::test(),
         Task::Coverage { fail_under, lcov } => check::coverage(fail_under, lcov.as_deref()),
         Task::Validate => validate::run(),
+        Task::Dogfood { omo } => dogfood::run(omo),
         Task::Mergiraf { install } => mergiraf::run(install),
         Task::Verus { step } => verus::run(step),
         Task::Dist {
@@ -137,6 +146,8 @@ mod tests {
             "cargo-xtask ci",
             "cargo-xtask coverage --fail-under 80",
             "cargo-xtask validate",
+            "cargo-xtask dogfood",
+            "cargo-xtask dogfood --omo target/release/omo",
             "cargo-xtask mergiraf --install",
             "cargo-xtask verus all",
             "cargo-xtask dist --target x86_64-pc-windows-msvc",

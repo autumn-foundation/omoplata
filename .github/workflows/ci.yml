@@ -50,6 +50,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo xtask validate
 
+  # The daily workflow on this repository itself: import it, edit it as two
+  # agents, land, backport, bridge to git and push. Git says what each result
+  # must be, so ignored files, file modes, symlinks, deletions and false
+  # conflicts from quoted marker text (ADR-0030 to ADR-0034) are all covered.
+  dogfood:
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo xtask dogfood
+
   # ADR-0013 — Mergiraf merge certificates. The guarded tests in
   # omoplata-drivers and omoplata-cli skip when `mergiraf` is not on PATH, so
   # the `build` job never exercises the real binary. This job installs the

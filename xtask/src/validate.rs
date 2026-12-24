@@ -46,11 +46,7 @@ impl Fixture {
 
 /// Build the debug `omo` and check both P9 paths.
 pub fn run() -> Result<()> {
-    sh::cargo()
-        .args(["build", "-p", "omoplata-cli", "--bin", "omo"])
-        .echo()
-        .run()?;
-    let omo = ws::target_dir().join("debug").join(ws::host_omo_exe());
+    let omo = ws::build_debug_omo()?;
     check_validation_paths(&omo)?;
     println!("✓ dynamic-validation: both P9 paths verified");
     Ok(())
