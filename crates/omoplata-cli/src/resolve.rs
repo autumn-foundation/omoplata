@@ -592,12 +592,15 @@ fn choice_label(resolution: &Resolution) -> &'static str {
 }
 
 /// Read `reconciled/<queue>` back from the object store and check that
-/// `value` is gone from `path`. Returns the head that was checked.
+/// `value`, one of the values `before`, is gone from `path`. Other values can
+/// have the same sides, so there must be fewer such values than before.
+/// Returns the head that was checked.
 fn verify_cleared(
     repo: &Repository,
     queue: &str,
     path: &str,
     value: &ConflictValue,
+    before: &[ConflictValue],
 ) -> anyhow::Result<ObjectId> {
     let head_ref = format!("reconciled/{queue}");
     let log = OpLog::load(oplog_path(repo))?;
@@ -609,8 +612,14 @@ fn verify_cleared(
         .map(|file| term_values(path, file))
         .unwrap_or_default();
     let key = value_key(&value.left, &value.right);
+    let alike = |values: &[ConflictValue]| {
+        values
+            .iter()
+            .filter(|v| value_key(&v.left, &v.right) == key)
+            .count()
+    };
     anyhow::ensure!(
-        !still.iter().any(|v| value_key(&v.left, &v.right) == key),
+        alike(&still) < alike(before),
         "{head_ref} ({new_head}) still carries the value"
     );
     Ok(new_head)
@@ -711,7 +720,7 @@ fn cmd_apply(repo: Option<PathBuf>, args: &ApplyArgs) -> anyhow::Result<i32> {
     let land = land_core(&repo, std::slice::from_ref(&sub_id), queue)?;
 
     // 5. Verify against the new head as stored.
-    let new_head = verify_cleared(&repo, queue, path, value)
+    let new_head = verify_cleared(&repo, queue, path, value, &found.values)
         .with_context(|| format!("verifying the resolution of {at}"))?;
     out.landed = true;
     out.verified = true;

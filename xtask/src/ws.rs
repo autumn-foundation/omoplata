@@ -59,6 +59,25 @@ pub fn build_debug_omo() -> Result<PathBuf> {
     Ok(target_dir().join("debug").join(host_omo_exe()))
 }
 
+/// Build `omo` with the `checked` profile: optimized, with assertions and
+/// overflow checks. Returns the path of the binary.
+pub fn build_checked_omo() -> Result<PathBuf> {
+    sh::cargo()
+        .args(["build", "-p", "omoplata-cli", "--bin", "omo"])
+        .args(["--profile", "checked"])
+        .echo()
+        .run()?;
+    Ok(target_dir().join("checked").join(host_omo_exe()))
+}
+
+/// The `omo` binary a task was given, as an absolute path, or a new build.
+pub fn omo_or_build(omo: Option<&Path>, build: fn() -> Result<PathBuf>) -> Result<PathBuf> {
+    omo.map_or_else(build, |omo| {
+        omo.canonicalize()
+            .with_context(|| format!("no omo binary at {}", omo.display()))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

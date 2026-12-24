@@ -15,6 +15,9 @@ runs the same on Linux, macOS and Windows runners. See ADR-0028.
 | `cargo xtask coverage [--fail-under N] [--lcov PATH]` | line coverage via cargo-llvm-cov (xtask itself excluded) | `ci.yml` / `coverage` |
 | `cargo xtask validate` | P9: a passing `--validate` accepts, a failing one demotes | `ci.yml` / `dynamic-validation` |
 | `cargo xtask dogfood [--omo PATH]` | import, edit, land, backport, bridge and push this repository's `HEAD` with `omo`, comparing each result with git | `ci.yml` / `dogfood` |
+| `cargo xtask fuzz [--minutes M] [--seed S] [--replay FILE]` | random work by two agents on small repositories, every result compared with a model | `nightly.yml` / `fuzz` |
+| `cargo xtask round-trip [--repo URL [--at COMMIT]]` | real repositories from git to `omo` and back, compared with git | `nightly.yml` / `round-trip` |
+| `cargo xtask report-findings [--dry-run]` | file what the two tasks above found as GitHub issues, once each | `nightly.yml` / both |
 | `cargo xtask mergiraf [--install]` | Mergiraf certificate tests against pinned Mergiraf 0.18.0 | `ci.yml` / `mergiraf` |
 | `cargo xtask verus all\|setup\|verify` | build Verus and check every `verus/omoplata_*_model.rs` | `ci.yml` / `verus-verification` |
 | `cargo xtask dist --target T [--install-deps]` | release build, smoke test, `dist/omo-T.{tar.gz,zip}` | `edge.yml` / `build` |
@@ -31,6 +34,17 @@ Notes:
   executable bit, symlink or deletion, or reports a conflict where there is
   none, such as in our own tests and docs that quote conflict markers. It needs
   Linux or macOS. `--omo` tests a binary you already have.
+- `fuzz` and `round-trip` test a build with the `checked` profile: optimized,
+  with assertions and overflow checks. They write findings to
+  `target/findings`, one Markdown file each, with the command that replays it.
+- A `fuzz` finding is a short list of steps. Save it as a file and run
+  `cargo xtask fuzz --replay FILE` to see every `omo` command it runs. Cases with
+  `race` or `kill` depend on timing, so a replay tries them five times.
+- To add a step to the fuzzer, add a row to `SHAPES` in `src/fuzz/case.rs` and
+  say in `src/fuzz/world.rs` what it must do to the model. Check with the table
+  a run prints that it is not always skipped.
+- To check that the tools still catch a kind of damage, break `omo` on purpose
+  in a copy and pass that binary with `--omo`.
 - `coverage` needs `cargo install cargo-llvm-cov` and the `llvm-tools-preview`
   rustup component.
 - `edge publish` pushes a tag and edits a GitHub release; it is meant for CI
