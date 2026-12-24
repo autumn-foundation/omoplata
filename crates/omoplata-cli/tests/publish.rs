@@ -445,3 +445,21 @@ fn a_checked_out_or_diverged_branch_is_refused() {
         .code(2)
         .stderr(predicate::str::contains("diverged"));
 }
+
+#[test]
+fn a_pull_that_conflicts_only_in_a_change_above_says_so() {
+    let fix = Fixture::new();
+    fix.edit("w/notes.txt", "a\n", "A\n");
+    fix.publish_ok("w");
+    fix.ok(&["new", "upper"]);
+    fix.edit("w/notes.txt", "c\n", "mine\n");
+    fix.ok(&["stack"]);
+    fix.ok(&["switch", "ws/w"]);
+    fix.push_to("pr", "notes.txt", "c\n", "theirs\n");
+    fix.pull("w").code(3).stderr(predicate::str::contains(
+        "upper, now carrying 1 conflict value(s)",
+    ));
+    // The lower change itself is clean, so its branch can go on.
+    assert_eq!(fix.read("w/notes.txt"), "A\nb\ntheirs\nd\ne\n");
+    fix.publish(&["ws/w", "-b", "pr"]).success();
+}

@@ -579,14 +579,10 @@ pub(crate) fn cmd_pull(
         let note = format!("git pull {} from {name}", tip.hex());
         tx.log
             .set_ref(branch.held_ref(), Some(theirs_id.clone()), Some(note));
-        let conflicts = match tx.log.refs_now().get(change.as_str()) {
-            Some(tip) if carried => conflicts_in(&repo, tip)?,
-            _ => 0,
-        };
-        Ok(Some((change, ws, conflicts)))
+        Ok(Some((change, ws, carried)))
     })?;
 
-    let Some((change, ws, conflicts)) = pulled else {
+    let Some((change, ws, carried)) = pulled else {
         println!("nothing to pull: omo holds {name} at {}", short(&tip.hex()));
         return Ok(exit::OK);
     };
@@ -594,12 +590,18 @@ pub(crate) fn cmd_pull(
         "pulled {name} at {} into {change} (workspace {ws})",
         short(&tip.hex())
     );
-    if conflicts > 0 {
-        eprintln!(
-            "{change} now carries {conflicts} conflict value(s); resolve them in workspace {ws}"
-        );
+    if carried {
+        // `finish` named the changes above that conflict now.
+        let log = OpLog::load(oplog_path(&repo))?;
+        if let Some(tip) = log.refs_now().get(change.as_str()) {
+            let count = conflicts_in(&repo, tip)?;
+            if count > 0 {
+                eprintln!("{change} now carries {count} conflict value(s)");
+            }
+        }
+        eprintln!("resolve the conflicts in workspace {ws}, or go back with `omo op undo`");
     }
-    Ok(exit_code(conflicts > 0))
+    Ok(exit_code(carried))
 }
 
 #[cfg(test)]
