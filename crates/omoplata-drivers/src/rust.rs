@@ -547,9 +547,15 @@ fn lines(text: &str) -> Vec<String> {
     text.split('\n').map(str::to_owned).collect()
 }
 
-/// Render a definition-level conflict with the same markers the line driver uses.
-fn render_conflict(left: &str, right: &str) -> String {
-    format!("{CONFLICT_START}\n{left}\n{CONFLICT_SEP}\n{right}\n{CONFLICT_END}")
+/// Render a definition-level conflict with the same markers the line driver
+/// uses. A side without the definition (`None`) has no lines, not a blank one.
+fn render_conflict(left: Option<&str>, right: Option<&str>) -> String {
+    let side = |text: Option<&str>| text.map_or_else(String::new, |t| format!("{t}\n"));
+    format!(
+        "{CONFLICT_START}\n{}{CONFLICT_SEP}\n{}{CONFLICT_END}",
+        side(left),
+        side(right)
+    )
 }
 
 /// The leading trivia every present unit shares, kept outside the conflict
@@ -601,8 +607,9 @@ fn unit_conflict(
             .unwrap_or_default()
     };
     let (b, l, r) = (rest(base), rest(left), rest(right));
+    let markers = render_conflict(left.map(|_| l.as_str()), right.map(|_| r.as_str()));
     Resolution::Conflict {
-        rendered: format!("{shared}{}", render_conflict(&l, &r)),
+        rendered: format!("{shared}{markers}"),
         conflicts: vec![Conflict {
             base: if base.is_some() {
                 lines(&b)
