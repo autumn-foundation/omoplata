@@ -512,6 +512,18 @@ sequence of events and the tally is a fold over it.
 Keys and ids are opaque. The shipping code (`crates/omoplata-work/src/stats.rs`) is guarded by unit and
 property tests of Z1-Z5, and by `crates/omoplata-cli/tests/stats.rs`.
 
+`omoplata_reach_model.rs` — verified as **`6 verified, 0 errors`**, with no `assume` / `admit` /
+`external_body`. It models the walk with which `omo verify --git` looks for lost git objects
+(ADR-0036, issue #77).
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **Z6** when the walk ends, an object is reported if and only if the repository lacks it and a ref needs it | `z6_*` | fully proven |
+
+That the walk ends is not modelled: each object is expanded once. The shipping code
+(`crates/omoplata-git/src/reach.rs`) is guarded by `crates/omoplata-git/tests/reach.rs`, which removes
+each object of a repository in turn.
+
 `omoplata_publish_model.rs` — verified as **`15 verified, 0 errors`**, with no `assume` / `admit` /
 `external_body`. It models publishing changes to pull request branches that others commit to as well
 (ADR-0037).

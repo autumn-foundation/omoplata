@@ -78,6 +78,7 @@ mod map;
 mod native;
 mod object;
 mod pack;
+mod reach;
 mod refs;
 mod shallow;
 mod wire;
@@ -105,6 +106,7 @@ pub use pack::{
     apply_delta, pack_paths, parse_idx, parse_pack_bytes, read_all_packs, read_pack,
     read_pack_detailed, write_pack, PackDecode,
 };
+pub use reach::{missing_objects, MissingObject};
 pub use refs::read_refs;
 pub use shallow::{read_shallow, write_shallow, SHALLOW_FILE};
 pub use wire::{

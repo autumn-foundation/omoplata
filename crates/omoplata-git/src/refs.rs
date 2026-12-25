@@ -137,6 +137,10 @@ fn read_loose_refs(
             read_loose_refs(root, &path, raw)?;
             continue;
         }
+        // Git writes a ref through `<name>.lock` and allows no ref to be named so.
+        if path.extension().is_some_and(|e| e == "lock") {
+            continue;
+        }
         let content = std::fs::read_to_string(&path).map_err(|source| GitError::Io {
             path: path.clone(),
             source,
