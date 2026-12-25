@@ -34,6 +34,9 @@ pub(crate) struct Base {
     pub(crate) held: Option<ObjectId>,
     /// Where the base comes from, for the status header.
     pub(crate) label: String,
+    /// Whether the real base expired from the op log, so that `tree` is only the
+    /// change's last snapshot.
+    pub(crate) expired: bool,
 }
 
 impl<'a> Bases<'a> {
@@ -70,6 +73,7 @@ impl<'a> Bases<'a> {
                 held: Some(tree.clone()),
                 tree: Some(tree),
                 label,
+                expired: false,
             });
         }
         let is_registered = |q: &str| self.queues.get(q).is_some();
@@ -84,6 +88,7 @@ impl<'a> Bases<'a> {
                 tree: Some(landed),
                 held,
                 label: format!("this change's last landing on {queue}"),
+                expired: false,
             });
         }
         self.authored(change)
@@ -116,10 +121,16 @@ impl<'a> Bases<'a> {
                     label: "this change's last snapshot (its starting point expired from the op \
                             log)"
                         .to_owned(),
+                    expired: true,
                 });
             }
         };
-        Ok(Base { tree, held, label })
+        Ok(Base {
+            tree,
+            held,
+            label,
+            expired: false,
+        })
     }
 
     /// The queue's merged content now.
@@ -143,7 +154,7 @@ impl<'a> Bases<'a> {
         Ok(Some(omoplata_work::build_tree(self.repo, &files)?))
     }
 
-    fn changes(&self, ws: &Workspace, base: &Base) -> anyhow::Result<WorkspaceChanges> {
+    pub(crate) fn changes(&self, ws: &Workspace, base: &Base) -> anyhow::Result<WorkspaceChanges> {
         let refs = self.log.refs_now();
         workspace_changes(
             self.repo,

@@ -176,7 +176,7 @@ directory); `init`/`status` take a positional path.
 
 | Command | Description | Example |
 |---------|-------------|---------|
-| `omo dup [file.rs]... [--threshold T]` | Flag likely duplicate definitions across active workspaces or specified files (convergent work before textual collision). | `omo dup` |
+| `omo dup [file.rs]... [--threshold T]` | Flag work that two workspaces are both doing, before it collides: compares the definitions each one newly wrote (ADR-0038). Given files, compares everything in them. | `omo dup` |
 | `omo stats [--since DATE] [--also PATH]... [--json]` | Measure the daily-use trial: conflicts resolved per merge tier, duplicate flags that are correct, corruption and interop failures, each against its target (ADR-0036). | `omo stats --since 2026-12-26` |
 | `omo stats flags [--all] [--limit N]`, `omo stats judge <id> correct\|wrong` | List duplicate flags in sampled order, and say whether one was right. | `omo stats judge 3f2a91bc correct` |
 | `omo stats incident <what> [--interop]`, `omo stats dismiss <id> --reason WHY` | Report damage omo did not notice, or stop counting an incident that was not its doing. | `omo stats incident "edit lost after landing s4"` |
