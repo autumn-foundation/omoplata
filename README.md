@@ -81,7 +81,7 @@ directory); `init`/`status` take a positional path.
 | `omo hash [--repo DIR] <path>` | Store a file as a blob and print its `sha256:` id (`-` reads stdin). | `omo hash README.md` |
 | `omo cat [--repo DIR] <id>` | Print a stored object: blob bytes, or a tree listing. | `omo cat sha256:…` |
 | `omo repack [--loose] [--repo DIR]` | Fold loose objects and packs into one compressed pack and print its stored and uncompressed sizes (ADR-0024, ADR-0027; also migrates a repository from before packs or before compression). `--loose` writes every packed object back as a loose file, for an older `omo`. | `omo repack` |
-| `omo verify [--git DIR] [--repo DIR]` | Look for damage: read and hash every object the repository names, and with `--git` check that the git repository round-trips and that each bridged commit holds exactly what landed. Exit 1 if not (ADR-0036). | `omo verify --git .` |
+| `omo verify [--git DIR] [--repo DIR]` | Look for damage: read and hash every object the repository names, and with `--git` check that the git repository round-trips, that it lost no object a ref needs, and that each bridged commit holds exactly what landed. Exit 1 if not (ADR-0036). | `omo verify --git .` |
 | `omo gc [--grace 1h] [--dry-run] [--repo DIR]` | Remove objects that no file under `.omoplata/` names, directly or through a tree, and that are older than the grace period; pack the survivors (ADR-0029). Run `omo op expire` first to let old snapshots go. | `omo gc --dry-run` |
 
 ### Workspaces and Changes (§5.9)

@@ -1044,8 +1044,8 @@ named.
 
 `omo verify` reads every object the repository names and checks its hash. With
 `--git` it also checks the git repository you bridge to: every object must
-round-trip, and each queue's last bridged commit must hold exactly the files that
-landed.
+round-trip, nothing that a ref needs may be missing, and each queue's last bridged
+commit must hold exactly the files that landed.
 
 ```console
 $ omo verify --git .

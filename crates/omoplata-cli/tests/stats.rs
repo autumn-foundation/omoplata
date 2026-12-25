@@ -307,6 +307,73 @@ fn verify_counts_an_unreadable_git_object_as_corruption() {
     assert_eq!(stats(root, &[])["corruption"], "stop");
 }
 
+/// The object a revision of the git repository `dir` names.
+fn rev_parse(dir: &Path, rev: &str) -> String {
+    let done = Process::new("git")
+        .current_dir(dir)
+        .args(["rev-parse", rev])
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{rev}: {done:?}");
+    String::from_utf8(done.stdout).unwrap().trim().to_owned()
+}
+
+/// An omo repository and the git repository its landed trunk was bridged to.
+fn bridged() -> (TempDir, PathBuf) {
+    let dir = repo();
+    let root = dir.path();
+    let git_dir = git_repo(root);
+    omo(root, &["git", "import", "git"]).success();
+    submit(root, "a", &[("b.txt", "two\n")]);
+    omo(root, &["land", "a"]).success();
+    omo(root, &["git", "bridge", "git"]).success();
+    omo(root, &["verify", "--git", "git"]).success();
+    (dir, git_dir)
+}
+
+#[test]
+fn verify_fails_when_the_bridged_commit_is_lost() {
+    for rev in ["omo/trunk", "omo/trunk:b.txt", "main"] {
+        let (dir, git_dir) = bridged();
+        let root = dir.path();
+        let hex = rev_parse(&git_dir, rev);
+        let object = git_dir.join(".git/objects").join(&hex[..2]).join(&hex[2..]);
+        std::fs::remove_file(object).unwrap();
+        for _ in 0..2 {
+            let text = stdout(omo(root, &["verify", "--git", "git"]).code(1));
+            assert!(
+                text.contains(&hex) && text.contains("FAIL"),
+                "{rev}: {text}"
+            );
+        }
+        let s = stats(root, &[]);
+        assert_eq!(s["corruption"], "stop", "{rev}: {s}");
+        assert_eq!(s["incidents"].as_array().unwrap().len(), 1, "{rev}: {s}");
+    }
+}
+
+#[test]
+fn verify_passes_on_a_clone_that_never_got_the_bridged_branch() {
+    let (dir, _) = bridged();
+    let root = dir.path();
+    git(
+        root,
+        &[
+            "clone",
+            "-q",
+            "--no-local",
+            "--single-branch",
+            "-b",
+            "main",
+            "git",
+            "other",
+        ],
+    );
+    let text = stdout(omo(root, &["verify", "--git", "other"]).success());
+    assert!(text.contains("not in this repository"), "{text}");
+    assert_eq!(stats(root, &[])["corruption"], "continue");
+}
+
 #[test]
 fn damaged_state_of_omo_itself_is_corruption() {
     for (file, args) in [
