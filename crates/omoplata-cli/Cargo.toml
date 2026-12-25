@@ -24,6 +24,7 @@ fastembed = ["omoplata-sem/fastembed"]
 [dependencies]
 clap = { workspace = true }
 anyhow = { workspace = true }
+thiserror = { workspace = true }
 omoplata-store = { workspace = true }
 omoplata-algebra = { workspace = true }
 omoplata-drivers = { workspace = true }

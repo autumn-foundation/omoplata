@@ -496,3 +496,18 @@ time.
 The merge driver is opaque. The shipping code (`stack.rs`, `change_graph.rs` and `oplog.rs` in
 `crates/omoplata-work/src/`, `crates/omoplata-cli/src/stack.rs`) is guarded by property tests of J1-J6
 and J8, and by `crates/omoplata-cli/tests/stacks.rs`.
+
+`omoplata_stats_model.rs` — verified as **`22 verified, 0 errors`**, with no `assume` / `admit` /
+`external_body`. It models how the trial journal is counted and judged (ADR-0036): the journal is a
+sequence of events and the tally is a fold over it.
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **Z1** every counted merge is in exactly one tier, and one git would have made never raises the judged share | `z1_*` | fully proven |
+| **Z2** recording a merge or flag again changes nothing | `z2_recording_again_changes_nothing` | fully proven |
+| **Z3** a flag's verdict is the last one given, and correct flags are among the judged ones | `z3_*` | fully proven |
+| **Z4** corruption found and not dismissed always means stop; without a check the answer is never "continue" | `z4_*` | fully proven |
+| **Z5** a share is never both good enough and bad enough, a better one never gets a worse verdict, and the arithmetic does not overflow | `z5_*`, `judge_exec` (exec) | fully proven |
+
+Keys and ids are opaque. The shipping code (`crates/omoplata-work/src/stats.rs`) is guarded by unit and
+property tests of Z1-Z5, and by `crates/omoplata-cli/tests/stats.rs`.

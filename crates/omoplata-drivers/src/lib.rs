@@ -78,7 +78,7 @@ pub use gate::{admitted_merge, Evidence, GatedMerge, Verdict};
 pub use line::LineDriver;
 pub use mergiraf::{mergiraf_available, parse_diff3_conflicts, supports_extension, MergirafDriver};
 pub use rust::RustStructuralDriver;
-pub use terms::{merge_terms, TermMerge};
+pub use terms::{line_conflicts, merge_terms, TermMerge};
 
 /// The three sides of a three-way merge plus the path being merged.
 ///

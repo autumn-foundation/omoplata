@@ -29,12 +29,14 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use omoplata_git::{
     check_branch_writable, commit_tree, is_ancestor, resolve_git_dir, update_branch,
-    write_git_commit, write_git_tree_from, GitImport, GitMap, GitObjectSource, GitOid, MapKind,
-    ParentTree, Signature, WriteStats,
+    write_git_commit, write_git_tree_from, GitError, GitImport, GitMap, GitObjectSource, GitOid,
+    MapKind, ParentTree, Signature, WriteStats,
 };
 use omoplata_identity::{CommitId, Submission};
 use omoplata_store::{ObjectId, Repository};
-use omoplata_work::{flatten_tree, flatten_values, OpKind, OpLog, QueueRegistry, TreeFiles};
+use omoplata_work::{
+    flatten_tree, flatten_values, OpKind, OpLog, QueueRegistry, TreeFiles, WorkError,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::tree_merge::{merge_trees, restore_kinds};
@@ -87,23 +89,8 @@ pub(crate) struct MergedGit {
 /// # Errors
 /// If a bridge state file cannot be read or parsed.
 pub(crate) fn expiry_floor(repo: &Repository) -> anyhow::Result<u64> {
-    let dir = repo.control_dir().join("git").join("bridge");
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(u64::MAX),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
-    };
     let mut floor = u64::MAX;
-    for entry in entries {
-        let path = entry
-            .with_context(|| format!("reading {}", dir.display()))?
-            .path();
-        if path.extension().is_none_or(|e| e != "json") {
-            continue;
-        }
-        let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-        let state: BridgeState = serde_json::from_slice(&bytes)
-            .with_context(|| format!("reading bridge state {}", path.display()))?;
+    for state in BridgeState::all(repo)? {
         if let Some(seq) = state.seq {
             floor = floor.min(seq.saturating_add(1));
         }
@@ -114,7 +101,70 @@ pub(crate) fn expiry_floor(repo: &Repository) -> anyhow::Result<u64> {
     Ok(floor)
 }
 
+/// Bridge state that parses but names a `what` that cannot be one.
+fn malformed(what: &str) -> WorkError {
+    WorkError::Decode(format!("bridge state names a malformed {what}"))
+}
+
+/// Load the id map. One that does not parse is damaged state of omo's own, not
+/// git work that omo cannot read.
+pub(crate) fn load_map(path: &Path) -> anyhow::Result<GitMap> {
+    GitMap::load(path).map_err(|e| match e {
+        GitError::Decode(_) | GitError::MalformedOid(_) => {
+            WorkError::Decode(format!("{}: {e}", path.display())).into()
+        }
+        e => e.into(),
+    })
+}
+
 impl BridgeState {
+    /// Every queue's saved state, in the order of their file names.
+    ///
+    /// # Errors
+    /// If a state file cannot be read or parsed.
+    pub(crate) fn all(repo: &Repository) -> anyhow::Result<Vec<Self>> {
+        let dir = repo.control_dir().join("git").join("bridge");
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+        };
+        let mut paths = Vec::new();
+        for entry in entries {
+            let path = entry
+                .with_context(|| format!("reading {}", dir.display()))?
+                .path();
+            if path.extension().is_some_and(|e| e == "json") {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        paths
+            .iter()
+            .map(|path| {
+                let bytes =
+                    std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+                Self::decode(path, &bytes)
+            })
+            .collect()
+    }
+
+    fn decode(path: &Path, bytes: &[u8]) -> anyhow::Result<Self> {
+        serde_json::from_slice(bytes)
+            .map_err(|e| WorkError::Decode(format!("bridge state {}: {e}", path.display())).into())
+    }
+
+    /// The git commit and the omo tree that were last found to be the same.
+    pub(crate) fn agreement(&self) -> anyhow::Result<Option<(GitOid, ObjectId)>> {
+        let tree = self
+            .tree
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .map_err(|_| malformed("omo tree"))?;
+        Ok(self.commit_oid()?.zip(tree))
+    }
+
     fn path(repo: &Repository, queue: &str) -> PathBuf {
         repo.control_dir()
             .join("git")
@@ -125,8 +175,7 @@ impl BridgeState {
     pub(crate) fn load(repo: &Repository, queue: &str) -> anyhow::Result<Self> {
         let path = Self::path(repo, queue);
         match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("reading bridge state {}", path.display())),
+            Ok(bytes) => Self::decode(&path, &bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self {
                 queue: queue.to_owned(),
                 ..Self::default()
@@ -150,7 +199,7 @@ impl BridgeState {
             .as_deref()
             .map(GitOid::from_hex)
             .transpose()
-            .context("bridge state names a malformed git commit")
+            .map_err(|_| malformed("git commit").into())
     }
 
     /// What omo trunk already holds of git: the agreement point plus every git
@@ -159,8 +208,7 @@ impl BridgeState {
         let mut heads: Vec<GitOid> = self.commit_oid()?.into_iter().collect();
         for merged in self.merges.values() {
             heads.push(
-                GitOid::from_hex(&merged.commit)
-                    .context("bridge state names a malformed merged git commit")?,
+                GitOid::from_hex(&merged.commit).map_err(|_| malformed("merged git commit"))?,
             );
         }
         Ok(heads)
@@ -246,7 +294,7 @@ pub(crate) fn record_import(
     merge: bool,
 ) -> anyhow::Result<ImportRecord> {
     let map_path = GitMap::path_in(repo);
-    let mut map = GitMap::load(&map_path)?;
+    let mut map = load_map(&map_path)?;
     map.record_import(import)?;
     map.save(&map_path)?;
 
@@ -571,14 +619,14 @@ fn with_restored_kinds(
         std::iter::once((state.commit.as_ref(), state.tree.as_ref())).chain(merged)
     {
         let Some(commit) = commit else { continue };
-        let commit = GitOid::from_hex(commit).context("bridge state names a malformed commit")?;
+        let commit = GitOid::from_hex(commit).map_err(|_| malformed("git commit"))?;
         let Some(faithful) = import.omo_id_of_commit(commit) else {
             continue;
         };
         let recorded = tree
             .map(|t| t.parse::<ObjectId>())
             .transpose()
-            .map_err(|_| anyhow::anyhow!("bridge state names a malformed omo tree"))?;
+            .map_err(|_| malformed("omo tree"))?;
         if recorded.as_ref() == Some(faithful) {
             continue;
         }
@@ -657,7 +705,7 @@ pub(crate) fn bridge(
         titles: submission_titles(repo),
         author,
         state: BridgeState::load(repo, queue)?,
-        map: GitMap::load(&map_path)?,
+        map: load_map(&map_path)?,
         src: GitObjectSource::new(&git_dir),
         stats: WriteStats::default(),
         commits: Vec::new(),
@@ -764,8 +812,8 @@ impl Run<'_> {
         let merge = self.state.merges.get(&seq).cloned();
         let merge_parent = match &merge {
             Some(m) => {
-                let oid = GitOid::from_hex(&m.commit)
-                    .context("bridge state names a malformed merged git commit")?;
+                let oid =
+                    GitOid::from_hex(&m.commit).map_err(|_| malformed("merged git commit"))?;
                 anyhow::ensure!(
                     self.src.contains(oid)?,
                     "git commit {} merged into {} at op #{seq} is not in this git repository; \
@@ -784,7 +832,7 @@ impl Run<'_> {
         let recorded = |tree: Option<&String>| -> anyhow::Result<Option<ObjectId>> {
             tree.map(|t| t.parse())
                 .transpose()
-                .map_err(|_| anyhow::anyhow!("bridge state names a malformed omo tree"))
+                .map_err(|_| malformed("omo tree").into())
         };
         let mut parent_trees = Vec::new();
         if let Some(git) = base {
@@ -800,8 +848,7 @@ impl Run<'_> {
         }
         let mode_base = match merge.as_ref().and_then(|m| m.base.as_deref()) {
             Some(hex) => {
-                let oid =
-                    GitOid::from_hex(hex).context("bridge state names a malformed merge base")?;
+                let oid = GitOid::from_hex(hex).map_err(|_| malformed("merge base"))?;
                 commit_tree(&mut self.src, oid)?
             }
             None => None,
