@@ -69,6 +69,14 @@ fn each_lost_object_is_found_and_no_other() {
 }
 
 #[test]
+fn a_ref_that_git_is_writing_is_not_read_from_its_lock_file() {
+    let (_dir, at) = source();
+    let git_dir = at.join(".git");
+    std::fs::write(git_dir.join("refs/heads/main.lock"), "").unwrap();
+    assert_eq!(missing(&git_dir), []);
+}
+
+#[test]
 fn objects_that_no_ref_needs_may_be_absent() {
     let (_dir, at) = source();
     let git_dir = at.join(".git");
