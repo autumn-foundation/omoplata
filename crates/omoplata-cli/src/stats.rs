@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 
 use clap::{Subcommand, ValueEnum};
 use omoplata_drivers::TermMerge;
-use omoplata_git::{verify_repo, GitError, GitObjectSource, GitOid, TreeComparison};
+use omoplata_git::{
+    missing_objects, verify_repo, GitError, GitObjectSource, GitOid, TreeComparison,
+};
 use omoplata_store::{ObjectId, Repository, StoreError};
 use omoplata_work::stats::{
     append, date_of, event_key, start_of_date, stats_path, tally, Event, Flag, FlagEvent, Incident,
@@ -321,7 +323,8 @@ fn is_unreadable(error: &anyhow::Error) -> bool {
     })
 }
 
-/// A bridged commit differs from what landed. Already recorded when raised.
+/// The git repository lost an object, or a bridged commit differs from what
+/// landed. Already recorded when raised.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 struct Differs(String);
@@ -329,6 +332,22 @@ struct Differs(String);
 fn verify_git(repo: &Repository, git: &Path) -> anyhow::Result<()> {
     let git_dir = omoplata_git::resolve_git_dir(git)?;
     let objects = verify_repo(&git_dir)?.total();
+    match missing_objects(&git_dir)?.as_deref() {
+        Some([]) => {}
+        Some(missing @ [first, ..]) => {
+            let what = format!(
+                "{} git object(s) missing, first {}, needed by {}",
+                missing.len(),
+                first.oid.hex(),
+                first.needed_by
+            );
+            record(repo, &[incident(what.clone(), true)]);
+            return Err(Differs(what).into());
+        }
+        None => println!(
+            "git:    a partial clone, or one that borrows objects: not checked for missing ones"
+        ),
+    }
     passed(repo, "git round trip", objects as u64);
     println!("git:    {objects} object(s) round-trip");
     let mut src = GitObjectSource::new(&git_dir);
@@ -336,6 +355,8 @@ fn verify_git(repo: &Repository, git: &Path) -> anyhow::Result<()> {
         let Some((commit, tree)) = state.agreement()? else {
             continue;
         };
+        // No ref needs it, or it would have been missed above: this is a clone
+        // that never got the branch.
         if !src.contains(commit)? {
             println!(
                 "git:    {} was last bridged as {}, which is not in this repository",

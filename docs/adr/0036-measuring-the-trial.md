@@ -71,6 +71,12 @@ it.
      comparison reads both trees in full and ignores the id map, so it does not
      trust what the bridge trusts;
    * an object missing from landed content or a workspace's change;
+   * a git object that a ref of the checked repository needs, directly or through
+     its history, and that is gone (issue #77). Parents left out of a shallow
+     clone and submodule commits are not needed. In a partial clone, or one that
+     borrows objects from another, a gap can be intended, so this check is
+     skipped with a note. A bridged commit that no ref needs is not damage: the
+     clone may never have had the branch;
    * whatever a person reports with `omo stats incident`. A merge that silently
      dropped an edit is only found this way.
 
@@ -91,7 +97,8 @@ it.
    journals of several clones; the keys keep a shared event from counting twice.
 
 The counting rules Z1-Z5 are machine-checked in
-`verus/omoplata_stats_model.rs`:
+`verus/omoplata_stats_model.rs`, and the search for lost git objects, Z6, in
+`verus/omoplata_reach_model.rs`:
 
 | Rule | |
 |---|---|
@@ -100,6 +107,7 @@ The counting rules Z1-Z5 are machine-checked in
 | Z3 | A flag's verdict is the last one given; correct flags are among the judged ones. |
 | Z4 | Corruption found and not dismissed always means stop; without a check the answer is never "continue". |
 | Z5 | A share is never both good enough to continue and bad enough to stop, and a better one never gets a worse verdict. |
+| Z6 | A git object is reported lost if and only if the repository lacks it and a ref needs it. |
 
 ## Consequences
 
