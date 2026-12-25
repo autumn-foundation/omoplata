@@ -60,5 +60,19 @@ the same two commands: the branch gets another commit.
 | a new container continues a branch | do the steps under Start, then `omo git pull . -b <branch> --repo $STORE` |
 | the pull request was merged | fetch and import, `git branch -D <branch>`, add a new workspace |
 
+## Trial numbers
+
+omo records merges and checks in `$STORE/.omoplata/stats.jsonl` (ADR-0036), and every
+publish checks the commit it wrote. Before you push, look for damage as well:
+
+```sh
+omo verify --git . --repo $STORE
+```
+
+The journal is lost with the container. Before you finish, copy it to a place that stays,
+under the name of the branch; `omo stats --also <file>` adds such copies up.
+
+## When something is wrong
+
 If `omo` gets something wrong, say so in an issue and keep the store: `omo op log` and
 the objects show what happened. Then finish the work in git.

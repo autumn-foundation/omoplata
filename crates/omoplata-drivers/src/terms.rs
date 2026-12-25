@@ -13,7 +13,7 @@
 //! The gate checks the escaped texts. Escaping is one-to-one on lines, so what
 //! the kernel certifies about them holds for the files they stand for.
 
-use omoplata_algebra::{same_lines, ConflictTerm, FileLine, FileTerm};
+use omoplata_algebra::{merge3, same_lines, ConflictTerm, Doc, FileLine, FileTerm};
 
 use crate::gate::{admitted_merge, gate, GatedMerge, Verdict};
 use crate::{has_extension, DriverError, LineDriver, MergeDriver, MergeInput};
@@ -65,6 +65,16 @@ pub fn merge_terms(
     let merged =
         FileTerm::from_tokens(&gated.output.merged, &table).map_err(DriverError::Output)?;
     Ok(finish(merged, gated, &sides, &table))
+}
+
+/// How many conflicts a plain three-way line merge of these files has: what git
+/// would stop at. A carried value counts as one line, whole.
+#[must_use]
+pub fn line_conflicts(base: &FileTerm, left: &FileTerm, right: &FileTerm) -> usize {
+    let mut table = Vec::new();
+    let [base, left, right] =
+        [base, left, right].map(|side| Doc::from_str(&side.to_tokens(&mut table)));
+    merge3(&base, &left, &right).conflicts.len()
 }
 
 fn input<'a>(path: &'a str, [base, left, right]: &'a [String; 3]) -> MergeInput<'a> {
@@ -203,6 +213,18 @@ b
             assert!(text.starts_with(FIXTURE), "{path}: {text}");
             assert!(text.contains("1;") && text.contains("2;"), "{path}");
         }
+    }
+
+    #[test]
+    fn line_conflicts_tell_what_only_a_structural_merge_can_do() {
+        let base = t("fn a() {}\n");
+        let left = t("fn a() {}\n\nfn b() {}\n");
+        let right = t("fn a() {}\n\nfn c() {}\n");
+        assert_eq!(line_conflicts(&base, &left, &right), 1);
+        assert_eq!(merge("lib.rs", &base, &left, &right).fresh, 0);
+        assert_eq!(line_conflicts(&base, &left, &base), 0);
+        let carried = merge("n.txt", &t("x\n"), &t("L\n"), &t("R\n")).merged;
+        assert_eq!(line_conflicts(&carried, &carried, &carried), 0);
     }
 
     #[test]

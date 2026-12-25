@@ -92,7 +92,8 @@ The rules are machine-checked in `verus/omoplata_publish_model.rs`:
 * A change stays a draft in omo after its pull request is merged. New work starts in
   a new workspace from `trunk`.
 * Most real merges of this repository now happen in `publish`, `pull` and `update`,
-  not in `land`. The trial's numbers have to count them.
+  not in `land`. The trial's journal (ADR-0036) records them, and every publish
+  checks that the commit it wrote holds exactly the omo tree.
 * An older `omo` cannot read an op log that has an `omo update` in it.
 * If a commit someone else made repeats an edit that a lower, unpublished change of
   the same stack has, a pull into an upper change leaves that edit to the lower one.

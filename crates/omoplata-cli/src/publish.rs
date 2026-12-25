@@ -32,12 +32,12 @@ use omoplata_store::{ObjectId, Repository};
 use omoplata_work::{flatten_values, OpLog, SavedGraph, StackVerb, WorkspaceRegistry};
 
 use crate::changes::parse_id;
-use crate::git_bridge::{signature, submission_titles, BridgeState};
+use crate::git_bridge::{load_map, signature, submission_titles, BridgeState};
 use crate::stack::{
     conflicts_in, exit_code, finish, floor, order_by_stack, ready, require_not_folded, transact, Tx,
 };
 use crate::tree_merge::rebase_tree;
-use crate::{exit, name_paths, oplog_path, resolve, resolve_workspace, short};
+use crate::{exit, name_paths, oplog_path, resolve, resolve_workspace, short, stats};
 
 const TRUNK: &str = omoplata_work::TRUNK;
 
@@ -202,9 +202,10 @@ fn main_commit(repo: &Repository, import: &GitImport) -> anyhow::Result<(GitOid,
 /// Read the git repository, and record its objects and nothing else.
 fn read_git(repo: &Repository, git_dir: &Path) -> anyhow::Result<GitImport> {
     let import = import_repo(git_dir, repo)?;
+    crate::check_import(repo, &import)?;
     let _guard = repo.lock()?;
     let path = GitMap::path_in(repo);
-    let mut map = GitMap::load(&path)?;
+    let mut map = load_map(&path)?;
     map.record_import(&import)?;
     map.save(&path)?;
     Ok(import)
@@ -403,7 +404,7 @@ pub(crate) fn cmd_publish(repo: Option<PathBuf>, request: Request) -> anyhow::Re
         }
 
         let map_path = GitMap::path_in(&repo);
-        let mut map = GitMap::load(&map_path)?;
+        let mut map = load_map(&map_path)?;
         let mut src = GitObjectSource::new(&git_dir);
         let mut parent_trees = Vec::new();
         for (commit, omo) in &parents {
@@ -425,6 +426,10 @@ pub(crate) fn cmd_publish(repo: Option<PathBuf>, request: Request) -> anyhow::Re
         let message = commit_message(&repo, request.message, &changes);
         let oids: Vec<GitOid> = parents.iter().map(|(oid, _)| *oid).collect();
         let commit = write_git_commit(&mut src, git_tree, &oids, &author, &author, &message)?;
+        // Read back from disk, before anything points at the commit.
+        let mut written = GitObjectSource::new(&git_dir);
+        let pair = [(commit, tree.clone())];
+        stats::check_commits(&repo, "git publish", pair, |id| written.get(id))?;
         map.insert(commit, MapKind::Commit, tree.clone())?;
         map.save(&map_path)?;
         Published::record(&repo, &branch.name, changes.clone())?;

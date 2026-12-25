@@ -6,7 +6,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use anyhow::Context;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
 mod absorb;
 mod attest;
@@ -19,6 +19,7 @@ mod publish;
 mod report;
 mod resolve;
 mod stack;
+mod stats;
 pub mod sync;
 mod tree_merge;
 use omoplata_algebra::{
@@ -37,11 +38,13 @@ use omoplata_sem::{
     HashingEmbedder,
 };
 use omoplata_store::{EntryKind, Object, ObjectId, Repository};
+use omoplata_work::stats::{FlagEvent, FlagSide};
 use omoplata_work::{
     build_tree, flatten_values, land_submission_in_queue, AuthoredBase, BatchGates, LandingQueue,
     MapContext, OpKind, OpLog, QueueGates, QueuePolicy, QueueRegistry, RebaseEngine,
     RemoteRegistry, TreeFile, TreeFiles, WorkError, Workspace, WorkspaceRegistry,
 };
+use stats::Sides;
 use tree_merge::{ConflictKind, MergedFile};
 
 /// omoplata: a version control system with a verified merge kernel.
@@ -813,6 +816,27 @@ enum Command {
         #[arg(long)]
         real_embeddings: bool,
     },
+    /// Measure the daily-use trial: conflicts resolved per merge tier, how many
+    /// duplicate flags are correct, corruption and interop failures (ADR-0036).
+    ///
+    /// Other commands record what they do in `.omoplata/stats.jsonl`. This reads
+    /// it, and shows how each target stands.
+    Stats(stats::StatsArgs),
+    /// Look for damage: read every object the repository names and check its
+    /// hash, and with `--git` also check the git repository omo bridges to.
+    ///
+    /// Exits 1 if anything is damaged or missing. The result is recorded for
+    /// `omo stats`.
+    Verify {
+        /// The git repository (a worktree or a git directory) to check too: every
+        /// object must round-trip, and each queue's last bridged commit must hold
+        /// exactly the files that landed.
+        #[arg(long, value_name = "DIR")]
+        git: Option<PathBuf>,
+        /// Path to the repository root (defaults to current working directory).
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
 }
 
 /// `omo git …` — git interop subcommands (§3 P8, invariant I9).
@@ -1332,10 +1356,13 @@ fn parse_grace(text: &str) -> Result<std::time::Duration, String> {
 /// Run the `omo` command line: parse `std::env::args`, dispatch, print any
 /// error, and exit the process with the command's exit code.
 pub fn main() -> ! {
-    let code = match run() {
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let code = match run(cli) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("error: {e:#}");
+            stats::record_error(&repo_arg(&matches).unwrap_or_else(|| ".".into()), &e);
             exit::ERROR
         }
     };
@@ -1345,9 +1372,20 @@ pub fn main() -> ! {
     std::process::exit(code);
 }
 
+/// The repository given to whichever subcommand `matches` ends in: its `--repo`,
+/// or the positional path that `omo status` takes instead. A `path` of any other
+/// command names something else, such as a file.
+fn repo_arg(matches: &clap::ArgMatches) -> Option<PathBuf> {
+    match matches.subcommand() {
+        Some(("status", sub)) => sub.try_get_one("path").ok().flatten().cloned(),
+        Some((_, sub)) => repo_arg(sub),
+        None => matches.try_get_one("repo").ok().flatten().cloned(),
+    }
+}
+
 /// Dispatch a command, returning the process exit code (0 = success).
-fn run() -> anyhow::Result<i32> {
-    match Cli::parse().command {
+fn run(cli: Cli) -> anyhow::Result<i32> {
+    match cli.command {
         Command::Init { path } => cmd_init(path).map(|()| 0),
         Command::Status {
             path,
@@ -1654,6 +1692,8 @@ fn run() -> anyhow::Result<i32> {
             top,
             real_embeddings,
         } => cmd_similar(query, files, top, real_embeddings).map(|()| 0),
+        Command::Stats(args) => stats::run(args),
+        Command::Verify { git, repo } => stats::cmd_verify(repo, git.as_deref()),
     }
 }
 
@@ -1908,8 +1948,8 @@ fn save_submission(repo: &Repository, sub: &Submission) -> anyhow::Result<()> {
 pub(crate) fn load_submission(repo: &Repository, id: &SubmissionId) -> anyhow::Result<Submission> {
     let path = submission_path(repo, id);
     let bytes = std::fs::read(&path).with_context(|| format!("submission {} not found", id))?;
-    let sub: Submission = serde_json::from_slice(&bytes)?;
-    Ok(sub)
+    serde_json::from_slice(&bytes)
+        .map_err(|e| WorkError::Decode(format!("submission {id}: {e}")).into())
 }
 
 /// `omo switch <target>` — repoint a workspace at another change and
@@ -2604,12 +2644,23 @@ fn reconcile_core(
             if omoplata_work::trivial_merge(before, head, None).is_some() {
                 acc.remove(&path);
             } else {
-                unmergeable.insert(path, ConflictKind::ModifyDelete);
+                let sides = Sides {
+                    base: before,
+                    ours: head,
+                    theirs: None,
+                };
+                let kind = tree_merge::unmergeable(repo, &path, sides, ConflictKind::ModifyDelete);
+                unmergeable.insert(path, kind);
             }
         }
 
         for (path, version) in &content {
             let (before, head) = (base.get(path), acc.get(path));
+            let sides = Sides {
+                base: before,
+                ours: head,
+                theirs: Some(version),
+            };
             // Trivial three-way cases need no merge: when only one side
             // changed, the result is exactly that side (byte for byte — a
             // resolution landing onto the head it resolved must not be
@@ -2618,7 +2669,9 @@ fn reconcile_core(
                 Some(Some(file)) => file.clone(),
                 Some(None) => continue, // unchanged here, deleted from the head
                 None if head.is_none() => {
-                    unmergeable.insert(path.clone(), ConflictKind::ModifyDelete);
+                    let kind =
+                        tree_merge::unmergeable(repo, path, sides, ConflictKind::ModifyDelete);
+                    unmergeable.insert(path.clone(), kind);
                     continue;
                 }
                 None => match tree_merge::merge_file(repo, path, before, head, version)? {
@@ -2645,7 +2698,13 @@ fn reconcile_core(
                 },
             };
             if head.is_none() && !tree_merge::make_room(&mut acc, &base, &content, path) {
-                unmergeable.insert(path.clone(), ConflictKind::FileDirectory);
+                let sides = Sides {
+                    base: before,
+                    ours: None,
+                    theirs: Some(version),
+                };
+                let kind = tree_merge::unmergeable(repo, path, sides, ConflictKind::FileDirectory);
+                unmergeable.insert(path.clone(), kind);
                 continue;
             }
             acc.insert(path.clone(), merged);
@@ -4466,7 +4525,7 @@ fn cmd_cat(repo: Option<PathBuf>, id: String) -> anyhow::Result<()> {
         Ok(oid) => oid,
         // A git oid (or unique prefix) of an imported object resolves through
         // the persisted id map (#32).
-        Err(_) => omoplata_git::GitMap::load(&omoplata_git::GitMap::path_in(&repo))?
+        Err(_) => git_bridge::load_map(&omoplata_git::GitMap::path_in(&repo))?
             .get_by_prefix(&id)
             .map(|(_, entry)| entry.omo.clone())
             .with_context(|| {
@@ -4517,6 +4576,7 @@ fn cmd_git_verify(git_dir: PathBuf) -> anyhow::Result<i32> {
                 );
             }
             println!("round-trip gate: PASS");
+            stats::record_round_trip(Ok(report.total()));
             Ok(0)
         }
         // Not-a-repository / empty-repository is a refusal, not a gate failure:
@@ -4526,6 +4586,7 @@ fn cmd_git_verify(git_dir: PathBuf) -> anyhow::Result<i32> {
         Err(e) => {
             eprintln!("failing object: {e}");
             println!("round-trip gate: FAIL");
+            stats::record_error(Path::new("."), &e.into());
             Ok(1)
         }
     }
@@ -4551,8 +4612,29 @@ fn cmd_git_import(
     println!("refs walked:      {}", import.refs.len());
     println!("git -> omoplata mappings: {}", import.mapping_count());
     print_shallow(&import);
+    check_import(&repo, &import)?;
     let record = git_bridge::record_import(&repo, &import, trunk, merge)?;
     Ok(print_import_record(&record))
+}
+
+/// Check that every imported ref's tree holds what git has, before anything is
+/// built on it (ADR-0036).
+pub(crate) fn check_import(
+    repo: &Repository,
+    import: &omoplata_git::GitImport,
+) -> anyhow::Result<()> {
+    let tips: BTreeSet<_> = import
+        .refs
+        .iter()
+        .filter_map(|(_, oid)| import.peel_to_commit(*oid))
+        .collect();
+    let pairs = tips
+        .into_iter()
+        .filter_map(|commit| Some((commit, import.omo_id_of_commit(commit)?.clone())));
+    stats::check_commits(repo, "git import", pairs, |id| {
+        Ok(import.git_objects.get(&id).cloned())
+    })?;
+    Ok(())
 }
 
 /// Report shallow boundary commits imported as roots (#30).
@@ -4654,6 +4736,13 @@ fn cmd_git_bridge(
             short_omo(tree)
         );
     }
+    let written = report
+        .commits
+        .iter()
+        .map(|(commit, tree, _)| Ok((*commit, tree.parse()?)))
+        .collect::<anyhow::Result<Vec<(_, ObjectId)>>>()?;
+    let mut src = omoplata_git::GitObjectSource::new(&omoplata_git::resolve_git_dir(&git_dir)?);
+    stats::check_commits(&repo, "bridge", written, |id| src.get(id))?;
     match report.tip {
         Some(tip) if report.commits.is_empty() && report.moved => println!(
             "{}: moved to {} (nothing new landed on {queue}; the branch had not caught up)",
@@ -4689,7 +4778,7 @@ fn short_omo(id: &str) -> String {
 /// `omo git id <oid>` — the omo id of an imported or bridged git object (#32).
 fn cmd_git_id(repo: Option<PathBuf>, oid: &str) -> anyhow::Result<()> {
     let repo = Repository::open(resolve(repo)?)?;
-    let map = omoplata_git::GitMap::load(&omoplata_git::GitMap::path_in(&repo))?;
+    let map = git_bridge::load_map(&omoplata_git::GitMap::path_in(&repo))?;
     let (git, entry) = map.get_by_prefix(oid).with_context(|| {
         format!("no unique imported git object matches {oid:?} (import with `omo git import`)")
     })?;
@@ -4742,6 +4831,14 @@ fn cmd_git_export(git_dir: PathBuf, out_dir: PathBuf) -> anyhow::Result<i32> {
         "exported {} objects; round-trip vs source: {verdict}",
         export.objects
     );
+    stats::record_round_trip(if matches {
+        Ok(export.objects)
+    } else {
+        Err(format!(
+            "the git export of {} does not hold the same objects",
+            git_dir.display()
+        ))
+    });
     Ok(i32::from(!matches))
 }
 
@@ -4767,6 +4864,7 @@ fn cmd_git_fetch(repo_url: String, repo: Option<PathBuf>, merge: bool) -> anyhow
     println!("imported blobs:   {}", fetch.import.blobs);
     println!("git -> omoplata mappings: {}", fetch.import.mapping_count());
     print_shallow(&fetch.import);
+    check_import(&dest, &fetch.import)?;
     let record = git_bridge::record_import(&dest, &fetch.import, "HEAD", merge)?;
     Ok(print_import_record(&record))
 }
@@ -5360,12 +5458,13 @@ fn cmd_dup(
     real: bool,
 ) -> anyhow::Result<()> {
     with_embedder(real, |embedder| {
-        let (corpus, labels) = if files.is_empty() {
+        let (corpus, labels, work) = if files.is_empty() {
             let root = resolve(repo)?;
             let repo_obj = Repository::open(&root)?;
             let reg = WorkspaceRegistry::load(WorkspaceRegistry::path_in(&repo_obj))?;
             let mut corpus = Vec::new();
             let mut labels = Vec::new();
+            let mut sides = Vec::new();
 
             for ws in reg.workspaces() {
                 let embedded_items = embed_workspace_dir(embedder, Some(&ws.name), &ws.working_dir)
@@ -5377,6 +5476,11 @@ fn cmd_dup(
                         item.item.file_path.display(),
                         item.item.def.name
                     );
+                    sides.push(FlagSide {
+                        change: ws.change.to_string(),
+                        path: item.item.file_path.display().to_string(),
+                        definition: item.item.def.path.clone(),
+                    });
                     corpus.push(Embedded {
                         item: item.item.def,
                         vector: item.vector,
@@ -5384,9 +5488,10 @@ fn cmd_dup(
                     labels.push(label);
                 }
             }
-            (corpus, labels)
+            (corpus, labels, Some((repo_obj, sides)))
         } else {
-            embed_corpus(embedder, &files)?
+            let (corpus, labels) = embed_corpus(embedder, &files)?;
+            (corpus, labels, None)
         };
 
         let dups = find_duplicates(&corpus, threshold);
@@ -5394,9 +5499,26 @@ fn cmd_dup(
             println!("no likely duplicate definitions");
             return Ok(());
         }
+        // Only work in flight can be duplicate work, so a scan of named files is
+        // not part of the trial (ADR-0036).
+        let Some((repo, sides)) = work else {
+            for (i, j, score) in dups {
+                println!("{score:.2}  {} ~ {}", labels[i], labels[j]);
+            }
+            return Ok(());
+        };
+        let mut flags = Vec::with_capacity(dups.len());
         for (i, j, score) in dups {
-            println!("{score:.2}  {} ~ {}", labels[i], labels[j]);
+            let flag = FlagEvent::new(sides[i].clone(), sides[j].clone(), score);
+            println!(
+                "{score:.2}  {} ~ {}  [{}]",
+                labels[i],
+                labels[j],
+                stats::short(&flag.id)
+            );
+            flags.push(flag);
         }
+        stats::record_flags(&repo, &flags);
         Ok(())
     })
 }

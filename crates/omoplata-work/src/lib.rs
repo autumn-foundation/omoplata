@@ -66,6 +66,8 @@ mod relanding;
 mod remote;
 mod revset;
 pub mod stack;
+pub mod stats;
+mod store_check;
 mod tree_files;
 mod workspace;
 
@@ -104,6 +106,7 @@ pub use relanding::{change_origin, deleted_paths, trivial_merge, ChangeBase, Cha
 pub use remote::{copy_closure, Remote, RemoteRegistry};
 pub use revset::{eval, parse, query, MapContext, RevExpr, RevsetContext};
 pub use stack::{Blocked, StackEntry, StackVerb, Version};
+pub use store_check::{check_store, StoreCheck};
 pub use tree_files::{
     build_tree, flatten_tree, flatten_values, read_term, read_terms, term_object, TreeFile,
     TreeFiles,

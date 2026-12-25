@@ -1055,6 +1055,64 @@ may have stored objects it has not yet recorded. `--dry-run` shows what would
 go. Without `omo op expire` first, gc only finds scratch objects nothing ever
 named.
 
+### Checking for damage and measuring the trial (ADR-0036)
+
+`omo verify` reads every object the repository names and checks its hash. With
+`--git` it also checks the git repository you bridge to: every object must
+round-trip, and each queue's last bridged commit must hold exactly the files that
+landed.
+
+```console
+$ omo verify --git .
+store:  1338 object(s) read, all intact
+git:    1389 object(s) round-trip
+git:    trunk at 76c6254 holds what landed (281 path(s))
+verify: PASS
+```
+
+It exits 1 if anything is damaged or missing. Run it once a day.
+
+The other commands record what they do in `.omoplata/stats.jsonl`, and `omo
+stats` reads it:
+
+```console
+$ omo stats --since 2026-12-26
+Since 2026-12-26 (day 9 of 30)
+
+Conflicts resolved automatically: 8 of 10 (80%) [continue]
+  target: continue at 70% or more, stop under 40%
+  tier 1, edits commute:      31 (git merges these too, so they are not counted)
+  tier 2, structural merge:   8
+  tier 3, left to a person:   2
+  all files both sides edited: 39 of 41 (95%)
+
+Duplicate flags that are correct: 3 of 4 judged (75%) [in between]
+  target: continue at 80% or more, stop under 50%
+  12 flag(s), 10.5 a week, 8 not judged yet (see `omo stats flags`)
+
+Corruption: 0 found [continue]
+  target: none, and stop at any
+  21 check(s) passed on 8 day(s), the last on 2027-01-03
+
+Interop failures: 0
+
+Verdict: none yet, the trial is still running
+```
+
+* **A conflict** is a file both sides changed that a plain line merge, like
+  git's, cannot settle. The same merge tried again counts once.
+* **A duplicate flag** needs a person. `omo stats flags` lists the next ones to
+  judge; take them from the top, because their order is random. Then run `omo
+  stats judge <id> correct` if both changes do the same job, so that one should
+  have reused or dropped its version, and `wrong` if not.
+* **Corruption** without a single passed check shows as "no data". If you find an
+  edit that went missing, report it with `omo stats incident "<what>"`. If an
+  incident was not omo's doing, `omo stats dismiss <id> --reason "<why>"` stops it
+  from counting.
+* **Several clones** add up with `--also <clone or copied stats.jsonl>`.
+
+`--json` prints the same for scripts.
+
 ### What workspaces (M2) landed — and the git verbs still missing
 
 The workspaces milestone **has landed**: `omo workspace add` registers per-agent
@@ -1119,6 +1177,8 @@ the remaining two are deliberate omissions, not pending work:
 | `git diff --name-only --diff-filter=U` | `omo conflicts --repo .` | Carried conflict values in the landed queue heads; exit 3 if any, `--json` for scripts. |
 | `git mergetool` / `git checkout --ours/--theirs` | `omo resolve show/apply` | Base/onto/mine for one definition; `apply --take onto\|mine` or `--with <file>` records, lands and verifies the resolution. |
 | *(no analog)* | `omo dup <files…>` | Flags likely duplicate definitions across files. |
+| `git fsck` | `omo verify [--git <dir>]` | Reads and hashes every named object, and checks bridged commits against what landed (ADR-0036). |
+| *(no analog)* | `omo stats` | Conflicts resolved per tier, correct duplicate flags, corruption (ADR-0036). |
 | *(no analog)* | `omo similar <query> <files…>` | Semantic ranking of definitions by a query. |
 
 Commands marked *(no analog)* have no git equivalent: they exist because omoplata

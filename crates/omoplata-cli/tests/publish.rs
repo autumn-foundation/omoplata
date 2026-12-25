@@ -509,3 +509,17 @@ fn expired_history_does_not_forget_what_omo_holds() {
     fix.ok(&["op", "expire", "--keep", "0"]);
     fix.publish(&["-b", "pr"]).code(2);
 }
+
+#[test]
+fn what_is_read_and_written_is_checked_against_git() {
+    let fix = Fixture::new();
+    fix.edit("w/lib.rs", "n = 1", "n = 10");
+    fix.publish_ok("w");
+    fix.push_to("pr", "notes.txt", "a\n", "theirs\n");
+    fix.pull("w").success();
+    let journal = fix.read("omo/.omoplata/stats.jsonl");
+    let passed = |what: &str| journal.lines().filter(|l| l.contains(what)).count();
+    assert_eq!(passed("\"git publish\""), 1, "{journal}");
+    // The import, and what the publish and the pull read.
+    assert_eq!(passed("\"git import\""), 3, "{journal}");
+}
