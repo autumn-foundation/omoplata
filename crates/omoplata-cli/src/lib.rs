@@ -16,6 +16,7 @@ mod exit;
 mod git_bridge;
 mod history;
 mod landq;
+mod publish;
 mod report;
 mod resolve;
 mod stack;
@@ -399,6 +400,25 @@ enum Command {
         #[arg(long)]
         workspace: Option<String>,
         /// Queue the stack was started from (defaults to `trunk`).
+        #[arg(long, default_value = "trunk")]
+        queue: String,
+        /// Repository directory (defaults to current directory).
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
+    /// Replay the workspace's stack onto the queue as it is now (ADR-0037).
+    ///
+    /// Landings, or an `omo git import` of a newer main, leave a workspace on the
+    /// content it was started from. This brings the newer content in, with the
+    /// workspace's own edits on top. Where the two change the same lines the
+    /// change carries conflict values, shown as markers in the files, and the
+    /// command exits with 3. `omo op undo` takes it back.
+    Update {
+        /// Which workspace to operate on (defaults to the only one, or the one
+        /// containing the current directory).
+        #[arg(long)]
+        workspace: Option<String>,
+        /// The queue to bring the stack onto.
         #[arg(long, default_value = "trunk")]
         queue: String,
         /// Repository directory (defaults to current directory).
@@ -847,7 +867,8 @@ enum GitCommand {
         repo: Option<PathBuf>,
         /// The git ref whose tip seeds omo `trunk` when trunk is empty (or
         /// fast-forwards it when trunk is still where the last import or bridge
-        /// left it): `HEAD`, a branch name, or a full ref name.
+        /// left it): `HEAD`, a branch name, a remote's branch such as
+        /// `origin/main`, or a full ref name.
         #[arg(long, default_value = "HEAD")]
         trunk: String,
         /// When trunk and git have both moved since they last agreed, merge
@@ -902,6 +923,59 @@ enum GitCommand {
         #[arg(long)]
         author: Option<String>,
         /// Source omoplata repository (defaults to the current directory).
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
+    /// Write changes that have not landed as one commit on a git branch, for a
+    /// pull request (ADR-0037).
+    ///
+    /// The commit holds the changes' edits and nothing else, on top of the git
+    /// commit trunk was last imported from. Publishing again adds a commit to the
+    /// branch, and merges main into it if trunk has moved. A branch never moves
+    /// backwards. Refused if the branch has content that omo does not hold (run
+    /// `omo git pull` first). Exits with 1 and writes nothing if the edits
+    /// conflict with main (run `omo update` first).
+    Publish {
+        /// The git repository to write into: a worktree root or a git directory.
+        git_dir: PathBuf,
+        /// The changes to publish (defaults to the one the workspace is on).
+        /// Changes that are on the branch already stay on it.
+        changes: Vec<String>,
+        /// The git branch to write.
+        #[arg(long, short)]
+        branch: String,
+        /// The commit message (defaults to the titles the changes were
+        /// submitted with, or else their names).
+        #[arg(long, short)]
+        message: Option<String>,
+        /// Commit author and committer, `"Name <email>"` (default:
+        /// `GIT_AUTHOR_NAME`/`GIT_AUTHOR_EMAIL`, else git's `user.name` and
+        /// `user.email`).
+        #[arg(long)]
+        author: Option<String>,
+        /// Which workspace's change to publish when none is named.
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Source omoplata repository (defaults to the current directory).
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
+    /// Merge a pull request branch into a workspace's change (ADR-0037).
+    ///
+    /// Brings in the commits others pushed to a branch that `omo git publish`
+    /// wrote, or a whole branch that this repository has not seen. Run `git
+    /// fetch` first. Exits with 3 if the change now carries conflict values.
+    Pull {
+        /// The git repository to read: a worktree root or a git directory.
+        git_dir: PathBuf,
+        /// The branch, local or on a remote.
+        #[arg(long, short)]
+        branch: String,
+        /// Which workspace to operate on (defaults to the only one, or the one
+        /// containing the current directory).
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Destination omoplata repository (defaults to the current directory).
         #[arg(long)]
         repo: Option<PathBuf>,
     },
@@ -1399,6 +1473,11 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             queue,
             repo,
         } => absorb::cmd_absorb(repo, &change, all, workspace.as_deref(), &queue),
+        Command::Update {
+            workspace,
+            queue,
+            repo,
+        } => stack::cmd_update(repo, workspace.as_deref(), &queue),
         Command::Reorder {
             index,
             workspace,
@@ -1563,6 +1642,31 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                 author,
                 repo,
             } => cmd_git_bridge(git_dir, repo, &queue, branch, author.as_deref()).map(|()| 0),
+            GitCommand::Publish {
+                git_dir,
+                changes,
+                branch,
+                message,
+                author,
+                workspace,
+                repo,
+            } => publish::cmd_publish(
+                repo,
+                publish::Request {
+                    git_dir,
+                    branch,
+                    changes,
+                    workspace,
+                    message,
+                    author,
+                },
+            ),
+            GitCommand::Pull {
+                git_dir,
+                branch,
+                workspace,
+                repo,
+            } => publish::cmd_pull(repo, &git_dir, &branch, workspace.as_deref()),
             GitCommand::Id { oid, repo } => cmd_git_id(repo, &oid).map(|()| 0),
             GitCommand::Log { git_dir } => cmd_git_log(git_dir).map(|()| 0),
             GitCommand::Export { git_dir, out_dir } => cmd_git_export(git_dir, out_dir),
@@ -4523,7 +4627,10 @@ fn cmd_git_import(
 
 /// Check that every imported ref's tree holds what git has, before anything is
 /// built on it (ADR-0036).
-fn check_import(repo: &Repository, import: &omoplata_git::GitImport) -> anyhow::Result<()> {
+pub(crate) fn check_import(
+    repo: &Repository,
+    import: &omoplata_git::GitImport,
+) -> anyhow::Result<()> {
     let tips: BTreeSet<_> = import
         .refs
         .iter()

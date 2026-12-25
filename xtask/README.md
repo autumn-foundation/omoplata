@@ -14,7 +14,7 @@ runs the same on Linux, macOS and Windows runners. See ADR-0028.
 | `cargo xtask test` | `cargo test --all` | part of `ci` |
 | `cargo xtask coverage [--fail-under N] [--lcov PATH]` | line coverage via cargo-llvm-cov (xtask itself excluded) | `ci.yml` / `coverage` |
 | `cargo xtask validate` | P9: a passing `--validate` accepts, a failing one demotes | `ci.yml` / `dynamic-validation` |
-| `cargo xtask dogfood [--omo PATH]` | import, edit, land, backport, bridge and push this repository's `HEAD` with `omo`, comparing each result with git | `ci.yml` / `dogfood` |
+| `cargo xtask dogfood [--omo PATH] [--git DIR]` | import, edit, land, backport, bridge, push and publish this repository's `HEAD` with `omo`, comparing each result with git | `ci.yml` / `dogfood` |
 | `cargo xtask fuzz [--minutes M] [--seed S] [--replay FILE]` | random work by two agents on small repositories, every result compared with a model | `nightly.yml` / `fuzz` |
 | `cargo xtask round-trip [--repo URL [--at COMMIT]]` | real repositories from git to `omo` and back, compared with git | `nightly.yml` / `round-trip` |
 | `cargo xtask report-findings [--dry-run]` | file what the two tasks above found as GitHub issues, once each | `nightly.yml` / both |

@@ -385,7 +385,14 @@ pub struct Checkpoint {
     /// to lose; loading one makes the graph from its refs.
     #[serde(default, skip_serializing_if = "SavedGraph::is_empty")]
     pub graph: SavedGraph,
+    /// When each `git/published/…` ref was last set ([`OpLog::set_at`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub set_at: BTreeMap<String, u64>,
 }
+
+/// The refs that say which content of a git branch omo holds (ADR-0037):
+/// `git/published/<branch>`.
+pub const PUBLISHED_PREFIX: &str = "git/published/";
 
 /// How a change's current content came to be (ADR-0034): what landing needs to
 /// tell a deleted file from one the change never had.
@@ -857,6 +864,29 @@ impl OpLog {
         starts.remove(change)
     }
 
+    /// When the ref `name` got its current value: the transaction time of the
+    /// operation in effect that set it directly. `None` if it has no value, or if
+    /// that operation was folded away and is not one a checkpoint notes, which it
+    /// does for refs under [`PUBLISHED_PREFIX`].
+    #[must_use]
+    pub fn set_at(&self, name: &str) -> Option<u64> {
+        self.set_at_by(name, u64::MAX)
+    }
+
+    fn set_at_by(&self, name: &str, limit: u64) -> Option<u64> {
+        let ops = self.ops.iter().zip(self.active(limit)).rev();
+        let last = ops
+            .filter(|(op, active)| *active && op.seq <= limit)
+            .find_map(|(op, _)| match &op.kind {
+                OpKind::SetRef { name: n, new, .. } if n == name => Some((op.seq, new.is_some())),
+                _ => None,
+            });
+        match last {
+            Some((seq, has_value)) => has_value.then_some(seq),
+            None => self.checkpoint.as_ref()?.set_at.get(name).copied(),
+        }
+    }
+
     /// The starts of the changes whose first snapshot was folded away.
     fn checkpointed_starts(&self) -> BTreeMap<String, (u64, ChangeStart)> {
         let Some(c) = &self.checkpoint else {
@@ -938,6 +968,11 @@ impl OpLog {
                 kept_starts.insert(change, start);
             }
         }
+        let set_at = refs
+            .keys()
+            .filter(|name| name.starts_with(PUBLISHED_PREFIX))
+            .filter_map(|name| Some((name.clone(), self.set_at_by(name, to - 1)?)))
+            .collect();
         let mut views = BTreeMap::new();
         for (change, seq) in &authored {
             if !refs.contains_key(change) || views.contains_key(seq) {
@@ -965,6 +1000,7 @@ impl OpLog {
             first,
             starts: kept_starts,
             graph,
+            set_at,
         });
         ExpireStats {
             from,
@@ -1632,6 +1668,27 @@ mod tests {
         assert!(log.operations().is_empty());
         assert_eq!(log.refs_now().get("main"), Some(&commit("d")));
         assert_eq!(log.next_seq(), 4);
+    }
+
+    #[test]
+    fn when_a_published_ref_was_set_survives_expiry() {
+        let name = "git/published/pr";
+        let mut log = OpLog::new();
+        log.set_ref("main", Some(commit("a")), None);
+        log.set_ref(name, Some(commit("a")), None);
+        log.set_ref(name, Some(commit("b")), None);
+        assert_eq!(log.set_at(name), Some(2));
+        log.undo().unwrap();
+        assert_eq!(log.set_at(name), Some(1), "an undone set does not count");
+        log.expire(u64::MAX, u64::MAX);
+        assert_eq!(log.set_at(name), Some(1));
+        assert_eq!(log.set_at("main"), None, "only published refs are noted");
+        // A second expiry carries it on, and clearing the ref ends it.
+        let seq = log.set_ref("main", Some(commit("c")), None).seq;
+        log.expire(u64::MAX, u64::MAX);
+        assert_eq!((log.set_at(name), log.first_seq()), (Some(1), seq + 1));
+        log.set_ref(name, None, None);
+        assert_eq!(log.set_at(name), None);
     }
 
     #[test]
