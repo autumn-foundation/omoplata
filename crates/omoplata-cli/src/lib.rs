@@ -11,6 +11,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 mod absorb;
 mod attest;
 mod changes;
+mod dup;
 mod exit;
 mod git_bridge;
 mod history;
@@ -32,12 +33,8 @@ use omoplata_identity::{
     extract_definitions, match_definitions, ApprovalCertificate, ChangeGraph, ChangeId, CommitId,
     Definition, MatchStatus, Phase, Submission, SubmissionId,
 };
-use omoplata_sem::{
-    embed_definitions, embed_workspace_dir, find_duplicates, search, Embedded, Embedder,
-    HashingEmbedder,
-};
+use omoplata_sem::{embed_definitions, search, Embedded, Embedder, HashingEmbedder, DEFAULT_DIM};
 use omoplata_store::{EntryKind, Object, ObjectId, Repository};
-use omoplata_work::stats::{FlagEvent, FlagSide};
 use omoplata_work::{
     build_tree, flatten_values, land_submission_in_queue, AuthoredBase, BatchGates, LandingQueue,
     MapContext, OpKind, OpLog, QueueGates, QueuePolicy, QueueRegistry, RebaseEngine,
@@ -750,16 +747,17 @@ enum Command {
         #[command(subcommand)]
         action: GitCommand,
     },
-    /// Detect likely duplicate work across Rust files (§5.7, §8).
+    /// Flag work that two workspaces are both doing (§5.7, ADR-0038).
     ///
-    /// Extracts and embeds every definition across all the given files, then
-    /// flags definition pairs whose embeddings are more similar than
-    /// `--threshold` — the design's "two agents implementing the same thing"
-    /// detector (conflict avoidance before textual collision). Prints each pair
-    /// as `<score>  <file>:<def> ~ <file>:<def>`, or `no likely duplicate
-    /// definitions` if none.
+    /// Compares the Rust definitions that each workspace newly wrote, and prints
+    /// each pair that looks like the same work, most similar first, as
+    /// `<score>  workspace <name> (<file>:<def>) ~ workspace <name> (<file>:<def>)`.
+    /// A definition a workspace only edited, moved or copied is not compared, nor
+    /// are test functions and very short definitions.
+    ///
+    /// Given files instead, compares every definition in them.
     Dup {
-        /// The Rust source files to scan. If empty, automatically scans all active registered workspaces in the repository.
+        /// Rust source files to compare instead of the workspaces.
         files: Vec<PathBuf>,
         /// Cosine-similarity threshold in [0, 1]; pairs at or above are flagged.
         #[arg(long, default_value_t = 0.85)]
@@ -775,6 +773,10 @@ enum Command {
         /// Path to the repository root (defaults to current working directory).
         #[arg(long)]
         repo: Option<PathBuf>,
+        /// Queue whose landed state the workspaces are compared with, as for
+        /// `omo status` (defaults to `trunk`).
+        #[arg(long, default_value = "trunk", conflicts_with = "files")]
+        queue: String,
     },
     /// Semantic search: rank definitions by similarity to a query (§5.7).
     ///
@@ -1581,7 +1583,13 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             threshold,
             real_embeddings,
             repo,
-        } => cmd_dup(repo, files, threshold, real_embeddings).map(|()| 0),
+            queue,
+        } => if files.is_empty() {
+            dup::cmd_dup_workspaces(repo, &queue, threshold, real_embeddings)
+        } else {
+            dup::cmd_dup_files(&files, threshold, real_embeddings)
+        }
+        .map(|()| 0),
         Command::Similar {
             query,
             files,
@@ -5304,11 +5312,11 @@ fn embed_corpus<E: Embedder + ?Sized>(
 /// the model loads, this uses the real `FastEmbedder`; if the model cannot be
 /// loaded (or the binary was built without the feature), it prints a clear note
 /// to stderr and falls back to the deterministic [`HashingEmbedder`]. When
-/// `real` is unset the behavior is identical to before: the hashing stand-in.
+/// `real` is unset it is the hashing stand-in, with vectors of `dim` numbers.
 ///
 /// `f` is generic over the embedder so both branches share the same downstream
 /// logic — the design's model-agnostic consumers (§5.7).
-fn with_embedder<F>(real: bool, f: F) -> anyhow::Result<()>
+fn with_embedder<F>(real: bool, dim: usize, f: F) -> anyhow::Result<()>
 where
     F: FnOnce(&dyn Embedder) -> anyhow::Result<()>,
 {
@@ -5339,86 +5347,13 @@ where
     }
     // NOTE (stand-in model): deterministic hashing embedder standing in for a
     // real transformer model behind the `Embedder` trait (ADR-0006).
-    let embedder = HashingEmbedder::default();
+    let embedder = HashingEmbedder::new(dim);
     f(&embedder)
-}
-
-/// `omo dup [file.rs]...` — flag likely duplicate definitions across active workspaces or specified files (§5.7).
-fn cmd_dup(
-    repo: Option<PathBuf>,
-    files: Vec<PathBuf>,
-    threshold: f32,
-    real: bool,
-) -> anyhow::Result<()> {
-    with_embedder(real, |embedder| {
-        let (corpus, labels, work) = if files.is_empty() {
-            let root = resolve(repo)?;
-            let repo_obj = Repository::open(&root)?;
-            let reg = WorkspaceRegistry::load(WorkspaceRegistry::path_in(&repo_obj))?;
-            let mut corpus = Vec::new();
-            let mut labels = Vec::new();
-            let mut sides = Vec::new();
-
-            for ws in reg.workspaces() {
-                let embedded_items = embed_workspace_dir(embedder, Some(&ws.name), &ws.working_dir)
-                    .with_context(|| format!("failed to scan workspace {}", ws.name))?;
-                for item in embedded_items {
-                    let label = format!(
-                        "workspace {} ({}:{})",
-                        ws.name,
-                        item.item.file_path.display(),
-                        item.item.def.name
-                    );
-                    sides.push(FlagSide {
-                        change: ws.change.to_string(),
-                        path: item.item.file_path.display().to_string(),
-                        definition: item.item.def.path.clone(),
-                    });
-                    corpus.push(Embedded {
-                        item: item.item.def,
-                        vector: item.vector,
-                    });
-                    labels.push(label);
-                }
-            }
-            (corpus, labels, Some((repo_obj, sides)))
-        } else {
-            let (corpus, labels) = embed_corpus(embedder, &files)?;
-            (corpus, labels, None)
-        };
-
-        let dups = find_duplicates(&corpus, threshold);
-        if dups.is_empty() {
-            println!("no likely duplicate definitions");
-            return Ok(());
-        }
-        // Only work in flight can be duplicate work, so a scan of named files is
-        // not part of the trial (ADR-0036).
-        let Some((repo, sides)) = work else {
-            for (i, j, score) in dups {
-                println!("{score:.2}  {} ~ {}", labels[i], labels[j]);
-            }
-            return Ok(());
-        };
-        let mut flags = Vec::with_capacity(dups.len());
-        for (i, j, score) in dups {
-            let flag = FlagEvent::new(sides[i].clone(), sides[j].clone(), score);
-            println!(
-                "{score:.2}  {} ~ {}  [{}]",
-                labels[i],
-                labels[j],
-                stats::short(&flag.id)
-            );
-            flags.push(flag);
-        }
-        stats::record_flags(&repo, &flags);
-        Ok(())
-    })
 }
 
 /// `omo similar <query> <file.rs>...` — rank definitions by similarity (§5.7).
 fn cmd_similar(query: String, files: Vec<PathBuf>, top: usize, real: bool) -> anyhow::Result<()> {
-    with_embedder(real, |embedder| {
+    with_embedder(real, DEFAULT_DIM, |embedder| {
         let (corpus, labels) = embed_corpus(embedder, &files)?;
 
         for (idx, score) in search(embedder, &query, &corpus, top) {
