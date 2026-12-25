@@ -279,6 +279,8 @@ impl Run {
 
     /// Push the bridged trunk to the remote, and have git check what arrived.
     fn publish(&self) -> Result<()> {
+        // Omo's own look for damage (ADR-0036) must agree that there is none.
+        self.omo(&["verify", "--git", &self.path("git")])?;
         sh::cmd(&self.omo)
             .args(["git", "push", &self.path("origin")])
             .arg(format!("omo/trunk:{START}"))

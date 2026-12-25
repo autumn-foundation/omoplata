@@ -13,12 +13,13 @@ use omoplata_sem::{
     DEFAULT_DIM, IN_FLIGHT_DIM,
 };
 use omoplata_store::{EntryKind, Object, ObjectId, Repository};
+use omoplata_work::stats::{FlagEvent, FlagSide};
 use omoplata_work::{
     copied_from, diff_trees, FileChange, FileVersion, OpLog, Workspace, WorkspaceRegistry,
 };
 
 use crate::changes::{parse_id, text, to_stdout, Base, Bases};
-use crate::{embed_corpus, oplog_path, resolve, with_embedder};
+use crate::{embed_corpus, oplog_path, resolve, stats, with_embedder};
 
 /// `omo dup <file.rs>...`: every pair of similar definitions in `files`.
 pub(crate) fn cmd_dup_files(files: &[PathBuf], threshold: f32, real: bool) -> anyhow::Result<()> {
@@ -52,6 +53,18 @@ struct Flag<'a> {
     left: &'a Side,
     right: &'a Side,
     score: f32,
+}
+
+impl Flag<'_> {
+    /// The flag as the trial records it (ADR-0036).
+    fn event(&self) -> FlagEvent {
+        let side = |side: &Side| FlagSide {
+            change: side.change.to_string(),
+            path: side.definition.path.clone(),
+            definition: side.definition.def.path.clone(),
+        };
+        FlagEvent::new(side(self.left), side(self.right), self.score)
+    }
 }
 
 /// `omo dup [--queue Q]`: definitions that two workspaces both newly wrote.
@@ -95,16 +108,29 @@ pub(crate) fn cmd_dup_workspaces(
             definitions.iter().map(Vec::len).sum::<usize>(),
             definitions.len()
         );
-        to_stdout(|out| write_flags(out, &flags))
+        let events: Vec<FlagEvent> = flags.iter().map(Flag::event).collect();
+        stats::record_flags(&repo, &events);
+        to_stdout(|out| write_flags(out, &flags, &events))
     })
 }
 
-fn write_flags(out: &mut dyn Write, flags: &[Flag<'_>]) -> anyhow::Result<()> {
+/// `events` has the event of each flag, in the same order.
+fn write_flags(
+    out: &mut dyn Write,
+    flags: &[Flag<'_>],
+    events: &[FlagEvent],
+) -> anyhow::Result<()> {
     if flags.is_empty() {
         writeln!(out, "no likely duplicate definitions")?;
     }
-    for Flag { left, right, score } in flags {
-        writeln!(out, "{score:.2}  {} ~ {}", label(left), label(right))?;
+    for (Flag { left, right, score }, event) in flags.iter().zip(events) {
+        let id = stats::short(&event.id);
+        writeln!(
+            out,
+            "{score:.2}  {} ~ {}  [{id}]",
+            label(left),
+            label(right)
+        )?;
     }
     Ok(())
 }

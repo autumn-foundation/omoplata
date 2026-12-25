@@ -46,6 +46,9 @@ reused or dropped its version.
    the words of two long functions fall into the same buckets and unrelated ones
    pass 0.85. The threshold stays 0.85.
 
+Every flag shown is recorded for `omo stats` (ADR-0036), under the change that has
+the definition, which in a stack may not be the one the workspace is on.
+
 `omo dup <files…>` still compares everything in the files it is given.
 
 ## Measurement

@@ -217,6 +217,10 @@ fn every_change_of_a_stack_is_compared() {
         out.contains("workspace a, change ws/a (lib.rs:load_teams)"),
         "{out}"
     );
+    // The trial records it under the change that has it, not the current one.
+    omo(f.root(), &["stats", "flags"]).stdout(predicate::str::contains(
+        "ws/a lib.rs:load_teams ~ ws/b teams.rs:read_teams",
+    ));
 }
 
 #[test]

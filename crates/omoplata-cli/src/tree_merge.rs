@@ -36,6 +36,8 @@ use omoplata_work::{
     PriorConflicts, TreeFile, TreeFiles, WorkError,
 };
 
+use crate::stats::{self, Sides};
+
 /// Why a path could not be merged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConflictKind {
@@ -152,6 +154,8 @@ pub(crate) struct MergedFile {
 /// three-way on its own. The bit always has an answer: when the sides differ,
 /// one of them equals the base (X2 and X3 in
 /// `verus/omoplata_file_kind_model.rs`).
+///
+/// Every merge of content is recorded for `omo stats`, whatever came of it.
 pub(crate) fn merge_file(
     repo: &Repository,
     path: &str,
@@ -160,8 +164,13 @@ pub(crate) fn merge_file(
     theirs: &TreeFile,
 ) -> anyhow::Result<Result<MergedFile, ConflictKind>> {
     let regular = |file: &TreeFile| file.kind.is_regular_file();
+    let sides = Sides {
+        base,
+        ours,
+        theirs: Some(theirs),
+    };
     if !ours.is_none_or(regular) || !regular(theirs) {
-        return Ok(Err(ConflictKind::Symlink));
+        return Ok(Err(unmergeable(repo, path, sides, ConflictKind::Symlink)));
     }
     // A symlink's target is not an earlier version of a file's text.
     let base = base.filter(|file| regular(file));
@@ -195,7 +204,7 @@ pub(crate) fn merge_file(
         side_term(repo, ours)?,
         side_term(repo, Some(theirs))?,
     ) else {
-        return Ok(Err(ConflictKind::Binary));
+        return Ok(Err(unmergeable(repo, path, sides, ConflictKind::Binary)));
     };
     // Every merge that reaches trunk passes the kernel's admission gate (I8): a
     // driver proposal the kernel cannot check is replaced by the kernel's own
@@ -207,12 +216,26 @@ pub(crate) fn merge_file(
             gated.proposer
         );
     }
+    let line_conflicts = omoplata_drivers::line_conflicts(&base, &left, &right);
+    stats::record_merge(repo, path, sides, line_conflicts, &gated);
     let (kind, object) = term_object(kind, gated.merged.clone());
     let id = repo.write_object(&object)?;
     Ok(Ok(MergedFile {
         file: TreeFile { kind, id },
         gated: Some(gated),
     }))
+}
+
+/// `kind`, recorded for `omo stats` as a conflict at `path` that nothing can
+/// merge (ADR-0036).
+pub(crate) fn unmergeable(
+    repo: &Repository,
+    path: &str,
+    sides: Sides<'_>,
+    kind: ConflictKind,
+) -> ConflictKind {
+    stats::record_unmergeable(repo, path, sides, &kind);
+    kind
 }
 
 /// Three-way merge of one bit: a side that differs from `base` wins.
@@ -356,8 +379,14 @@ pub(crate) fn merge_trees(
             }
             continue;
         }
+        let sides = Sides {
+            base: b,
+            ours: o,
+            theirs: t,
+        };
         let (Some(_), Some(t)) = (o, t) else {
-            conflicts.push((path.clone(), ConflictKind::ModifyDelete));
+            let kind = unmergeable(repo, path, sides, ConflictKind::ModifyDelete);
+            conflicts.push((path.clone(), kind));
             continue;
         };
         match merge_file(repo, path, b, o, t)? {
@@ -372,7 +401,13 @@ pub(crate) fn merge_trees(
         }
     }
     for (file, nested) in file_directory_collisions(&result) {
-        conflicts.push((file, ConflictKind::FileDirectory));
+        let sides = Sides {
+            base: base.get(&file),
+            ours: ours.get(&file),
+            theirs: theirs.get(&file),
+        };
+        let kind = unmergeable(repo, &file, sides, ConflictKind::FileDirectory);
+        conflicts.push((file, kind));
         conflicts.push((nested, ConflictKind::FileDirectory));
     }
     conflicts.sort_by(|a, b| a.0.cmp(&b.0));
@@ -429,7 +464,13 @@ pub(crate) fn rebase_tree(
                 }
             }
             (None, _) => {
-                blocked.push((path.clone(), ConflictKind::ModifyDelete));
+                let sides = Sides {
+                    base: b,
+                    ours: o,
+                    theirs: t,
+                };
+                let kind = unmergeable(repo, path, sides, ConflictKind::ModifyDelete);
+                blocked.push((path.clone(), kind));
                 None
             }
         };
@@ -438,7 +479,13 @@ pub(crate) fn rebase_tree(
         }
     }
     for (file, _) in file_directory_collisions(&result) {
-        blocked.push((file, ConflictKind::FileDirectory));
+        let sides = Sides {
+            base: base.get(&file),
+            ours: onto.get(&file),
+            theirs: tip.get(&file),
+        };
+        let kind = unmergeable(repo, &file, sides, ConflictKind::FileDirectory);
+        blocked.push((file, kind));
     }
     if blocked.is_empty() {
         return Ok(Ok(build_tree(repo, &result)?));
