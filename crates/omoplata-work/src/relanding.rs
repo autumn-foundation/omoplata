@@ -51,6 +51,18 @@ pub struct ChangeOrigin<'a> {
     pub held: Option<CommitId>,
 }
 
+/// The tree that `change` was started from, if it is another change's work
+/// (`omo workspace add --from`), landed or not.
+///
+/// The log says what the working copy first held, not where that came from. It
+/// is another change's if that change had the same tree before.
+#[must_use]
+pub fn copied_from(log: &OpLog, change: &ChangeId) -> Option<CommitId> {
+    let (seq, start) = log.start_of(change.as_str())?;
+    let is_copy = start.is_copy(change.as_str(), seq, &log.graph());
+    start.held.filter(|_| is_copy)
+}
+
 /// Choose `change`'s merge base for a fold onto `queue`, given the live `refs`
 /// of `log`, and find what it held.
 ///

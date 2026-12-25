@@ -101,7 +101,9 @@ pub use queue::{
     ApprovalShortfall, BatchGates, LandResult, QueueGates, QueuePolicy, QueueRegistry,
     WHOLE_FILE_SUPPORT,
 };
-pub use relanding::{change_origin, deleted_paths, trivial_merge, ChangeBase, ChangeOrigin};
+pub use relanding::{
+    change_origin, copied_from, deleted_paths, trivial_merge, ChangeBase, ChangeOrigin,
+};
 pub use remote::{copy_closure, Remote, RemoteRegistry};
 pub use revset::{eval, parse, query, MapContext, RevExpr, RevsetContext};
 pub use stack::{Blocked, StackEntry, StackVerb, Version};

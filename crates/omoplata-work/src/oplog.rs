@@ -401,6 +401,11 @@ pub struct ChangeStart {
     /// [`Checkpoint::first`].
     #[serde(skip)]
     pub held: Option<CommitId>,
+    /// Whether `held` is known to be another change's work
+    /// ([`crate::copied_from`]). Only a checkpoint sets it, because expiry drops
+    /// the revision of the other change that shows it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub copied: bool,
     /// The change's landings made from this same working copy, by landed ref.
     /// One that is missing here landed content of another checkout or a push.
     /// All of them count, because undoing one makes an earlier one live again; a
@@ -418,9 +423,23 @@ impl ChangeStart {
     /// landings so far. The change still diffs from them.
     fn leave_working_copy(&mut self, held: Option<CommitId>) {
         self.held = held;
+        self.copied = false;
         for (name, tips) in std::mem::take(&mut self.landings) {
             self.earlier.entry(name).or_default().extend(tips);
         }
+    }
+
+    /// Whether `held` is another change's work: that change had the same tree
+    /// before `change` started at `seq`.
+    pub(crate) fn is_copy(&self, change: &str, seq: u64, graph: &SavedGraph) -> bool {
+        let Some(held) = &self.held else {
+            return false;
+        };
+        self.copied
+            || graph.changes().any(|(other, node)| {
+                let mut before = node.revisions.iter().filter(|r| r.seq < seq);
+                other.as_str() != change && before.any(|r| r.tree == *held)
+            })
     }
 
     /// Whether the change diffs from `tip` once that is its landing at
@@ -900,10 +919,12 @@ impl OpLog {
         // checkpoint would otherwise keep alive for nothing.
         let mut first = BTreeMap::new();
         let mut kept_starts = BTreeMap::new();
-        for (change, (_, mut start)) in starts {
+        let full_graph = self.graph();
+        for (change, (seq, mut start)) in starts {
             if !refs.contains_key(&change) {
                 continue;
             }
+            start.copied = start.is_copy(&change, seq, &full_graph);
             if let Some(held) = start.held.take() {
                 first.insert(change.clone(), held);
             }
@@ -1178,6 +1199,7 @@ fn record_start(starts: &mut BTreeMap<String, (u64, ChangeStart)>, op: &Operatio
                     let start = ChangeStart {
                         restarted: start.restarted,
                         held: start.held.clone(),
+                        copied: start.copied,
                         ..ChangeStart::default()
                     };
                     (*seq, start)

@@ -156,7 +156,7 @@ fn duplicate_flags_are_recorded_once_and_judged() {
     let dir = repo();
     let root = dir.path();
     let sum = |name: &str| {
-        format!("fn {name}(v: &[i32]) -> i32 {{\n    let mut t = 0;\n    for x in v {{\n        t += x;\n    }}\n    t\n}}\n")
+        format!("fn {name}(v: &[i32]) -> i32 {{\n    let mut t = 0;\n    for x in v {{\n        if *x > 0 {{\n            t += x;\n        }}\n    }}\n    println!(\"the total is {{t}}\");\n    t\n}}\n")
     };
     submit(root, "a", &[("a.rs", &sum("alpha"))]);
     submit(root, "b", &[("b.rs", &sum("beta"))]);

@@ -1158,7 +1158,7 @@ the remaining two are deliberate omissions, not pending work:
 | *(no analog)* | `omo admit <base> <left> <right>` | Direct kernel admission with a commutation witness. |
 | `git diff --name-only --diff-filter=U` | `omo conflicts --repo .` | Carried conflict values in the landed queue heads; exit 3 if any, `--json` for scripts. |
 | `git mergetool` / `git checkout --ours/--theirs` | `omo resolve show/apply` | Base/onto/mine for one definition; `apply --take onto\|mine` or `--with <file>` records, lands and verifies the resolution. |
-| *(no analog)* | `omo dup <files…>` | Flags likely duplicate definitions across files. |
+| *(no analog)* | `omo dup` | Flags work that two workspaces are both doing (§6). |
 | `git fsck` | `omo verify [--git <dir>]` | Reads and hashes every named object, and checks bridged commits against what landed (ADR-0036). |
 | *(no analog)* | `omo stats` | Conflicts resolved per tier, correct duplicate flags, corruption (ADR-0036). |
 | *(no analog)* | `omo similar <query> <files…>` | Semantic ranking of definitions by a query. |
@@ -1737,8 +1737,25 @@ fn Rectangle::area (lines 7-9)
 fn helper (lines 12-14)
 ```
 
-The same definition-awareness powers the semantic layer. `dup` flags two agents
-implementing the same thing *before* they textually collide, and `similar` ranks
+The same definition-awareness powers the semantic layer. `omo dup` flags two
+agents implementing the same thing *before* they textually collide:
+
+```console
+$ omo dup --repo .
+compared 14 new definition(s) in 2 workspace(s)
+0.93  workspace alice (src/teams.rs:load_teams) ~ workspace bob (src/lib.rs:Teams::read)  [3f2a91bc]
+```
+
+It compares only the Rust definitions that each workspace newly wrote since its
+base (the one `omo status` names), in every change of its stack. Definitions that
+a workspace edited, moved, or took over with `--from` are not new, and test
+functions and definitions under 20 words are left out (ADR-0038). Once one of the
+two lands, it is no longer in flight and the pair is not shown.
+
+The id at the end is for `omo stats judge 3f2a91bc correct` (or `wrong`), which
+says whether the flag was right (ADR-0036).
+
+Given files, `dup` compares every definition in them, and `similar` ranks
 definitions against a query. With the default offline embedder:
 
 ```console

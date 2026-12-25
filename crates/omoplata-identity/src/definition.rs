@@ -108,6 +108,8 @@ pub struct Definition {
     pub byte_range: std::ops::Range<usize>,
     /// SHA-256 (hex) of the definition's source text.
     pub body_hash: String,
+    /// Whether an attribute marks it as a test (`#[test]`, `#[tokio::test]`, …).
+    pub is_test: bool,
 }
 
 /// Hash a slice of source text to a lowercase hex SHA-256 digest.
@@ -226,6 +228,30 @@ pub fn parses_cleanly(source: &str) -> Result<bool, IdentityError> {
     Ok(!tree.root_node().has_error())
 }
 
+/// The last path segment of the attributes that make a function a test.
+const TEST_ATTRIBUTES: [&str; 4] = ["test", "rstest", "test_case", "quickcheck"];
+
+/// Whether one of the attributes in front of `node` marks it as a test.
+fn is_test(node: Node, source: &str) -> bool {
+    std::iter::successors(node.prev_named_sibling(), Node::prev_named_sibling)
+        .take_while(|n| {
+            matches!(
+                n.kind(),
+                "attribute_item" | "line_comment" | "block_comment"
+            )
+        })
+        .filter(|n| n.kind() == "attribute_item")
+        .any(|n| {
+            // `#[a::b(args)]` or `#[a::b = value]`: the path before the rest.
+            let text = node_text(n, source).trim_start_matches(['#', '[', ' ']);
+            let end = text
+                .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+                .unwrap_or(text.len());
+            let last = text[..end].rsplit("::").next().unwrap_or("");
+            TEST_ATTRIBUTES.contains(&last)
+        })
+}
+
 /// Recursively collect definitions under `node`, qualifying names with `prefix`.
 fn collect(node: Node, source: &str, prefix: &str, out: &mut Vec<Definition>) {
     let mut cursor = node.walk();
@@ -244,6 +270,7 @@ fn collect(node: Node, source: &str, prefix: &str, out: &mut Vec<Definition>) {
                     name,
                     byte_range: child.byte_range(),
                     body_hash: body_hash(child, source),
+                    is_test: is_test(child, source),
                 });
                 // Descend into containers to find nested definitions, extending
                 // the qualified-name prefix with this definition's path.
@@ -603,6 +630,22 @@ impl Point {
     }
 
     #[test]
+    fn test_attributes_mark_the_definition_they_are_on() {
+        let src = "#[test]\n/// Docs.\n#[ignore]\nfn a() {}\n\
+            #[tokio::test(flavor = \"x\")]\nasync fn b() {}\n\
+            fn plain() {}\n\
+            #[cfg(test)]\nmod tests { fn helper() {} #[rstest] fn c() {} }\n\
+            #[inline]\nfn test() {}\n";
+        let defs = extract_definitions(src).unwrap();
+        let tests: Vec<&str> = defs
+            .iter()
+            .filter(|d| d.is_test)
+            .map(|d| d.path.as_str())
+            .collect();
+        assert_eq!(tests, ["a", "b", "tests::c"]);
+    }
+
+    #[test]
     fn unchanged_modified_added_deleted() {
         let old_src = "fn a() { let x = 1; }\nfn gone() {}\n";
         let new_src = "fn a() { let x = 1; }\nfn b() { let y = 2; }\n";
@@ -652,6 +695,7 @@ impl Point {
             name: name.to_owned(),
             byte_range: 0..0,
             body_hash: "h".to_owned(),
+            is_test: false,
         };
         let a = g.add(def("a"));
         let b = g.add(def("b"));
