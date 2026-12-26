@@ -524,7 +524,7 @@ That the walk ends is not modelled: each object is expanded once. The shipping c
 (`crates/omoplata-git/src/reach.rs`) is guarded by `crates/omoplata-git/tests/reach.rs`, which removes
 each object of a repository in turn.
 
-`omoplata_publish_model.rs` — verified as **`15 verified, 0 errors`**, with no `assume` / `admit` /
+`omoplata_publish_model.rs` — verified as **`18 verified, 0 errors`**, with no `assume` / `admit` /
 `external_body`. It models publishing changes to pull request branches that others commit to as well
 (ADR-0037).
 
@@ -536,6 +536,7 @@ each object of a repository in turn.
 | **O4** a refused publish changes nothing, and a pull ends the refusal | `o4_*` | fully proven |
 | **O5** the published content is main with the changes' edits and nothing else | `o5_*` | fully proven |
 | **O6** after an update, the workspace is what gets published | `o6_*` | fully proven |
+| **O7** a checked pull publishes what others committed, and one into the top of a stack passes the check | `o7_*` | fully proven |
 
 The merge driver is opaque, and so is the set of changes a branch was published from. The shipping code
 (`crates/omoplata-cli/src/publish.rs`, `rebase_onto` in `crates/omoplata-work/src/stack.rs`) is guarded

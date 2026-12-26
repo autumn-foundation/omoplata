@@ -1446,7 +1446,9 @@ branch gets another commit, so a push never needs `--force`.
   update`, resolve the conflict in the workspace, and publish again.
 - **Someone pushed to the branch.** Publish refuses rather than take their commit
   off. `git fetch`, then `omo git pull . -b parser` merges it into your change. The
-  same command continues a branch in a new omo repository.
+  same command continues a branch in a new omo repository. If the branch holds
+  several changes and another one would undo their commit, the pull is refused:
+  `omo switch` to the topmost change, or the one with the edit, and pull there.
 - **The pull request was merged.** `git fetch --prune`, import, delete the local
   branch, and start a new workspace from trunk.
 

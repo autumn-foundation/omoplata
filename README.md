@@ -296,7 +296,7 @@ shipped** — recorded here so the reductions stay honest:
 - **Pull requests are a first-class way out (ADR-0037).** Where git's `main` is
   the authority, `omo git publish` puts one change on one branch, `omo git pull`
   takes review commits back, and `omo update` follows `main`. This repository is
-  developed that way ([`docs/daily-use.md`](docs/daily-use.md)). O1-O6 are
+  developed that way ([`docs/daily-use.md`](docs/daily-use.md)). O1-O7 are
   Verus-checked.
 - **Conflicts-as-values propagate through the merge path** (§5.4, P3): the Rust
   structural driver merges at definition granularity **recursing into

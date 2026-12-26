@@ -20,9 +20,12 @@
 //       they did not edit, the edit where only they did -> `o5_*`
 //   O6  after an update the change applies to that main exactly, so the conflicts
 //       resolved in the workspace are resolved in the branch -> `o6_*`
+//   O7  a pull that passes its check publishes what others committed, even if a
+//       change above the one it went into makes the edit they took back; one into
+//       the top of the stack passes -> `o7_*`
 //
 // Commits are numbered in the order they are made, and a content is an opaque int.
-// O5 and O6 look at one path at a time, as `omoplata_stack_model.rs` does, and
+// O5 to O7 look at one path at a time, as `omoplata_stack_model.rs` does, and
 // `drive` is whatever the merge driver makes of a real three-way merge. The
 // shipping functions (`plan`, `apply`, `cmd_publish` and `cmd_pull` in
 // `crates/omoplata-cli/src/publish.rs`, `rebase_onto` in
@@ -383,6 +386,81 @@ pub proof fn o6_an_update_publishes_the_same(floor: int, main: int, tip: int)
     assert(b.last() == (floor, tip));
     assert(apply(main, a.drop_last()) == main);
     assert(apply(main, b.drop_last()) == main);
+}
+
+/// The check of `cmd_pull`: with `after`, the changes publish the merge of the
+/// branch (`theirs`, from `base`) and what they published `before`.
+pub open spec fn pull_check(
+    main: int,
+    before: Seq<(int, int)>,
+    after: Seq<(int, int)>,
+    base: int,
+    theirs: int,
+) -> bool {
+    apply(main, after) == merge(base, theirs, apply(main, before))
+}
+
+/// If nobody edited in omo since, the next publish leaves the branch as it is.
+pub proof fn o7_a_checked_pull_publishes_what_others_committed(
+    main: int,
+    before: Seq<(int, int)>,
+    after: Seq<(int, int)>,
+    theirs: int,
+)
+    requires
+        pull_check(main, before, after, apply(main, before), theirs),
+    ensures
+        apply(main, after) == theirs,
+{
+}
+
+/// Why there is a check: the upper of two changes makes an edit, someone takes it
+/// back on the branch, and the pull goes into the lower one. That never had the
+/// edit, so nothing changes, and a publish would put the edit back.
+pub proof fn o7_without_the_check_an_edit_comes_back(main: int, edit: int)
+    requires
+        main != edit,
+    ensures
+        ({
+            let stack = seq![(main, main), (main, edit)];
+            &&& apply(main, stack) == edit
+            &&& merge(edit, main, stack[0].1) == stack[0].1
+            &&& !pull_check(main, stack, stack, edit, main)
+        }),
+{
+    let stack = seq![(main, main), (main, edit)];
+    assert forall|i: int| 0 < i < stack.len() implies (#[trigger] stack[i]).0 == stack[i
+        - 1].1 by {}
+    o5_a_whole_stack_is_its_top(main, stack);
+    assert(stack.last() == (main, edit));
+}
+
+/// A refusal always has a way out: a pull into the top of a stack on this main.
+pub proof fn o7_a_pull_into_the_top_passes(
+    main: int,
+    stack: Seq<(int, int)>,
+    base: int,
+    theirs: int,
+)
+    requires
+        stack.len() > 0,
+        stack[0].0 == main,
+        forall|i: int| 0 < i < stack.len() ==> (#[trigger] stack[i]).0 == stack[i - 1].1,
+    ensures
+        ({
+            let (from, tip) = stack.last();
+            let after = stack.update(stack.len() - 1, (from, merge(base, theirs, tip)));
+            pull_check(main, stack, after, base, theirs)
+        }),
+{
+    let (from, tip) = stack.last();
+    let after = stack.update(stack.len() - 1, (from, merge(base, theirs, tip)));
+    assert forall|i: int| 0 < i < after.len() implies (#[trigger] after[i]).0 == after[i
+        - 1].1 by {
+        assert(stack[i].0 == stack[i - 1].1);
+    }
+    o5_a_whole_stack_is_its_top(main, stack);
+    o5_a_whole_stack_is_its_top(main, after);
 }
 
 } // verus!
