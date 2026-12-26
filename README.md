@@ -95,6 +95,7 @@ directory); `init`/`status` take a positional path.
 | `omo stack [--workspace WS]` | Auto-snapshot working copy modifications into a tree commit (P4), leaving out files `.gitignore` excludes unless they are already tracked (ADR-0030), rebase the changes above the edited one, and show the stack (ADR-0035). | `omo stack --workspace w1` |
 | `omo switch <target> [--workspace WS] [--force]` | Repoint a workspace at another change (a teammate's `ws/<name>`, a change id, or a landed change) and materialize its live tip into the working dir — the one-liner to switch to someone's work and pull in what landed since. Refuses to clobber uncommitted edits unless `--force`; ignored files stay on disk. | `omo switch ws/agent-2 --workspace agent-1` |
 | `omo new [name] [--workspace WS]` | Start a new change on top of the current one. Edits from then on go into it. | `omo new parser` |
+| `omo update [--workspace WS] [--queue Q]` | Replay the workspace's stack onto the queue as it is now, bringing in what landed or was imported since it was started. Exits 3 if a change now carries conflict values (ADR-0037). | `omo update` |
 | `omo absorb [change...] [--all]` | Move the edits made since the last snapshot (`--all`: every edit in the current change) into the change below that last touched the definition, or that wrote the lines around them. What belongs to no single change stays, with the reason. Files on disk do not change. | `omo absorb` |
 | `omo reorder <index>` | Swap the changes at `index` and `index + 1`, counted from 0 at the bottom. Exits 3 if a change now carries conflict values. | `omo reorder 0` |
 | `omo split <path...> [--change C] [--name N]` | Keep the edits to the paths in the change and move the rest into a new change on top of it. | `omo split src/lexer.rs` |
@@ -165,6 +166,8 @@ directory); `init`/`status` take a positional path.
 | `omo git import <git-dir> [--repo DIR] [--trunk REF] [--merge]` | Enforce the gate, walk the commit graph from refs, and import every reachable object (commits/tags/trees/blobs). Shallow clones import with their boundary as roots. Records each git ref as a `git/*` omo ref in the op log, saves the git ↔ omo id map, and seeds an empty `trunk` from `HEAD`. With `--merge`, a trunk that diverged from git is merged with the tip through the kernel gate (exit 1 on conflict, ADR-0014). | `omo git import path/.git --merge` |
 | `omo git id <git-oid> [--repo DIR]` | Print the omo id of an imported or bridged git object (a commit's is its root tree). | `omo git id 3cc9b85` |
 | `omo git bridge <git-dir> [--queue Q] [--branch B] [--author "N <e>"]` | Write omo landings into a git repo as commits on `omo/<queue>`, fast-forward only and incremental (a merged git commit becomes a second parent); then `omo git push`. | `omo git bridge . && omo git push ../origin.git omo/trunk:main` |
+| `omo git publish <git-dir> [change...] --branch B [-m MSG]` | Write changes that have not landed as a commit on a git branch, for a pull request: their edits on top of the main that trunk was imported from. Publishing again adds a commit. Refused if the branch has content omo does not hold; exits 1 on a conflict with main (ADR-0037). | `omo git publish . -b parser` |
+| `omo git pull <git-dir> --branch B [--workspace WS]` | Merge what others committed to a pull request branch into the workspace's change, or continue a branch this repository never saw. | `omo git pull . -b parser` |
 | `omo git push <repo> <refspec>... [--from GIT-DIR] [--force]` | Push git refs over the wire protocol (pkt-line + `receive-pack`, local transport, ADR-0005): sends only the objects the remote lacks in a v2 packfile and prints git's per-ref report. A branch only fast-forwards and an existing tag never moves unless the refspec has `+` or `--force`; exit 1 if any ref is rejected. `:<dst>` deletes. | `omo git push ../origin.git omo/trunk:main` |
 | `omo git log <git-dir>` | Print the imported commit graph newest-first as `<short-oid> <subject>  (parents: …)`. | `omo git log path/.git` |
 | `omo git export <git-dir> <out-dir>` | Import then exact-mode export every object back out as loose objects; prints `exported N objects; round-trip vs source: PASS/FAIL`. | `omo git export path/.git out/` |
@@ -290,6 +293,11 @@ shipped** — recorded here so the reductions stay honest:
   as values, `omo absorb` / `reorder` / `split` / `fold` rewrite the stack, and a
   change can land before the ones below it. J1-J10 are Verus-checked. A push does
   not carry the stack, only the trees.
+- **Pull requests are a first-class way out (ADR-0037).** Where git's `main` is
+  the authority, `omo git publish` puts one change on one branch, `omo git pull`
+  takes review commits back, and `omo update` follows `main`. This repository is
+  developed that way ([`docs/daily-use.md`](docs/daily-use.md)). O1-O6 are
+  Verus-checked.
 - **Conflicts-as-values propagate through the merge path** (§5.4, P3): the Rust
   structural driver merges at definition granularity **recursing into
   `impl`/`mod`/`trait` members**, carries pre-existing conflict values through

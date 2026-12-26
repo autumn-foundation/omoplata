@@ -72,6 +72,10 @@ enum Task {
         /// Test this `omo` binary instead of building one.
         #[arg(long)]
         omo: Option<PathBuf>,
+        /// The git repository whose `HEAD` to use. Needed in an omo workspace,
+        /// which has no `.git`.
+        #[arg(long)]
+        git: Option<PathBuf>,
     },
     /// Do random work with `omo` and compare every result with a model.
     Fuzz(fuzz::Options),
@@ -136,7 +140,7 @@ fn run(task: Task) -> Result<()> {
         Task::Test => check::test(),
         Task::Coverage { fail_under, lcov } => check::coverage(fail_under, lcov.as_deref()),
         Task::Validate => validate::run(),
-        Task::Dogfood { omo } => dogfood::run(omo.as_deref()),
+        Task::Dogfood { omo, git } => dogfood::run(omo.as_deref(), git.as_deref()),
         Task::Fuzz(options) => fuzz::run(&options),
         Task::RoundTrip(options) => round_trip::run(&options),
         Task::ReportFindings { dir, dry_run } => {
@@ -172,6 +176,7 @@ mod tests {
             "cargo-xtask validate",
             "cargo-xtask dogfood",
             "cargo-xtask dogfood --omo target/release/omo",
+            "cargo-xtask dogfood --git ../omoplata",
             "cargo-xtask fuzz --minutes 45",
             "cargo-xtask fuzz --minutes 2 --seed 1",
             "cargo-xtask fuzz --replay case.txt",

@@ -90,6 +90,7 @@ pub use landing::{
 };
 pub use oplog::{
     safe_horizon, AuthoredBase, ChangeStart, Checkpoint, ExpireStats, OpKind, OpLog, Operation,
+    PUBLISHED_PREFIX,
 };
 pub use prior_conflicts::PriorConflicts;
 pub use provenance::{

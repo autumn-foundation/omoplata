@@ -1,5 +1,5 @@
 //! Working on a stack of changes (§5.9, ADR-0035): `omo stack`, `new`,
-//! `reorder`, `split` and `fold`, and the snapshot that amends a change and
+//! `update`, `reorder`, `split` and `fold`, and the snapshot that amends a change and
 //! replays the ones above it. `omo absorb` is in [`crate::absorb`].
 //!
 //! The rules of each verb are in [`omoplata_work::stack`]. This module finds the
@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use omoplata_identity::{ChangeId, CommitId};
 use omoplata_store::{ObjectId, Repository};
-use omoplata_work::stack::{fold, in_step, insert, reorder, split, sync};
+use omoplata_work::stack::{fold, in_step, insert, rebase_onto, reorder, split, sync};
 use omoplata_work::{
     build_tree, flatten_values, AuthoredBase, Blocked, ChangeNode, OpKind, OpLog, QueueRegistry,
     SavedGraph, StackEntry, StackVerb, TreeFiles, Workspace, WorkspaceRegistry,
@@ -368,7 +368,7 @@ pub(crate) fn finish(
 }
 
 /// Exit code 3 if a verb left new conflict values in the stack (ADR-0011).
-const fn exit_code(conflicts: bool) -> i32 {
+pub(crate) const fn exit_code(conflicts: bool) -> i32 {
     if conflicts {
         exit::CARRIED
     } else {
@@ -494,6 +494,56 @@ pub(crate) fn cmd_new(
     })?;
     println!("started change {new} on top of {below} in workspace {ws}");
     Ok(exit::OK)
+}
+
+/// `omo update` — replay the workspace's stack onto the queue as it is now
+/// (ADR-0037).
+pub(crate) fn cmd_update(
+    repo: Option<PathBuf>,
+    workspace: Option<&str>,
+    queue: &str,
+) -> anyhow::Result<i32> {
+    let repo = Repository::open(resolve(repo)?)?;
+    let updated = transact(&repo, |tx| {
+        let ready = ready(tx, workspace)?;
+        for entry in &ready.entries {
+            require_draft(tx, &entry.change, "update")?;
+        }
+        let head = Bases::load(tx.repo, queue)?
+            .with_log(tx.log.clone())
+            .now()?;
+        let head = head.with_context(|| format!("nothing has landed on {queue} yet"))?;
+        let onto = CommitId::new(head.to_string());
+        let floor = floor(tx, queue, &ready.entries[0])?;
+        let mut after = ready.entries.clone();
+        let blocked = rebase_onto(&mut after, &floor, &onto, merge_in(tx.repo))?;
+        if let Some(Blocked { change, reason }) = blocked {
+            anyhow::bail!(
+                "{change} does not apply to {queue} as it is now: {reason}. Make those files \
+                 match {queue} in the workspace first (nothing was changed)"
+            );
+        }
+        if after[0].tip == ready.entries[0].tip && floor == onto {
+            return Ok(None);
+        }
+        let (to, name) = (ready.ws.change.clone(), ready.ws.name.clone());
+        let conflicts = finish(tx, ready, StackVerb::Update { onto }, to, after.clone())?;
+        Ok(Some((after, name, conflicts)))
+    })?;
+    let Some((after, name, conflicts)) = updated else {
+        println!("already on the latest {queue}");
+        return Ok(exit::OK);
+    };
+    println!(
+        "updated [{}] in workspace {name} to the latest {queue}",
+        names(&after)
+    );
+    if conflicts {
+        eprintln!(
+            "resolve the conflicts in workspace {name}, or take the update back with `omo op undo`"
+        );
+    }
+    Ok(exit_code(conflicts))
 }
 
 /// `omo reorder <index>` — swap the changes at `index` and `index + 1`.

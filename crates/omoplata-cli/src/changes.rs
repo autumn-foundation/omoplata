@@ -67,7 +67,7 @@ impl<'a> Bases<'a> {
             let label = match below {
                 _ if landed => format!("this change's last landing on {queue}"),
                 Some(below) => format!("change {below}, which this one is stacked on"),
-                None => "the change this one was stacked on".to_owned(),
+                None => "the tree this change was last moved onto".to_owned(),
             };
             return Ok(Base {
                 held: Some(tree.clone()),
@@ -131,6 +131,11 @@ impl<'a> Bases<'a> {
             label,
             expired: false,
         })
+    }
+
+    /// The queue's merged content now.
+    pub(crate) fn now(&self) -> anyhow::Result<Option<ObjectId>> {
+        self.head(&self.log.refs_now())
     }
 
     /// The queue's merged content under `refs`: its `reconciled/` head, or the

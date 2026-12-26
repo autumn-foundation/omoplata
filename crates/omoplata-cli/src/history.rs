@@ -269,7 +269,7 @@ pub(crate) fn cmd_show(
             let label = below
                 .filter(|_| node.current() == Some(revision))
                 .map_or_else(
-                    || "the change it was stacked on".to_owned(),
+                    || "the tree it was last moved onto".to_owned(),
                     |below| format!("change {below}"),
                 );
             (Some(tree.clone()), Some(tree), label)
