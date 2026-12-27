@@ -523,3 +523,89 @@ fn what_is_read_and_written_is_checked_against_git() {
     // The import, and what the publish and the pull read.
     assert_eq!(passed("\"git import\""), 3, "{journal}");
 }
+
+/// Whatever a reviewer does and wherever it is pulled to, the next publish has
+/// it, or the pull is refused and says where to go.
+#[test]
+fn a_pull_into_any_change_of_a_stack_loses_nothing() {
+    let edits = [
+        ("lib.rs", "n = 10", "n = 1"), // takes back the lower change's edit
+        ("lib.rs", "n = 20", "n = 2"), // takes back the upper one's
+        ("lib.rs", "n = 20", "n = 21"),
+        ("lib.rs", "n = 3", "n = 30"),
+        ("notes.txt", "a\n", "A\n"),
+    ];
+    let mut refused = Vec::new();
+    for (file, from, to) in edits {
+        for target in ["ws/w", "upper"] {
+            let fix = Fixture::new();
+            fix.edit("w/lib.rs", "n = 1", "n = 10");
+            fix.ok(&["new", "upper"]);
+            fix.edit("w/lib.rs", "n = 2", "n = 20");
+            let both = ["ws/w", "upper", "-b", "pr"];
+            fix.publish(&both).success();
+            fix.git("git", &["push", "-q", "origin", "pr"]);
+            fix.push_to("pr", file, from, to);
+            let theirs = fix.git("hub", &["show", &format!("pr:{file}")]);
+            // Main moves too, elsewhere.
+            fix.push_to("main", "old.txt", "old", "new");
+            fix.sync();
+            fix.ok(&["switch", target]);
+            let pull = fix.pull("w");
+            if !pull.get_output().status.success() {
+                pull.code(2)
+                    .stderr(predicate::str::contains("pull there (nothing was changed)"));
+                refused.push((from, to, target));
+                fix.publish(&both).code(2);
+                fix.ok(&["switch", "upper"]);
+                fix.pull("w").success();
+            }
+            fix.publish(&both).success();
+            let ours = fix.show(&format!("pr:{file}"));
+            assert_eq!(ours, theirs, "{from} to {to}, pulled into {target}");
+        }
+    }
+    let upper_only = ["n = 2", "n = 21"].map(|to| ("n = 20", to, "ws/w"));
+    assert_eq!(refused, upper_only);
+}
+
+#[test]
+fn an_edit_that_repeats_an_unpublished_change_is_not_lost() {
+    let fix = Fixture::new();
+    fix.edit("w/lib.rs", "n = 1", "n = 10");
+    fix.ok(&["new", "upper"]);
+    fix.edit("w/lib.rs", "n = 2", "n = 20");
+    fix.publish(&["upper", "-b", "pr"]).success();
+    fix.git("git", &["push", "-q", "origin", "pr"]);
+    // The lower change makes this edit too, and is not on the branch.
+    fix.push_to("pr", "lib.rs", "n = 1;", "n = 10;");
+    fix.pull("w").code(2);
+    fix.ok(&["switch", "ws/w"]);
+    fix.pull("w").success();
+    fix.publish(&["upper", "-b", "pr"]).success();
+    let lib = fix.show("pr:lib.rs");
+    assert!(lib.contains("n = 10") && lib.contains("n = 20"), "{lib}");
+}
+
+#[test]
+fn an_up_to_date_publish_moves_the_local_branch() {
+    let fix = Fixture::new();
+    fix.edit("w/lib.rs", "n = 1", "n = 10");
+    fix.publish_ok("w");
+    let push = || fix.git("git", &["push", "-q", "origin", "pr"]);
+    let publish = || {
+        let up_to_date = predicate::str::contains("up to date");
+        fix.publish(&["-b", "pr"]).success().stdout(up_to_date);
+        let tip = fix.git("git", &["rev-parse", "pr"]);
+        assert_eq!(tip, fix.git("git", &["rev-parse", "origin/pr"]));
+    };
+    // Behind the remote, after a pull.
+    fix.push_to("pr", "notes.txt", "a\n", "theirs\n");
+    fix.pull("w").success();
+    publish();
+    push();
+    // Not there at all, as in a new container.
+    fix.git("git", &["branch", "-q", "-D", "pr"]);
+    publish();
+    push();
+}

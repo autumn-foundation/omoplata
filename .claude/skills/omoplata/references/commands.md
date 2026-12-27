@@ -182,5 +182,5 @@ decoding. Networked (http/ssh) transports are not implemented; use `git push`.
 |---------|--------------|
 | `omo git import <git-dir> [--trunk REF] [--merge]` | Import history and seed or fast-forward `trunk` from `REF` (`HEAD`, a branch, or `origin/main`). |
 | `omo git publish <git-dir> [change...] -b BRANCH [-m MSG] [--author A] [--workspace WS]` | Write changes that have not landed as a commit on `BRANCH`, on top of the main that trunk was imported from (ADR-0037). Default: the workspace's current change. Exit 1: conflicts with main, nothing written, run `omo update`. Exit 2 "content that omo does not hold": run `omo git pull`. |
-| `omo git pull <git-dir> -b BRANCH [--workspace WS]` | Merge what others committed to `BRANCH` into the workspace's change, or continue a branch from another omo repository. Exit 3 if it now carries conflict values. |
+| `omo git pull <git-dir> -b BRANCH [--workspace WS]` | Merge what others committed to `BRANCH` into the workspace's change, or continue a branch from another omo repository. Exit 3 if it now carries conflict values. Exit 2 "publishing would then undo": `omo switch` to the topmost change on the branch, or the one with the edit, and pull there. |
 | `omo git bridge <git-dir> [--queue Q] [--branch B]` | Write what *landed* on a queue as git commits. |

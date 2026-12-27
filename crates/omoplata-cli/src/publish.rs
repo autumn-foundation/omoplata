@@ -16,9 +16,9 @@
 //! What omo holds of a branch is the ref `git/published/<branch>`. It lives in
 //! the op log, so an `omo op undo` that takes pulled edits out of a change also
 //! takes back the claim that omo has them. The rules are proved in
-//! `verus/omoplata_publish_model.rs` (O1-O6).
+//! `verus/omoplata_publish_model.rs` (O1-O7).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -29,7 +29,9 @@ use omoplata_git::{
 };
 use omoplata_identity::{ChangeId, CommitId};
 use omoplata_store::{ObjectId, Repository};
-use omoplata_work::{flatten_values, OpLog, SavedGraph, StackVerb, WorkspaceRegistry};
+use omoplata_work::{
+    flatten_values, OpLog, SavedGraph, StackEntry, StackVerb, TreeFile, WorkspaceRegistry,
+};
 
 use crate::changes::parse_id;
 use crate::git_bridge::{load_map, signature, submission_titles, BridgeState};
@@ -240,12 +242,37 @@ fn apply(
     changes: &[ChangeId],
     main: &ObjectId,
 ) -> anyhow::Result<Result<ObjectId, String>> {
+    let tree = match compose(tx, changes, main, &[])? {
+        Ok(tree) => tree,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let files = flatten_values(tx.repo, &tree)?;
+    let conflicted = files.iter().filter(|(_, file)| file.kind.is_conflicted());
+    let paths: Vec<String> = conflicted.map(|(path, _)| path.clone()).collect();
+    if paths.is_empty() {
+        return Ok(Ok(tree));
+    }
+    Ok(Err(format!(
+        "the result has conflicts in {}",
+        name_paths(&paths)
+    )))
+}
+
+/// [`apply`], with conflicts in the tree if there are any. The changes in `now`
+/// are taken from there, and the others from the op log.
+fn compose(
+    tx: &Tx<'_>,
+    changes: &[ChangeId],
+    main: &ObjectId,
+    now: &[StackEntry],
+) -> anyhow::Result<Result<ObjectId, String>> {
     let graph = tx.log.graph();
     let mut tree = main.clone();
     for change in changes {
         let stack = graph.stack_of(change);
-        let entry = stack
+        let entry = now
             .iter()
+            .chain(&stack)
             .find(|e| e.change == *change)
             .with_context(|| format!("change {change} has no snapshot (see `omo log`)"))?;
         let base = match &entry.base {
@@ -258,16 +285,20 @@ fn apply(
             Err(reason) => return Ok(Err(format!("{change} does not apply: {reason}"))),
         };
     }
-    let files = flatten_values(tx.repo, &tree)?;
-    let conflicted = files.iter().filter(|(_, file)| file.kind.is_conflicted());
-    let paths: Vec<String> = conflicted.map(|(path, _)| path.clone()).collect();
-    if paths.is_empty() {
-        return Ok(Ok(tree));
-    }
-    Ok(Err(format!(
-        "the result has conflicts in {}",
-        name_paths(&paths)
-    )))
+    Ok(Ok(tree))
+}
+
+/// The files in which `got` is not `want`. Two conflicts are taken as the same:
+/// nothing is published until a person has settled them.
+fn lost_in(repo: &Repository, want: &ObjectId, got: &ObjectId) -> anyhow::Result<Vec<String>> {
+    let (want, got) = (flatten_values(repo, want)?, flatten_values(repo, got)?);
+    let paths: BTreeSet<&String> = want.keys().chain(got.keys()).collect();
+    let conflicted = |file: Option<&TreeFile>| file.is_some_and(|f| f.kind.is_conflicted());
+    let differs = |path: &&String| {
+        let (want, got) = (want.get(*path), got.get(*path));
+        want != got && !(conflicted(want) && conflicted(got))
+    };
+    Ok(paths.into_iter().filter(differs).cloned().collect())
 }
 
 /// The commit message: `message`, or the titles the changes were submitted with.
@@ -400,6 +431,10 @@ pub(crate) fn cmd_publish(repo: Option<PathBuf>, request: Request) -> anyhow::Re
                 let note = format!("git publish {} to {}", tip.hex(), branch.name);
                 tx.log.set_ref(branch.held_ref(), held, Some(note));
             }
+            // The tip may be known from the remote only.
+            if branch.local != Some(tip) {
+                update_branch(&git_dir, &branch.full, branch.local, tip)?;
+            }
             return Ok(Outcome::UpToDate(tip));
         }
 
@@ -509,7 +544,7 @@ pub(crate) fn cmd_pull(
     let tip = branch
         .tip
         .with_context(|| format!("there is no branch {name} in {}", git_dir.display()))?;
-    let (main, _) = main_commit(&repo, &import)?;
+    let (main, main_tree) = main_commit(&repo, &import)?;
     if import.is_ancestor(tip, main) {
         println!("nothing to pull: main has all of {name}");
         return Ok(exit::OK);
@@ -575,6 +610,33 @@ pub(crate) fn cmd_pull(
         }
         if !changes.contains(&change) {
             changes.push(change.clone());
+        }
+        // From here on omo claims to hold all of the branch, so the changes must
+        // publish what the branch and they add up to. They do not if someone
+        // took back an edit that another change makes: this one never had it.
+        order_by_stack(&tx.log.graph(), &mut changes);
+        let before = apply(tx, &changes, &main_tree)?.map_err(|reason| {
+            anyhow::anyhow!(
+                "cannot pull {name} yet: {reason}. Run `omo update` and resolve what it reports \
+                 first (nothing was changed)"
+            )
+        })?;
+        let refuse = |reason: String| {
+            anyhow::anyhow!(
+                "cannot pull {name} into {change}: {reason}. `omo switch` to the change that \
+                 has the edit, or to the topmost one on the branch, and pull there (nothing was \
+                 changed)"
+            )
+        };
+        let want = rebase_tree(&repo, &base, &theirs, &before)?;
+        let want = want.map_err(|reason| refuse(reason.to_string()))?;
+        let got = compose(tx, &changes, &main_tree, &after)?.map_err(refuse)?;
+        let lost = lost_in(&repo, &want, &got)?;
+        if !lost.is_empty() {
+            return Err(refuse(format!(
+                "publishing would then undo what the branch has in {}",
+                name_paths(&lost)
+            )));
         }
         Published::record(&repo, name, changes)?;
         let verb = StackVerb::Amend {

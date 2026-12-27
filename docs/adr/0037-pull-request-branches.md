@@ -47,7 +47,11 @@ from landing.
    branch's content. So it is refused if a reviewer, or an earlier container,
    committed content that omo does not hold. `omo git pull` merges that into the
    workspace's change. It also continues a branch in a repository that never saw
-   it, which is what a new cloud container needs.
+   it, which is what a new cloud container needs. A pull goes into one change, and
+   another change on the branch may make the very edit that someone took back. So a
+   pull is refused unless the changes then publish what the branch and they add up
+   to. One into the topmost change on the branch, or into the change that has the
+   edit, goes through.
 
 6. **What omo holds of a branch is a ref,** `git/published/<branch>`, set in the
    same undo step as the edits it speaks for. Undoing a pull also undoes the claim,
@@ -74,6 +78,7 @@ The rules are machine-checked in `verus/omoplata_publish_model.rs`:
 | O4 | A refused publish changes nothing, and a pull ends the refusal. |
 | O5 | The published content is the changes' edits and nothing else; a whole stack publishes as its top. |
 | O6 | After an update, what is in the workspace is what gets published. |
+| O7 | A pull that passes its check publishes what others committed; one into the top of a stack passes. |
 
 ## Alternatives
 
@@ -96,6 +101,6 @@ The rules are machine-checked in `verus/omoplata_publish_model.rs`:
   checks that the commit it wrote holds exactly the omo tree.
 * An older `omo` cannot read an op log that has an `omo update` in it.
 * If a commit someone else made repeats an edit that a lower, unpublished change of
-  the same stack has, a pull into an upper change leaves that edit to the lower one.
-  Publish the lower change as well.
+  the same stack has, a pull into an upper change is refused. Pull into the lower one,
+  which then joins the branch.
 * A branch whose local and remote versions diverged is refused. Fix that in git.
