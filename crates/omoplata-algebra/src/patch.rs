@@ -229,13 +229,23 @@ pub fn apply(patch: &Patch, base: &Doc) -> Result<Doc, ApplyError> {
 /// Deterministic tie-break: on equal LCS lengths, advance the `a` cursor first.
 /// This fixed choice is what makes [`diff`] canonical (I1a) — there is exactly
 /// one alignment per input pair, hence one patch.
+///
+/// The empty string that [`Doc::from_str`] leaves after the last newline is the
+/// end of the file, not a blank line, so it only matches the other end. Were it
+/// to match a blank line, an empty base would line up with a file that starts
+/// with one, and two different files would merge into both of them (issue #86).
+///
+/// PROOF OBLIGATION (EF1-EF3, Verus model `omoplata_end_of_file_model.rs`): what
+/// two sides add to the end of a file, or to an empty one, is always one region.
 pub(crate) fn lcs_matches(a: &[String], b: &[String]) -> Vec<(usize, usize)> {
     let (m, n) = (a.len(), b.len());
+    let same =
+        |i: usize, j: usize| a[i] == b[j] && (!a[i].is_empty() || (i + 1 == m) == (j + 1 == n));
     // dp[i][j] = length of the LCS of a[i..] and b[j..].
     let mut dp = vec![vec![0u32; n + 1]; m + 1];
     for i in (0..m).rev() {
         for j in (0..n).rev() {
-            dp[i][j] = if a[i] == b[j] {
+            dp[i][j] = if same(i, j) {
                 dp[i + 1][j + 1] + 1
             } else {
                 dp[i + 1][j].max(dp[i][j + 1])
@@ -246,7 +256,7 @@ pub(crate) fn lcs_matches(a: &[String], b: &[String]) -> Vec<(usize, usize)> {
     let mut res = Vec::new();
     let (mut i, mut j) = (0usize, 0usize);
     while i < m && j < n {
-        if a[i] == b[j] {
+        if same(i, j) {
             res.push((i, j));
             i += 1;
             j += 1;

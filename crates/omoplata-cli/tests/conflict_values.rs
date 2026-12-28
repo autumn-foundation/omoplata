@@ -489,3 +489,38 @@ fn a_conflicted_script_stays_executable_until_and_after_it_is_resolved() {
     assert_eq!(r.read("after", "run.sh"), "echo hey\n");
     assert!(executable(&r.wc("after").join("run.sh")));
 }
+
+#[test]
+fn two_versions_of_a_new_file_conflict_when_one_starts_with_a_blank_line() {
+    // Issue #86: they used to land as both texts, one after the other.
+    let repo = Repo::new();
+    repo.submit("base", &[("other.txt", "other\n")]);
+    repo.land("base", "trunk").success();
+    repo.checkout("one", "trunk");
+    repo.checkout("two", "trunk");
+    repo.write("one", "new.txt", "\nguard\n");
+    repo.write("two", "new.txt", "text\nguard\n");
+    for name in ["one", "two"] {
+        repo.run(&["stack", "--workspace", name]).success();
+        repo.submit_change(name);
+        repo.land(name, "trunk").success();
+    }
+    assert_eq!(repo.carried("trunk"), [("new.txt".to_owned(), None)]);
+}
+
+#[test]
+fn two_sections_added_at_the_end_conflict_when_one_starts_with_a_blank_line() {
+    let repo = Repo::new();
+    repo.submit("base", &[("doc.md", "# Title\n")]);
+    repo.land("base", "trunk").success();
+    repo.checkout("one", "trunk");
+    repo.checkout("two", "trunk");
+    repo.write("one", "doc.md", "# Title\n\nOne\n");
+    repo.write("two", "doc.md", "# Title\nTwo\n");
+    for name in ["one", "two"] {
+        repo.run(&["stack", "--workspace", name]).success();
+        repo.submit_change(name);
+        repo.land(name, "trunk").success();
+    }
+    assert_eq!(repo.carried("trunk"), [("doc.md".to_owned(), None)]);
+}

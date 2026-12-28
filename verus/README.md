@@ -66,6 +66,19 @@ never inspects a line's bytes (`diff`/`apply`/`commute` compare whole lines with
 abstraction is faithful because line-internal structure is invisible to the
 value layer.
 
+`omoplata_end_of_file_model.rs` — verified as **`8 verified, 0 errors`**, with no `assume` / `admit` /
+`external_body`. It models how `lcs_matches` treats the end of a file, which `Doc::from_str` holds as a
+last, empty line (issue #86).
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **EF1** the end of a file matches nothing but the other end | `ef1_the_end_is_not_a_blank_line` | fully proven |
+| **EF2** what a side adds at the end, or to an empty file, is one gap right before the end, so what two sides add there meets in one region | `ef2_what_is_added_at_the_end_is_one_gap` | fully proven |
+| **EF3** with plain equality, an empty base matches the blank line that a file starts with | `ef3_plain_equality_matches_a_blank_line` | fully proven |
+
+The shipping code (`crates/omoplata-algebra/src/patch.rs`) is guarded by `blank_lines_are_not_special`, which
+merges random texts with and without their blank lines spelled out.
+
 `omoplata_head_lock_model.rs` — verified as **`7 verified, 0 errors`**, with no `assume` / `admit` /
 `external_body`. It models processes that land on one queue at the same moment, and the repository
 lock (ADR-0039).
