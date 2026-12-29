@@ -363,6 +363,14 @@ fn write_text_diff(out: &mut dyn Write, old: &str, new: &str) -> anyhow::Result<
 /// Diffs only the lines between the common start and end: the line diff takes
 /// time and memory proportional to the product of the two lengths.
 pub(crate) fn line_hunks(old: &[&str], new: &[&str]) -> Vec<Hunk> {
+    // The empty string after the last newline is the end of the file, not a
+    // blank line that the common start may use up.
+    let ends = [old, new].iter().all(|lines| lines.last() == Some(&""));
+    let (old, new) = if ends {
+        (&old[..old.len() - 1], &new[..new.len() - 1])
+    } else {
+        (old, new)
+    };
     let start = old.iter().zip(new).take_while(|(a, b)| a == b).count();
     let end = old[start..]
         .iter()
@@ -370,9 +378,12 @@ pub(crate) fn line_hunks(old: &[&str], new: &[&str]) -> Vec<Hunk> {
         .zip(new[start..].iter().rev())
         .take_while(|(a, b)| a == b)
         .count();
+    // `diff` takes a last empty string for the end of the file. Where the end is
+    // cut off, put one back, or a blank line there would be taken for it.
+    let end_of_file = (ends || end > 0).then_some("");
     let middle = |lines: &[&str]| {
-        let lines = &lines[start..lines.len() - end];
-        Doc::from_lines(lines.iter().map(|l| (*l).to_owned()).collect())
+        let lines = lines[start..lines.len() - end].iter().copied();
+        Doc::from_lines(lines.chain(end_of_file).map(str::to_owned).collect())
     };
     let mut hunks = diff(&middle(old), &middle(new)).hunks().to_vec();
     for hunk in &mut hunks {
@@ -409,4 +420,42 @@ fn write_hunks(out: &mut dyn Write, hunks: &[Hunk]) -> anyhow::Result<()> {
         removed += hunk.remove.len();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hunks(old: &str, new: &str) -> Vec<(usize, Vec<String>, Vec<String>)> {
+        let (old, new): (Vec<&str>, Vec<&str>) =
+            (old.split('\n').collect(), new.split('\n').collect());
+        line_hunks(&old, &new)
+            .into_iter()
+            .map(|h| (h.base_start, h.remove, h.insert))
+            .collect()
+    }
+
+    fn lines(lines: &[&str]) -> Vec<String> {
+        lines.iter().map(|l| (*l).to_owned()).collect()
+    }
+
+    #[test]
+    fn an_added_blank_line_is_not_the_end_of_the_file() {
+        let added = lines(&["", "b"]);
+        assert_eq!(hunks("a\n", "a\n\nb\n"), [(1, vec![], added.clone())]);
+        assert_eq!(hunks("a\n\nb\n", "a\n"), [(1, added, vec![])]);
+        assert_eq!(hunks("", "\nb\n"), [(0, vec![], lines(&["", "b"]))]);
+    }
+
+    #[test]
+    fn a_blank_line_before_the_common_end_still_matches() {
+        assert_eq!(
+            hunks("a\n\nz\n", "b\n\nc\nz\n"),
+            [
+                (0, lines(&["a"]), lines(&["b"])),
+                (2, vec![], lines(&["c"]))
+            ]
+        );
+        assert_eq!(hunks("a\nb\n", "a\nb\n"), []);
+    }
 }

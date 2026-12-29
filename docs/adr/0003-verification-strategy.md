@@ -76,6 +76,12 @@ two orders therefore meet. `i5_nonvacuous` gives a concrete `+2`/`-1` pair that
 meets every precondition, and mutating the model (no delta shift in `rebase`, or
 treating two insertions at one point as separable) makes the theorem fail.
 
+**The end of a file (issue #86).** `Doc` holds the end of a file as a last, empty
+line. The diff matched it with any blank line, so two versions of a new file, or
+two additions at the end of one, merged into both texts without a conflict if one
+started with a blank line. The end now only matches the other end.
+`verus/omoplata_end_of_file_model.rs` proves this for the line diff (EF1-EF3).
+
 The scope limit is the usual one: this is a model of the algorithm shape, so
 the `disjoint_commutes_both_orders` proptest stays as the differential oracle
 for the shipping `commute`. I1a (determinism) and the rest of I8 (kernel

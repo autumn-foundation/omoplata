@@ -291,3 +291,66 @@ proptest! {
         prop_assert_eq!(fwd.conflicts.len(), bwd.conflicts.len());
     }
 }
+
+/// `text` with every blank line spelled out. What follows the last newline is
+/// not a line, so it stays empty.
+fn spell_blanks(text: &str) -> String {
+    text.split_inclusive('\n')
+        .map(|line| if line == "\n" { "blank\n" } else { line })
+        .collect()
+}
+
+#[test]
+fn an_empty_base_does_not_line_up_with_a_blank_line() {
+    // Issue #86: both sides add the file, one version starts with a blank line.
+    let merge = |base, left, right| {
+        merge3(
+            &Doc::from_str(base),
+            &Doc::from_str(left),
+            &Doc::from_str(right),
+        )
+    };
+    for (base, left, right) in [
+        ("", "\ng\n", "x\ng\n"),
+        ("", "\n\n", "x\n"),
+        // The same at the end of a file that has content.
+        ("a\n", "a\n\nb\n", "a\nx\n"),
+        ("a\n", "a\nx\n", "a\n\nb\n"),
+    ] {
+        let merged = merge(base, left, right);
+        assert_eq!(merged.conflicts.len(), 1, "{base:?} {left:?} {right:?}");
+        let docs = [base, left, right].map(Doc::from_str);
+        assert!(
+            matches!(admit(&docs[0], &docs[1], &docs[2]), Admission::Conflict(_)),
+            "the kernel admits {base:?} {left:?} {right:?}"
+        );
+    }
+}
+
+#[test]
+fn a_deletion_up_to_the_end_keeps_no_blank_line() {
+    let patch = diff(&Doc::from_str("a\n\nb\n"), &Doc::from_str("a\n"));
+    assert_eq!(patch.hunks().len(), 1);
+    assert_eq!(patch.hunks()[0].remove, ["", "b"]);
+    assert!(patch.hunks()[0].insert.is_empty());
+}
+
+proptest! {
+    // A blank line is a line like any other: spelling it out changes neither
+    // where a merge conflicts nor what it produces.
+    #[test]
+    fn blank_lines_are_not_special(
+        base in "([ab]?\n){0,5}",
+        left in "([ab]?\n){0,5}",
+        right in "([ab]?\n){0,5}",
+    ) {
+        let merge = |[b, l, r]: [&str; 3]| {
+            merge3(&Doc::from_str(b), &Doc::from_str(l), &Doc::from_str(r))
+        };
+        let plain = merge([&base, &left, &right]);
+        let spelled = [&base, &left, &right].map(|t| spell_blanks(t));
+        let spelled = merge([&spelled[0], &spelled[1], &spelled[2]]);
+        prop_assert_eq!(plain.conflicts.len(), spelled.conflicts.len());
+        prop_assert_eq!(spell_blanks(&plain.merged.to_string()), spelled.merged.to_string());
+    }
+}
