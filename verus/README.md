@@ -554,3 +554,17 @@ each object of a repository in turn.
 The merge driver is opaque, and so is the set of changes a branch was published from. The shipping code
 (`crates/omoplata-cli/src/publish.rs`, `rebase_onto` in `crates/omoplata-work/src/stack.rs`) is guarded
 by a property test, by `crates/omoplata-cli/tests/publish.rs` and by `cargo xtask dogfood`.
+
+`omoplata_additions_model.rs` — verified as **`13 verified, 0 errors`**, with no `assume` / `admit` /
+`external_body`. It models how the Markdown driver keeps what two sides added at one place
+(ADR-0040): each side's additions are a sequence of named entries.
+
+| Invariant | Theorem | Status |
+|-----------|---------|--------|
+| **MD1** each side's additions are all in the result, in that side's order, and nothing else is | `md1_additions_survive` | fully proven |
+| **MD2** no name is in the result twice, and one name with two contents always refuses the merge | `md2_*` | fully proven |
+| **MD3** swapping the sides changes at most the order | `md3_same_entries_either_way` | fully proven |
+
+Comparing only the names of entries that both sides have makes MD1 fail. Which entries have names, and
+which places are clear enough, is not modelled. The shipping code
+(`crates/omoplata-drivers/src/markdown/entries.rs`) is guarded by the unit and property tests next to it.

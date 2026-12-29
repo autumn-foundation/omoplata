@@ -143,7 +143,7 @@ directory); `init`/`status` take a positional path.
 |---------|-------------|---------|
 | `omo diff <base> <target>` | Show the line diff turning `base` into `target`, unified-ish. | `omo diff a.txt b.txt` |
 | `omo merge <base> <left> <right>` | Three-way line merge; conflicts render as markers and exit non-zero. | `omo merge base left right` |
-| `omo merge-file <base> <left> <right>` | Tier-2 driver merge chosen by extension: `.rs` uses the Rust structural driver (definition granularity, recursing into `impl`/`mod`/`trait` members); supported non-Rust files use the Mergiraf shell-out when it is on `PATH`, else the line fallback. Inputs may carry conflict values (§5.4): they ride through untouched definitions (exit 3, `carried forward`) instead of degrading the merge. | `omo merge-file base.json left.json right.json` |
+| `omo merge-file <base> <left> <right>` | Tier-2 driver merge chosen by extension: `.rs` uses the Rust structural driver (definition granularity, recursing into `impl`/`mod`/`trait` members); `.md` merges by table row, list item and section where lines conflict (ADR-0040); supported other files use the Mergiraf shell-out when it is on `PATH`, else the line fallback. Inputs may carry conflict values (§5.4): they ride through untouched definitions (exit 3, `carried forward`) instead of degrading the merge. | `omo merge-file base.json left.json right.json` |
 | `omo conflicts [<file>] [--repo DIR] [--queue Q] [--json]` | List conflict values, each pinned to the definition containing it: in a working file, or with `--repo`/`--queue` in the landed `reconciled/<queue>` heads (no workspace needed). Exit 0 = none, 3 = values present, 2 = error (ADR-0011). | `omo conflicts --repo .` |
 | `omo resolve list\|show\|apply` | Resolve carried conflict values in a queue's landed state (ADR-0011): `list` them; `show` base/onto/mine for one definition; `apply --take onto\|mine` or `--with <file>` records a `resolve` op, lands the result through the queue, and verifies it from a fresh materialization. | `omo resolve apply src/lib.rs --def greeting --take mine` |
 
@@ -203,7 +203,7 @@ never a silently wrong merge.
 | 2 | `omoplata-algebra` | Canonical diff, patch algebra, commutation checker, conflicts-as-values — the verified core. | §5.2, §5.4, §7 #2 |
 | 3 | `omoplata-identity` | Change graph, supersession, phases, and the definition graph with structural matching. | §5.3, §5.5, §7 #3 |
 | 4 | `omoplata-work` | Working model: the bi-temporal operation log, total undo, and the revset engine. | §5.6, §5.8, §7 #4 |
-| 5 | `omoplata-drivers` | Tier-2 structural merge (Rust via tree-sitter; Mergiraf shell-out for 45+ other languages) with a line/diff3 fallback — untrusted by design. | §4, §7 #5 |
+| 5 | `omoplata-drivers` | Tier-2 structural merge (Rust via tree-sitter; Markdown via `pulldown-cmark`; Mergiraf shell-out for 45+ other languages) with a line/diff3 fallback — untrusted by design. | §4, §7 #5 |
 | 6 | `omoplata-git` | Git object codec (blobs/trees/commits/tags), round-trip fidelity gate (I9), commit-graph import, and exact-mode export. | §7 #6, P8 |
 | 7 | `omoplata-sem` | Embedding pipeline, semantic search, and duplicate-work detection. | §5.7, §7 #7 |
 | 8 | `omoplata-cli` | The `omo` binary: command dispatch and the revset front-end. | §7 #8 |
@@ -349,7 +349,7 @@ shipped** — recorded here so the reductions stay honest:
   Mergiraf output with a line neither side wrote (for example the comma JSON
   needs after the previous last key) cannot be certified and is downgraded.
 - Git **packfile/delta decoding** (index v2, packfile v2/v3, `OFS_DELTA`, `REF_DELTA`) and **wire-protocol fetch over local transport** (`omo git fetch`) are implemented, closing the I9 `import → export → bit-identical` loop across both loose and packed objects. **Wire-protocol push over local transport** (`omo git push`, `receive-pack` with a whole-object packfile writer; ref-update rule and remote connectivity Verus-checked as P1-P5) is implemented too. Outstanding git future work is **networked (`http`/`ssh`) socket transports** (not offline-testable), delta compression of pushed packs, and pushing from a shallow clone to a remote that lacks the boundary commits.
-- Multi-language structural drivers **beyond Rust**, any **server/forge**, and any
+- Structural drivers for **languages beyond Rust and Markdown**, any **server/forge**, and any
   **UI beyond the CLI** are explicitly out of v1 scope.
 
 ## Development

@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 thiserror = { workspace = true }
 tempfile = "3"
+pulldown-cmark = { version = "0.13", default-features = false }
 omoplata-algebra = { workspace = true }
 omoplata-identity = { workspace = true }
 

@@ -47,7 +47,7 @@ cargo install --path crates/omoplata-cli
 
 The rest of this guide assumes `omo` is on your `PATH`.
 
-**Optional — structural merge for non-Rust files.** For `.json`, `.java`, and
+**Optional — structural merge for other files.** Rust and Markdown need nothing else. For `.json`, `.java`, and
 other supported languages, `omo` shells out to [Mergiraf](https://mergiraf.org)
 if it is on your `PATH`; otherwise it falls back to a line/diff3 merge. Install
 it once:
@@ -143,6 +143,12 @@ Note the `kernel:` line: the structural driver's answer is not taken on trust.
 The driver hands the kernel a *merge certificate* (each definition, with the
 comments and attributes in front of it, as one unit), and the kernel checks it
 before the merge counts as clean. (More on this in §6.)
+
+**Markdown** merges the same way where lines alone conflict (ADR-0040). A table row or
+a list item that one side changed merges next to one the other side changed, and rows,
+items or sections that both sides added at one place all stay if they have different
+names: a first cell, a heading, or bold text, code or a link at the start. Two rows with
+one id, two additions without names and new steps of a numbered list still conflict.
 
 **Track a definition across a rename** (git sees a modified line; `omo` sees a
 renamed definition):
@@ -1888,8 +1894,8 @@ what is not yet the real thing:
   the shipping code, not yet proven. The Verus module checks a faithful model of
   the algorithm; the shipping functions stay trusted-by-testing with the proptests
   as their differential oracle.
-- **Structural merge coverage.** Tier-2 structural merge is Rust-native; other
-  languages go through Mergiraf when it is on `PATH`, else a line/diff3 fallback.
+- **Structural merge coverage.** Tier-2 structural merge is native for
+  Rust and Markdown (ADR-0040); other languages go through Mergiraf when it is on `PATH`, else a line/diff3 fallback.
   Mergiraf's output is admitted only when a line-aligned certificate explains it
   (ADR-0013 §4); output with a line neither side wrote is downgraded.
 - **AletheiaDB is external-by-design.** The bi-temporal storage engine is an
