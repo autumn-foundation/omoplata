@@ -142,7 +142,9 @@ fn gamma() -> i32 {
 Note the `kernel:` line: the structural driver's answer is not taken on trust.
 The driver hands the kernel a *merge certificate* (each definition, with the
 comments and attributes in front of it, as one unit), and the kernel checks it
-before the merge counts as clean. (More on this in §6.)
+before the merge counts as clean. (More on this in §6.) `use` declarations next to
+each other merge one by one too; two edits of the same list still conflict
+(ADR-0041).
 
 **Markdown** merges the same way where lines alone conflict (ADR-0040). A table row or
 a list item that one side changed merges next to one the other side changed, and rows,

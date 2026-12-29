@@ -31,7 +31,7 @@ use omoplata_algebra::{
 
 use pulldown_cmark::HeadingLevel;
 
-use crate::{DriverError, DriverOutput, LineDriver, MergeDriver, MergeInput};
+use crate::{lines_add_up, DriverError, DriverOutput, LineDriver, MergeDriver, MergeInput};
 use entries::{merge_blocks, Merged, Piece, Texts};
 use parse::{Kind, Name, Text};
 
@@ -237,26 +237,6 @@ fn settle_span(texts: &Texts, from: Cut, until: Cut) -> Option<Vec<Merged>> {
     lines_add_up([&base, &left, &right], &text).then_some(merged)
 }
 
-/// Whether each line is in the result as often as both sides' changes make it.
-///
-/// One side can put a line in another kind of block, for example by opening a
-/// `<div>` above it. As blocks, that is a deletion and an addition, and what the
-/// other side did to the line is not seen to concern the addition.
-fn lines_add_up(versions: [&str; 3], merged: &str) -> bool {
-    let mut counts: HashMap<&str, [usize; 4]> = HashMap::new();
-    for (k, text) in versions.into_iter().chain([merged]).enumerate() {
-        for line in text.lines().filter(|line| !line.trim().is_empty()) {
-            counts.entry(line).or_default()[k] += 1;
-        }
-    }
-    counts.values().all(|[base, left, right, merged]| {
-        // Both sides' changes add up, unless both made the same one.
-        let sum = (left + right).saturating_sub(*base);
-        let same = *left.max(right);
-        (sum.min(same)..=sum.max(same)).contains(merged)
-    })
-}
-
 /// The claim that these pieces, in this order, are the merge.
 fn certificate(texts: &Texts, pieces: &[&Piece]) -> MergeCertificate {
     let mut order = [0, 1, 2].map(|_| vec![0; pieces.len()]);
@@ -406,8 +386,14 @@ fn marks_of(kind: Kind, text: &str) -> Vec<Mark> {
 fn repeats_a_name(merged: &Text, texts: &Texts) -> bool {
     let counts = texts.each_ref().map(name_counts);
     name_counts(merged).iter().any(|(path, count)| {
-        let most = counts.iter().filter_map(|c| c.get(path)).max();
-        most.is_some_and(|most| count > most)
+        let exact = counts.iter().filter_map(|c| c.get(path)).max();
+        // Each side can rename another heading above a name, and then no version
+        // has the path. The sections it can have been in stand in for it.
+        let most = exact.or_else(|| {
+            let alike = counts.iter().flatten().filter(|(p, _)| ends_alike(p, path));
+            alike.map(|(_, count)| count).max()
+        });
+        *count > most.copied().unwrap_or(1)
     })
 }
 
@@ -434,9 +420,18 @@ fn labels_hold(merged: &Text, texts: &Texts) -> bool {
         })
 }
 
+/// Whether two paths are for one name, below equally many headings.
+fn ends_alike(a: &Path, b: &Path) -> bool {
+    let same_heading = || a.0.last() == b.0.last();
+    a.0.len() == b.0.len() && a.1 == b.1 && (a.1.is_some() || same_heading())
+}
+
+/// The headings above a paragraph and its name, or a section's own heading last.
+type Path = (Vec<String>, Option<Name>);
+
 /// How often each name is used. A name is known with the headings above it, so
 /// two sections can each have their own "Notes".
-fn name_counts(text: &Text) -> HashMap<(Vec<String>, Option<Name>), usize> {
+fn name_counts(text: &Text) -> HashMap<Path, usize> {
     let mut above: Vec<(HeadingLevel, String)> = Vec::new();
     let mut out = HashMap::new();
     for block in &text.blocks {
