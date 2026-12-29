@@ -420,3 +420,31 @@ fn an_old_repository_merges_diverged_git_work_without_losing_modes() {
         assert_eq!(f.mode(path), mode, "{path}");
     }
 }
+
+#[test]
+fn a_file_left_by_a_killed_omo_is_gone_after_the_next_snapshot() {
+    // Issue #87: it stayed in the working copy for good.
+    let dir = tempfile::tempdir().unwrap();
+    let (root, wc) = (dir.path().join("repo"), dir.path().join("wc"));
+    let omo = |args: &[&str]| {
+        Command::cargo_bin("omo")
+            .unwrap()
+            .args(args)
+            .args(["--repo", root.to_str().unwrap()])
+            .assert()
+            .success();
+    };
+    Command::cargo_bin("omo")
+        .unwrap()
+        .args(["init", root.to_str().unwrap()])
+        .assert()
+        .success();
+    std::fs::create_dir(&wc).unwrap();
+    std::fs::write(wc.join("a.txt"), "a\n").unwrap();
+    let left = wc.join(".omo-mode-probe-4242-0");
+    std::fs::write(&left, "").unwrap();
+    omo(&["workspace", "add", "w", wc.to_str().unwrap()]);
+    omo(&["stack", "--workspace", "w"]);
+    assert!(!left.exists());
+    assert_eq!(std::fs::read_to_string(wc.join("a.txt")).unwrap(), "a\n");
+}

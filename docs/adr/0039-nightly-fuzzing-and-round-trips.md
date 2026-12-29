@@ -38,8 +38,10 @@ asking `omo`, and if a failure can be seen again.
    repository and the commit.
 
 5. **`nightly.yml` runs both and files what they find as issues.** The title names
-   the broken promise, not the case, so a bug found every night has one issue. A
-   pull request that changes the tools runs them on fixed seeds and files nothing.
+   the broken promise, not the case, so a bug found every night has one issue. Two
+   bugs can break the same promise, so a case whose title is already open becomes a
+   comment there. A pull request that changes the tools runs them on fixed seeds and
+   files nothing.
 
 6. **A landing reads the queue's head under the lock it writes it with.** This is
    the first bug the fuzzer found. `land`, `push`, `backport` and `reconcile` read

@@ -17,7 +17,7 @@ runs the same on Linux, macOS and Windows runners. See ADR-0028.
 | `cargo xtask dogfood [--omo PATH] [--git DIR]` | import, edit, land, backport, bridge, push and publish this repository's `HEAD` with `omo`, comparing each result with git | `ci.yml` / `dogfood` |
 | `cargo xtask fuzz [--minutes M] [--seed S] [--replay FILE]` | random work by two agents on small repositories, every result compared with a model | `nightly.yml` / `fuzz` |
 | `cargo xtask round-trip [--repo URL [--at COMMIT]]` | real repositories from git to `omo` and back, compared with git | `nightly.yml` / `round-trip` |
-| `cargo xtask report-findings [--dry-run]` | file what the two tasks above found as GitHub issues, once each | `nightly.yml` / both |
+| `cargo xtask report-findings [--dry-run]` | file what the two tasks above found as GitHub issues; a title that is already open gets a comment | `nightly.yml` / both |
 | `cargo xtask mergiraf [--install]` | Mergiraf certificate tests against pinned Mergiraf 0.18.0 | `ci.yml` / `mergiraf` |
 | `cargo xtask verus all\|setup\|verify` | build Verus and check every `verus/omoplata_*_model.rs` | `ci.yml` / `verus-verification` |
 | `cargo xtask dist --target T [--install-deps]` | release build, smoke test, `dist/omo-T.{tar.gz,zip}` | `edge.yml` / `build` |

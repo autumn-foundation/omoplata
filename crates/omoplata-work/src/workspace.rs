@@ -64,7 +64,7 @@ use omoplata_store::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::WorkError;
-use crate::file_kind::{remove_file, write_file, KindReader, PROBE_PREFIX};
+use crate::file_kind::{remove_file, remove_left_probe, write_file, KindReader, PROBE_PREFIX};
 use crate::ignore_rules::{by_file_type, Level, Treatment};
 use crate::oplog::{OpKind, OpLog};
 use crate::prior_conflicts::PriorConflicts;
@@ -419,6 +419,9 @@ impl Scan<'_> {
         for entry in read_entries(dir)? {
             let name = entry.file_name();
             let Some(name) = recordable_name(&name) else {
+                if prefix.is_empty() {
+                    remove_left_probe(&entry);
+                }
                 withheld = true;
                 continue;
             };

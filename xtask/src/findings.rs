@@ -2,7 +2,9 @@
 //! filed as GitHub issues by `cargo xtask report-findings`.
 //!
 //! A finding's title names the promise that broke, not the case that broke it.
-//! So a bug that turns up every night has one open issue, not one per night.
+//! So a bug that turns up every night has one open issue, not one per night. Two
+//! bugs can break the same promise, though, so each later case becomes a comment
+//! on the open issue.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -13,6 +15,10 @@ use crate::ws;
 
 /// GitHub refuses issue bodies above 65,536 characters.
 const BODY_LIMIT: usize = 60_000;
+
+/// Starts the comment for a finding whose title already has an open issue.
+const FOUND_AGAIN: &str =
+    "Found again. Check that this is the same bug: the title only names what broke.\n\n";
 
 /// Something `omo` got wrong, and how to see it again.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,33 +63,46 @@ fn slug(title: &str) -> String {
     words.join("-")
 }
 
-/// File every finding in `dir` that has no open issue yet.
+/// File every finding in `dir`: as a new issue, or as a comment on the open issue
+/// that has its title.
 pub fn report(dir: &Path, dry_run: bool) -> Result<()> {
     let findings = load_all(dir)?;
     if findings.is_empty() {
         println!("no findings in {}", dir.display());
         return Ok(());
     }
-    let open = if dry_run { Vec::new() } else { open_titles()? };
+    let open = if dry_run { Vec::new() } else { open_issues()? };
     for finding in findings {
-        if open.contains(&finding.title) {
-            println!("already open: {}", finding.title);
-            continue;
-        }
+        let known = known_issue(&open, &finding.title);
         let body = issue_body(&finding.body, run_url().as_deref());
         if dry_run {
             println!("would file: {}\n\n{body}", finding.title);
             continue;
         }
-        let url = sh::cmd("gh")
-            .args(["api", "repos/{owner}/{repo}/issues", "--jq", ".html_url"])
-            .args(["-f", &format!("title={}", finding.title)])
-            .args(["-f", "labels[]=bug", "-F", "body=@-"])
-            .stdin(body)
-            .output()?;
+        let gh = sh::cmd("gh").arg("api");
+        let gh = match known {
+            Some(number) => gh
+                .arg(format!("repos/{{owner}}/{{repo}}/issues/{number}/comments"))
+                .args(["-F", "body=@-"])
+                .stdin(format!("{FOUND_AGAIN}{body}")),
+            None => gh
+                .arg("repos/{owner}/{repo}/issues")
+                .args(["-f", &format!("title={}", finding.title)])
+                .args(["-f", "labels[]=bug", "-F", "body=@-"])
+                .stdin(body),
+        };
+        let url = gh.args(["--jq", ".html_url"]).output()?;
         println!("filed: {} {}", finding.title, url.trim());
     }
     Ok(())
+}
+
+/// The number of the open issue with this title; the oldest, if there are several.
+fn known_issue(open: &[(u64, String)], title: &str) -> Option<u64> {
+    open.iter()
+        .filter(|(_, known)| known == title)
+        .map(|(number, _)| *number)
+        .min()
 }
 
 fn load_all(dir: &Path) -> Result<Vec<Finding>> {
@@ -98,23 +117,33 @@ fn load_all(dir: &Path) -> Result<Vec<Finding>> {
     paths.iter().map(|path| Finding::load(path)).collect()
 }
 
-/// Titles of the open issues labelled `bug`.
-fn open_titles() -> Result<Vec<String>> {
-    let mut titles = Vec::new();
+/// Number and title of the open issues labelled `bug`.
+fn open_issues() -> Result<Vec<(u64, String)>> {
+    let mut issues = Vec::new();
     for page in 1.. {
         let query = format!(
             "repos/{{owner}}/{{repo}}/issues?state=open&labels=bug&per_page=100&page={page}"
         );
         let found = sh::cmd("gh")
-            .args(["api", &query, "--jq", ".[].title"])
+            .args(["api", &query, "--jq", r#".[] | "\(.number) \(.title)""#])
             .output_lines()?;
         let last = found.len() < 100;
-        titles.extend(found);
+        for line in found {
+            issues.push(numbered(&line)?);
+        }
         if last {
             break;
         }
     }
-    Ok(titles)
+    Ok(issues)
+}
+
+/// `87 Fuzz: a title` as its number and title.
+fn numbered(line: &str) -> Result<(u64, String)> {
+    let (number, title) = line
+        .split_once(' ')
+        .with_context(|| format!("no issue number in {line:?}"))?;
+    Ok((number.parse()?, title.to_owned()))
 }
 
 /// The workflow run this is part of, if any.
@@ -177,5 +206,17 @@ mod tests {
         assert!(body.chars().count() < 65_536);
         assert!(body.contains("Cut here") && body.contains("https://run"));
         assert_eq!(issue_body("short", None), "short");
+    }
+
+    #[test]
+    fn a_known_title_leads_to_its_oldest_open_issue() {
+        let open: Vec<(u64, String)> = ["90 Fuzz: a", "87 Fuzz: a", "84 Fuzz: a b"]
+            .iter()
+            .map(|line| numbered(line).unwrap())
+            .collect();
+        assert_eq!(known_issue(&open, "Fuzz: a"), Some(87));
+        assert_eq!(known_issue(&open, "Fuzz: a b"), Some(84));
+        assert_eq!(known_issue(&open, "Fuzz: b"), None);
+        assert!(numbered("no-number").is_err());
     }
 }

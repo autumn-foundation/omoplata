@@ -110,7 +110,7 @@ still hold trunk refs as `public/<change>`; those keep reading as trunk's. The s
 |---|---|
 | `omo diff <base> <target>` | Line diff turning `base` into `target`. |
 | `omo merge <base> <left> <right>` | Three-way **line** merge; conflicts render as markers, exit 1. |
-| `omo merge-file <base> <left> <right> [--validate CMD]` | Tier-2 driver merge by extension (`.rs` → structural). Clean proposals pass the kernel's admission gate (merge certificate, else the kernel's witnessed line merge, else the kernel's own clean line merge); otherwise it downgrades to a conflict. `land`/`push`/`reconcile` use the same gate. Exit 0 clean+admitted, 1 conflict/downgrade, 3 carried-forward, 2 error. `--validate` demotes a build/test failure to a semantic conflict (P9). |
+| `omo merge-file <base> <left> <right> [--validate CMD]` | Tier-2 driver merge by extension (`.rs` → structural, `.md` → by table row, list item and section). Clean proposals pass the kernel's admission gate (merge certificate, else the kernel's witnessed line merge, else the kernel's own clean line merge); otherwise it downgrades to a conflict. `land`/`push`/`reconcile` use the same gate. Exit 0 clean+admitted, 1 conflict/downgrade, 3 carried-forward, 2 error. `--validate` demotes a build/test failure to a semantic conflict (P9). |
 | `omo admit <base> <left> <right>` | Run the trusted kernel directly (no proposer): admitted merge with a commutation witness (exit 0), or first-class conflict (exit non-zero). |
 | `omo conflicts [<file>] [--repo DIR] [--queue Q] [--json]` | List conflict values, each pinned to its definition: in a working file, or with `--repo`/`--queue` in the landed `reconciled/<queue>` heads. Exit 0 none, 3 some, 2 error. |
 | `omo resolve list [--queue Q] [--json]` | Every carried value in the landed heads (same as `omo conflicts --repo`). |
@@ -119,7 +119,7 @@ still hold trunk refs as `public/<change>`; those keep reading as trunk's. The s
 | `omo rebase <base> <mine> <onto>` | Replay `mine` onto `onto`; overlaps carried as conflict values (never fails). |
 | `omo autorebase <base> <mine> <onto> [--change C] [--repo DIR]` | Auto-rebase through the change graph + op log (records supersession + a Rebase op). |
 
-The structural driver is **Rust-only**; definition-granularity behavior
+The definition-level driver is **Rust-only**; definition-granularity behavior
 (clean disjoint merges, member recursion, batch disjointness) applies to `.rs`.
 
 ## Definitions and identity
