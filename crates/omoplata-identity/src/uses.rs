@@ -11,9 +11,9 @@ pub struct UseDeclaration {
     /// Where it is, from its visibility to its `;`.
     pub byte_range: std::ops::Range<usize>,
     /// What it imports from: the path before the `{`, `*` or `as`, or the whole
-    /// path if it has none of them. With the visibility and without spaces.
+    /// path if it has none of them. With the visibility, without spaces and `r#`.
     pub source: String,
-    /// The names it brings in. A `*` brings in none that can be told here.
+    /// The names it brings in, without `r#`. A `*` brings in none that can be told here.
     pub names: Vec<String>,
 }
 
@@ -81,14 +81,18 @@ fn declaration(node: Node, source: &str) -> Option<UseDeclaration> {
         source: source
             .get(node.start_byte()..end)?
             .split_whitespace()
-            .collect(),
+            .collect::<String>()
+            .replace("r#", ""),
         names,
     })
 }
 
 /// The names `node` binds. `parent` is what a `self` in a list stands for.
 fn collect(node: Node, parent: Option<&str>, source: &str, out: &mut Vec<String>) {
-    let text = |n: Node| source.get(n.byte_range()).unwrap_or_default().to_owned();
+    let text = |n: Node| {
+        let text = source.get(n.byte_range()).unwrap_or_default();
+        text.trim_start_matches("r#").to_owned()
+    };
     match node.kind() {
         "identifier" | "crate" | "super" => out.push(text(node)),
         "self" => out.push(parent.map_or_else(|| text(node), str::to_owned)),
@@ -137,6 +141,9 @@ mod tests {
             ("use a::*;", "usea::*", ""),
             ("use {a, b::c};", "use", "a c"),
             ("use crate::a::B;", "usecrate::a::B", "B"),
+            // `r#a` and `a` are one name.
+            ("use r#a::r#B;", "usea::B", "B"),
+            ("use a::{r#b::{self}, c as r#d};", "usea::", "b d"),
         ];
         for (text, source, names) in cases {
             assert_eq!(read(text), (source.to_owned(), names.to_owned()), "{text}");

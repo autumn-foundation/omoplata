@@ -51,6 +51,15 @@ fn declarations_added_at_one_place_are_kept_in_order() {
 }
 
 #[test]
+fn a_raw_name_is_the_name_it_stands_for() {
+    conflicts(
+        "use z::Z;\n",
+        "use a::Error;\nuse z::Z;\n",
+        "use b::r#Error;\nuse z::Z;\n",
+    );
+}
+
+#[test]
 fn a_file_header_stays_above_the_declarations() {
     for header in [
         "#![allow(unused)]\n",
