@@ -60,6 +60,26 @@ fn a_raw_name_is_the_name_it_stands_for() {
 }
 
 #[test]
+fn a_blank_line_in_a_comment_or_attribute_does_not_cut_it() {
+    for [a, b] in [
+        ["/* Intro\n\nA */\n", "/* Intro\n\nB */\n"],
+        [
+            "#[cfg(any(\n    unix,\n\n    test\n))]\n",
+            "#[cfg(any(\n    unix,\n\n    doc\n))]\n",
+        ],
+    ] {
+        for end in ENDS {
+            let with = |uses: &str| format!("{uses}use z::Z;\n{end}");
+            let left = with(&format!("{a}use a::A;\n"));
+            let right = with(&format!("{b}use b::B;\n"));
+            let out = output(&with(""), &left, &right);
+            assert!(out.is_clean(), "{}", out.merged);
+            assert_eq!(out.merged, with(&format!("{a}use a::A;\n{b}use b::B;\n")));
+        }
+    }
+}
+
+#[test]
 fn a_file_header_stays_above_the_declarations() {
     for header in [
         "#![allow(unused)]\n",

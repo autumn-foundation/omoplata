@@ -56,6 +56,21 @@ pub fn header_end(source: &str) -> Result<usize, IdentityError> {
     Ok(inner.last().map_or(0, |node| node.end_byte()))
 }
 
+/// `at`, or the start of the top-level comment, attribute or item it is inside of.
+///
+/// # Errors
+///
+/// [`IdentityError`] if the grammar cannot be loaded or nothing was parsed.
+pub fn outside_of_nodes(source: &str, at: usize) -> Result<usize, IdentityError> {
+    let tree = parse(source)?;
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    let around = root
+        .children(&mut cursor)
+        .find(|node| node.start_byte() < at && at < node.end_byte());
+    Ok(around.map_or(at, |node| node.start_byte()))
+}
+
 fn parse(source: &str) -> Result<Tree, IdentityError> {
     let mut parser = Parser::new();
     let language: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
@@ -159,6 +174,15 @@ mod tests {
         }
         assert_eq!(end("/// d\n// c\n#[b]\nuse a::b;\n"), "");
         assert_eq!(end("mod m {\n    #![a]\n}\n"), "");
+    }
+
+    #[test]
+    fn a_place_inside_a_comment_moves_to_its_start() {
+        let text = "// a\n/* b\n\nc */\nuse a::b;\n";
+        assert_eq!(outside_of_nodes(text, 10).unwrap(), 5);
+        for at in [0, 5, text.find("use").unwrap(), text.len()] {
+            assert_eq!(outside_of_nodes(text, at).unwrap(), at);
+        }
     }
 
     #[test]

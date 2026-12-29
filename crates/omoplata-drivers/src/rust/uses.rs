@@ -14,7 +14,7 @@ use omoplata_algebra::{
     certificate::merged_text, unit_admissible, verify_certificate, MergeCertificate, Segment, Unit,
     UnitBody,
 };
-use omoplata_identity::{header_end, use_declarations};
+use omoplata_identity::{header_end, outside_of_nodes, parses_cleanly, use_declarations};
 
 use crate::lines_add_up;
 
@@ -56,6 +56,9 @@ impl<'a> Side<'a> {
                     Some(blank) => blank + 2,
                     None => usize::from(before.starts_with('\n')),
                 };
+                // A comment can have a blank line in it.
+                let node = outside_of_nodes(text, head).ok()?;
+                head = text[..node].rfind('\n').map_or(0, |i| i + 1);
                 // Up to the end of its line; a line comment may include that.
                 let inner = header_end(text).ok()?;
                 if inner > head {
@@ -125,6 +128,10 @@ pub(super) fn merge(leads: [&str; 3], items: [&str; 3]) -> Option<MergeCertifica
     // A comment above the first declaration goes to whichever is first, so two
     // additions above that one would each bring a copy.
     if !lines_add_up(texts.each_ref().map(String::as_str), &merged) {
+        return None;
+    }
+    let clean = |text: &str| parses_cleanly(text).unwrap_or(false);
+    if texts.iter().all(|text| clean(text)) && !clean(&merged) {
         return None;
     }
     (!imports_twice(&merged, &texts)?).then_some(certificate)
