@@ -189,26 +189,34 @@ fn merge_one(texts: &Texts, entries: [&Entry; 3]) -> Option<Merged> {
                 return None;
             }
             match admit(&docs[0], &docs[1], &docs[2]) {
-                Admission::Merged { result, .. } => {
-                    Some(whole(entries, base.kind, result.to_string()))
-                }
+                Admission::Merged { result, .. } => whole(entries, base.kind, result.to_string()),
                 Admission::Conflict(_) => None,
             }
         });
     };
     let kind = if r == b { left.kind } else { right.kind };
-    Some(whole(entries, kind, merged))
+    whole(entries, kind, merged)
 }
 
-fn whole(entries: [&Entry; 3], kind: Kind, merged: String) -> Merged {
-    Merged {
+/// One piece for the merged entry. Its name is what the sides made of it; `None`
+/// if they renamed it differently.
+fn whole(entries: [&Entry; 3], kind: Kind, merged: String) -> Option<Merged> {
+    let [base, left, right] = entries.map(|e| &e.name);
+    let name = if left == right || right == base {
+        left
+    } else if left == base {
+        right
+    } else {
+        return None;
+    };
+    Some(Merged {
         kind,
-        name: entries[BASE].name.clone(),
+        name: name.clone(),
         pieces: vec![Piece {
             sides: entries.map(|e| Some(e.lines.clone())),
             merged: Some(merged),
         }],
-    }
+    })
 }
 
 /// Merge a table row by row, or a list item by item.

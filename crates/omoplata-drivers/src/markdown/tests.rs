@@ -436,6 +436,33 @@ fn a_name_is_the_same_name_in_any_style() {
     );
 }
 
+#[test]
+fn an_entry_renamed_to_a_name_the_other_side_adds_conflicts() {
+    conflicts(
+        &table(&["| a | one |", "| b | two |"]),
+        &table(&["| n | one |", "| b | two |", "| x | extra |"]),
+        &table(&["| a | one |", "| b | two |", "| n | right |"]),
+    );
+    conflicts(
+        "- **a** one\n- **b** two\n",
+        "- **n** one\n- **b** two\n- **x** extra\n",
+        "- **a** one\n- **b** two\n- **n** right\n",
+    );
+    // Renamed on one side, and its text changed on the other.
+    conflicts(
+        "- **a** one\n  more\n  last\n- **b** two\n",
+        "- **n** one\n  more\n  last\n- **b** two\n- **x** extra\n",
+        "- **a** one\n  more\n  end\n- **b** two\n- **n** right\n",
+    );
+    // A rename frees the old name.
+    let out = merged(
+        &table(&["| a | one |", "| b | two |"]),
+        &table(&["| n | one |", "| b | two |", "| x | extra |"]),
+        &table(&["| a | one |", "| b | two |", "| y | right |"]),
+    );
+    assert!(out.contains("| n | one |") && !out.contains("| a |"));
+}
+
 /// Insert, delete and replace lines, so that the versions stay alike.
 fn edited(base: Vec<String>) -> impl Strategy<Value = Vec<String>> {
     let edit = (
