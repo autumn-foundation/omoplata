@@ -31,7 +31,7 @@ pub(super) enum Kind {
 }
 
 /// How an entry shows its name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Style {
     /// A heading's text, or a row's first cell.
     Whole,
@@ -42,7 +42,7 @@ pub(super) enum Style {
 }
 
 /// What an entry says it is about.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Name {
     pub style: Style,
     /// The visible text, in lower case, with single spaces.

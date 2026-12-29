@@ -331,6 +331,36 @@ fn windows_line_ends_are_kept() {
     );
 }
 
+#[test]
+fn a_paragraph_name_added_at_two_places_of_a_section_conflicts() {
+    let base = "# T\n\n`a`: one\n\n`b`: two\n";
+    let left = "# T\n\n`n`: left\n\n`a`: one\n\n`b`: two\n\n`x`: extra\n";
+    conflicts(base, left, &format!("{base}\n`n`: right\n"));
+    // Another section may use the name too.
+    let left = format!("# S\n\n`n`: left\n\n{base}\n`x`: extra\n");
+    let right = format!("{base}\n`n`: right\n");
+    assert!(merged(base, &left, &right).ends_with("`x`: extra\n\n`n`: right\n"));
+}
+
+#[test]
+fn new_sections_ahead_of_a_subsection_conflict() {
+    let base = "# T\n\na\n\n### Child\n\nc\n";
+    let with = |new: &str| base.replace("### Child", &format!("{new}\n\n### Child"));
+    conflicts(base, &with("## L\n\nl"), &with("## R\n\nr"));
+    conflicts(base, &with("## L\n\nl"), &with("More about a."));
+    // Sections next to it, or below it, take nothing over.
+    let out = merged(base, &with("### L\n\nl"), &with("### R\n\nr"));
+    assert_eq!(out, with("### L\n\nl\n\n### R\n\nr"));
+}
+
+#[test]
+fn a_line_deleted_here_and_wrapped_there_does_not_come_back() {
+    let base = "- **c** z\n- **d** y\n[a]: /x\n> z\n| c | z |\n";
+    let left = base.replace("- **d** y\n", "");
+    let right = base.replace("- **d** y\n", "<div>\n- **d** y\n");
+    conflicts(base, &left, &right);
+}
+
 /// Blocks that meet in many ways: rows and items with and without names, fences
 /// that open and do not close, headings, link definitions, blank lines.
 fn line() -> impl Strategy<Value = String> {

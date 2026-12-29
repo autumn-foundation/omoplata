@@ -6,3 +6,4 @@
 # everyone who runs the test benefits from these saved cases.
 cc 0c676da4e6288c1af5c99c2050fc8487c83fe0ecf325c8f8a39174aa1723cb93 # shrinks to [b, l, r] = ["\n- y\n", "\n- y\n  - x\n", "\n- y\n- **a** x\n\n"]
 cc 0a9b9cfa89421269846b6840adebcd94aed3820eeb5dcf450611e0f7cbd42595 # shrinks to [b, l, r] = ["\n", "`a` x\n---\n", "## A\n|  | x |\n"]
+cc 8d0410429f2922e1433e023cb94d9d154d5aa278aa66e925e078535823fc5f4c # shrinks to [b, l, r] = ["- **c** z\n- **d** y\n[a]: /x\n> z\n| c | z |", "- **c** z\n<div>\n- **d** y\n[a]: /x\n> z\n", "- **a** x\n\n- **c** z\n[a]: /x\n> z\n| c | z |"]

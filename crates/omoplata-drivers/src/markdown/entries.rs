@@ -473,16 +473,18 @@ impl Place<'_> {
                     let left = paragraphs(left, style)?;
                     return keep_both(texts, &left, &paragraphs(right, style)?, false, out);
                 }
-                // A new section must not take over text that follows it.
-                let clear = self
-                    .after
-                    .is_none_or(|e| matches!(e.kind, Kind::Heading(_) | Kind::Tail));
+                // New sections must not take over what follows them: text, or a
+                // section below theirs, would go to whichever comes last.
+                let tops = [&left_sections, &right_sections]
+                    .map(|s| s.first().and_then(|g| heading(&g.entries[0])));
+                let clear = self.after.is_none_or(|e| {
+                    e.kind == Kind::Tail
+                        || heading(e).is_some_and(|next| tops.iter().flatten().all(|t| next <= *t))
+                });
                 if !clear || (!left_text.is_empty() && !right_text.is_empty()) {
                     return None;
                 }
-                let levels =
-                    [&left_sections, &right_sections].map(|s| s.first().map(|g| g.entries[0].kind));
-                if let [Some(l), Some(r)] = levels {
+                if let [Some(l), Some(r)] = tops {
                     if l != r || both_numbered(&left_sections, &right_sections) {
                         return None;
                     }

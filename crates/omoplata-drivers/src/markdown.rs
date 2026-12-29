@@ -33,7 +33,7 @@ use pulldown_cmark::HeadingLevel;
 
 use crate::{DriverError, DriverOutput, LineDriver, MergeDriver, MergeInput};
 use entries::{merge_blocks, Merged, Piece, Texts};
-use parse::{Kind, Text};
+use parse::{Kind, Name, Text};
 
 /// Merges Markdown by block, table row and list item where lines conflict. See
 /// ADR-0040 for what it keeps and what it leaves as a conflict.
@@ -234,7 +234,27 @@ fn settle_span(texts: &Texts, from: Cut, until: Cut) -> Option<Vec<Merged>> {
     let certificate = certificate(texts, &pieces);
     let text: String = merged.iter().map(Merged::text).collect();
     verify_certificate(&base, &left, &right, &text, &certificate).ok()?;
-    Some(merged)
+    lines_add_up([&base, &left, &right], &text).then_some(merged)
+}
+
+/// Whether each line is in the result as often as both sides' changes make it.
+///
+/// One side can put a line in another kind of block, for example by opening a
+/// `<div>` above it. As blocks, that is a deletion and an addition, and what the
+/// other side did to the line is not seen to concern the addition.
+fn lines_add_up(versions: [&str; 3], merged: &str) -> bool {
+    let mut counts: HashMap<&str, [usize; 4]> = HashMap::new();
+    for (k, text) in versions.into_iter().chain([merged]).enumerate() {
+        for line in text.lines().filter(|line| !line.trim().is_empty()) {
+            counts.entry(line).or_default()[k] += 1;
+        }
+    }
+    counts.values().all(|[base, left, right, merged]| {
+        // Both sides' changes add up, unless both made the same one.
+        let sum = (left + right).saturating_sub(*base);
+        let same = *left.max(right);
+        (sum.min(same)..=sum.max(same)).contains(merged)
+    })
 }
 
 /// The claim that these pieces, in this order, are the merge.
@@ -359,7 +379,7 @@ fn assemble(texts: &Texts, parts: Vec<Part>) -> Option<DriverOutput> {
 
     let parsed = Text::parse(&plain);
     let read: Vec<Mark> = parsed.outline().into_iter().flatten().collect();
-    if read != marks || repeats_a_section(&parsed, texts) {
+    if read != marks || repeats_a_name(&parsed, texts) {
         return None;
     }
     let certificate = conflicts
@@ -381,28 +401,32 @@ fn marks_of(kind: Kind, text: &str) -> Vec<Mark> {
     body.enumerate().map(|(i, _)| (kind, i == 0)).collect()
 }
 
-/// Whether a section is in the result more often than in any version: both
-/// sides then wrote it, at two places. A section is known by its heading and the
-/// headings above it.
-fn repeats_a_section(merged: &Text, texts: &Texts) -> bool {
-    let counts = texts.each_ref().map(section_counts);
-    section_counts(merged).iter().any(|(path, count)| {
+/// Whether a section, or a paragraph with a name, is in the result more often
+/// than in any version: both sides then wrote it, at two places.
+fn repeats_a_name(merged: &Text, texts: &Texts) -> bool {
+    let counts = texts.each_ref().map(name_counts);
+    name_counts(merged).iter().any(|(path, count)| {
         let most = counts.iter().filter_map(|c| c.get(path)).max();
         most.is_some_and(|most| count > most)
     })
 }
 
-fn section_counts(text: &Text) -> HashMap<Vec<String>, usize> {
+/// How often each name is used. A name is known with the headings above it, so
+/// two sections can each have their own "Notes".
+fn name_counts(text: &Text) -> HashMap<(Vec<String>, Option<Name>), usize> {
     let mut above: Vec<(HeadingLevel, String)> = Vec::new();
     let mut out = HashMap::new();
     for block in &text.blocks {
-        let (Kind::Heading(level), Some(name)) = (block.kind, &block.name) else {
-            continue;
+        let Some(name) = &block.name else { continue };
+        let paragraph = if let Kind::Heading(level) = block.kind {
+            above.retain(|(l, _)| *l < level);
+            above.push((level, name.text.clone()));
+            None
+        } else {
+            Some(name.clone())
         };
-        above.retain(|(l, _)| *l < level);
-        above.push((level, name.text.clone()));
         let path = above.iter().map(|(_, name)| name.clone()).collect();
-        *out.entry(path).or_default() += 1;
+        *out.entry((path, paragraph)).or_default() += 1;
     }
     out
 }

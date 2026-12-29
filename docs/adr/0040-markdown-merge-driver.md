@@ -48,8 +48,8 @@ there is worse than a conflict.
    * anything without a name, such as two plain list items;
    * new steps of a numbered list, and two new sections with numbers in their
      headings;
-   * new sections of different levels, or ahead of text that would end up under the
-     last one;
+   * new sections of different levels, or ahead of text or a subsection that would
+     end up under the last one;
    * additions where a side deleted or replaced the entry next to them;
    * rows for a table whose number of columns changed;
    * a name that two sides added at two places of one table, list or section.
@@ -59,7 +59,9 @@ there is worse than a conflict.
 
 5. **The result is parsed again.** Every line must be in the kind of block it was in
    where it came from. This catches a paragraph that runs into the one before it, or
-   a fence that swallows what follows.
+   a fence that swallows what follows. Each line must also be there as often as both
+   sides' changes make it, so a line that one side deleted does not come back because
+   the other side wrapped it in something.
 
 6. **The kernel decides.** A merge comes with a certificate for `verify_certificate`.
    If one conflict of a file is settled and another is not, the settled part is
