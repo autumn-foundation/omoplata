@@ -26,7 +26,7 @@ use crate::workspace::io_at;
 /// bit. A scan skips it, so a concurrent one never records it.
 pub(crate) const PROBE_PREFIX: &str = ".omo-mode-probe-";
 
-/// Whether `name` is one that [`probe_executable_bit`] makes up.
+/// Whether `name` is one that [`named_probe`] makes up.
 fn is_probe_name(name: &str) -> bool {
     let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     name.strip_prefix(PROBE_PREFIX)
@@ -197,7 +197,55 @@ fn shown_executable(_metadata: &std::fs::Metadata) -> Option<bool> {
 /// trusted, since nothing suggests otherwise.
 #[cfg(unix)]
 fn probe_executable_bit(root: &Path) -> bool {
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    if let Some(file) = nameless_file(root) {
+        return keeps_executable_bit(&file);
+    }
+    let Some((file, path)) = named_probe(root) else {
+        return true;
+    };
+    let works = keeps_executable_bit(&file);
+    let _ = std::fs::remove_file(&path);
+    works
+}
+
+/// Whether `file`, created without the executable bit, shows it off, then on
+/// once set.
+#[cfg(unix)]
+fn keeps_executable_bit(file: &File) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    let shows = |want: bool| {
+        file.metadata()
+            .is_ok_and(|m| shown_executable(&m) == Some(want))
+    };
+    shows(false)
+        && file
+            .set_permissions(std::fs::Permissions::from_mode(0o700))
+            .is_ok()
+        && shows(true)
+}
+
+/// A new file on the filesystem of `root` that never has a name, so that a
+/// killed `omo` cannot leave it behind (issue #87). `None` where the filesystem
+/// has no such files.
+#[cfg(target_os = "linux")]
+fn nameless_file(root: &Path) -> Option<File> {
+    use rustix::fs::{open, Mode, OFlags};
+    let flags = OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC;
+    open(root, flags, Mode::RUSR | Mode::WUSR)
+        .ok()
+        .map(File::from)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn nameless_file(_root: &Path) -> Option<File> {
+    None
+}
+
+/// A new file in `root` with a name that a scan skips. If `omo` is killed before
+/// it removes the file, the next scan does ([`remove_left_probe`]).
+#[cfg(unix)]
+fn named_probe(root: &Path) -> Option<(File, PathBuf)> {
+    use std::os::unix::fs::OpenOptionsExt as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -206,25 +254,13 @@ fn probe_executable_bit(root: &Path) -> bool {
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    let Ok(file) = std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&path)
-    else {
-        return true;
-    };
-    let shows = |want: bool| {
-        file.metadata()
-            .is_ok_and(|m| shown_executable(&m) == Some(want))
-    };
-    let works = shows(false)
-        && file
-            .set_permissions(std::fs::Permissions::from_mode(0o700))
-            .is_ok()
-        && shows(true);
-    let _ = std::fs::remove_file(&path);
-    works
+        .ok()?;
+    Some((file, path))
 }
 
 #[cfg(not(unix))]
@@ -263,6 +299,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(probe_executable_bit(dir.path()));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_named_probe_gives_the_same_answer_and_can_be_swept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, path) = named_probe(dir.path()).unwrap();
+        assert!(keeps_executable_bit(&file));
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            remove_left_probe(&entry.unwrap());
+        }
+        assert!(!path.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_nameless_file_is_never_in_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        // Not every filesystem has them.
+        if let Some(file) = nameless_file(dir.path()) {
+            assert!(keeps_executable_bit(&file));
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
     }
 
     #[test]
