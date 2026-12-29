@@ -168,7 +168,8 @@ preserved instead of looking reverted. You don't manage bases; it's automatic.
 
 `omo merge-file <base> <left> <right>` runs the Tier-2 driver (Rust `.rs` files
 get the **structural** driver at definition granularity, recursing into
-`impl`/`mod`/`trait` members; other files use Mergiraf if present, else a line
+`impl`/`mod`/`trait` members; `.md` files merge by table row, list item and
+section where lines conflict; other files use Mergiraf if present, else a line
 merge). The driver is an **untrusted proposer**: a clean proposal is passed
 through the trusted kernel, which checks the driver's merge certificate (or
 matches it against its own line merge), substitutes its own clean line merge
@@ -264,8 +265,8 @@ omo land sub-42 --queue release-1.2       # gated on approval, carried-conflict 
 - **Exit codes (ADR-0011):** 0 ok, 1 fresh conflict, 2 usage or runtime error
   (including a refused landing), 3 conflict values carried. `omo land` exits 0
   even when the queue carries values; read `--json` `.reconciled.carried`.
-- **The structural merge is Rust-only.** Non-`.rs` files fall back to Mergiraf or
-  line merge, so definition-granularity wins (clean disjoint merges, batch
+- **Only Rust merges by definition.** Markdown merges by row, item and section
+  (ADR-0040), and other files fall back to Mergiraf or line merge, so definition-granularity wins (clean disjoint merges, batch
   disjointness) apply to Rust.
 - **Refs you'll see:** landed changes are `public/<queue>/<change>`, so
   `public/trunk/<change>` for trunk (older repositories may also show

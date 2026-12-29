@@ -174,3 +174,42 @@ fn land_admits_identical_edits_once() {
     );
     assert_eq!(landed(root, "notes.txt"), "one\nTWO\nthree\n");
 }
+
+/// Two agents add a row to one Markdown table, in the order the table has, and a
+/// section each at one place (ADR-0040).
+#[test]
+fn land_keeps_markdown_additions_of_both_sides() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let doc = |rows: &str, sections: &str| {
+        format!("# Index\n\n| Id | What |\n|---|---|\n| 1 | a |\n| 2 | b |\n{rows}\n## A\n\na\n{sections}")
+    };
+    concurrent(
+        root,
+        "doc.md",
+        &doc("", ""),
+        &doc("| 4 | d |\n", "\n## D\n\nd\n"),
+        &doc("| 3 | c |\n", "\n## C\n\nc\n"),
+    );
+    let text = landed(root, "doc.md");
+    assert!(!text.contains("<<<<<<<"), "{text}");
+    assert!(text.contains("| 3 | c |\n| 4 | d |\n"), "{text}");
+    assert_eq!(text.matches("\n## C\n\nc\n").count(), 1, "{text}");
+    assert_eq!(text.matches("\n## D\n\nd\n").count(), 1, "{text}");
+}
+
+/// Two agents that take the same id for different things still conflict.
+#[test]
+fn land_does_not_guess_between_two_rows_with_one_id() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let doc = |row: &str| format!("| Id | What |\n|---|---|\n| 1 | a |\n{row}");
+    concurrent(
+        root,
+        "doc.md",
+        &doc(""),
+        &doc("| 2 | b |\n"),
+        &doc("| 2 | c |\n"),
+    );
+    assert!(landed(root, "doc.md").contains("<<<<<<<"));
+}

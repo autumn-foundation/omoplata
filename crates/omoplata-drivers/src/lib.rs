@@ -36,6 +36,8 @@
 //! * [`RustStructuralDriver`] — Tier-2 structural merge for Rust, at definition
 //!   granularity via tree-sitter. Merges cleanly where a line merge conflicts
 //!   (e.g. two branches each appending a new item at the same location).
+//! * [`MarkdownDriver`] — a line merge that settles conflicts between different
+//!   table rows, list items and sections.
 //! * [`MergirafDriver`] — a PATH-detected shell-out to the external
 //!   [Mergiraf](https://mergiraf.org) tool, the Tier-2 structural fallback for
 //!   45+ non-Rust languages. Selected only when the binary is available.
@@ -67,6 +69,7 @@ pub mod align;
 mod error;
 pub mod gate;
 mod line;
+mod markdown;
 mod mergiraf;
 pub mod resolve;
 pub mod rust;
@@ -76,6 +79,7 @@ pub use align::align_certificate;
 pub use error::DriverError;
 pub use gate::{admitted_merge, Evidence, GatedMerge, Verdict};
 pub use line::LineDriver;
+pub use markdown::MarkdownDriver;
 pub use mergiraf::{mergiraf_available, parse_diff3_conflicts, supports_extension, MergirafDriver};
 pub use rust::RustStructuralDriver;
 pub use terms::{line_conflicts, merge_terms, TermMerge};
@@ -161,6 +165,8 @@ pub trait MergeDriver {
 ///
 /// * `.rs` files use the [`RustStructuralDriver`] (Tier-2 structural, the point
 ///   of M5).
+/// * `.md` and `.markdown` files use the [`MarkdownDriver`], which merges table
+///   rows, list items and sections where a line merge conflicts.
 /// * Any other path uses the [`MergirafDriver`] **if** the `mergiraf` binary is
 ///   available on `PATH` ([`mergiraf_available`]) **and** the extension is one
 ///   Mergiraf supports ([`supports_extension`]).
@@ -172,6 +178,8 @@ pub trait MergeDriver {
 pub fn select_driver(path: &str) -> Box<dyn MergeDriver> {
     if has_extension(path, "rs") {
         Box::new(RustStructuralDriver::new())
+    } else if has_extension(path, "md") || has_extension(path, "markdown") {
+        Box::new(MarkdownDriver::new())
     } else if mergiraf_available() && supports_extension(path) {
         Box::new(MergirafDriver::new())
     } else {
