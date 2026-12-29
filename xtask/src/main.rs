@@ -82,8 +82,8 @@ enum Task {
     /// Take real repositories from git to `omo` and back, and compare each step
     /// with git.
     RoundTrip(round_trip::Options),
-    /// File each finding of `fuzz` and `round-trip` as a GitHub issue, unless
-    /// one is open already (needs `gh` and `GH_TOKEN`).
+    /// File each finding of `fuzz` and `round-trip` as a GitHub issue, or as a
+    /// comment if one is open already (needs `gh` and `GH_TOKEN`).
     ReportFindings {
         /// Where the findings are. Default: `target/findings`.
         #[arg(long)]
