@@ -1,0 +1,128 @@
+//! `use` declarations. They are no [definitions](crate::Definition): they have no
+//! body and no identity of their own, only the names they bring in.
+
+use tree_sitter::{Node, Parser};
+
+use crate::error::IdentityError;
+
+/// A top-level `use` declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UseDeclaration {
+    /// Where it is, from its visibility to its `;`.
+    pub byte_range: std::ops::Range<usize>,
+    /// What it imports from: the path before the `{`, `*` or `as`, or the whole
+    /// path if it has none of them. With the visibility and without spaces.
+    pub source: String,
+    /// The names it brings in. A `*` brings in none that can be told here.
+    pub names: Vec<String>,
+}
+
+/// The `use` declarations at the top level of `source`, in order.
+///
+/// # Errors
+///
+/// [`IdentityError`] if the grammar cannot be loaded or nothing was parsed.
+pub fn use_declarations(source: &str) -> Result<Vec<UseDeclaration>, IdentityError> {
+    let mut parser = Parser::new();
+    let language: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
+    parser
+        .set_language(&language)
+        .map_err(|e| IdentityError::Grammar(e.to_string()))?;
+    let tree = parser.parse(source, None).ok_or(IdentityError::Parse)?;
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    let out = root
+        .named_children(&mut cursor)
+        .filter(|node| node.kind() == "use_declaration" && !node.has_error())
+        .filter_map(|node| declaration(node, source))
+        .collect();
+    Ok(out)
+}
+
+fn declaration(node: Node, source: &str) -> Option<UseDeclaration> {
+    let argument = node.child_by_field_name("argument")?;
+    let end = match argument.kind() {
+        "use_list" => argument.start_byte(),
+        "scoped_use_list" => argument.child_by_field_name("list")?.start_byte(),
+        "use_as_clause" => argument.child_by_field_name("path")?.end_byte(),
+        _ => argument.end_byte(),
+    };
+    let mut names = Vec::new();
+    collect(argument, None, source, &mut names);
+    names.retain(|name| name != "_");
+    Some(UseDeclaration {
+        byte_range: node.byte_range(),
+        source: source
+            .get(node.start_byte()..end)?
+            .split_whitespace()
+            .collect(),
+        names,
+    })
+}
+
+/// The names `node` binds. `parent` is what a `self` in a list stands for.
+fn collect(node: Node, parent: Option<&str>, source: &str, out: &mut Vec<String>) {
+    let text = |n: Node| source.get(n.byte_range()).unwrap_or_default().to_owned();
+    match node.kind() {
+        "identifier" | "crate" | "super" => out.push(text(node)),
+        "self" => out.push(parent.map_or_else(|| text(node), str::to_owned)),
+        "scoped_identifier" => out.extend(node.child_by_field_name("name").map(text)),
+        "use_as_clause" => out.extend(node.child_by_field_name("alias").map(text)),
+        "scoped_use_list" => {
+            let path = node.child_by_field_name("path");
+            let last = path.map(|p| text(p.child_by_field_name("name").unwrap_or(p)));
+            if let Some(list) = node.child_by_field_name("list") {
+                collect(list, last.as_deref(), source, out);
+            }
+        }
+        "use_list" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                collect(child, parent, source, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sources_and_names() {
+        let read = |text: &str| {
+            let all = use_declarations(text).unwrap();
+            assert_eq!(all.len(), 1, "{text}");
+            assert_eq!(&text[all[0].byte_range.clone()], text);
+            (all[0].source.clone(), all[0].names.join(" "))
+        };
+        let cases = [
+            ("use a::b;", "usea::b", "b"),
+            ("use a;", "usea", "a"),
+            ("pub use a::{b, c as d};", "pubusea::", "b d"),
+            (
+                "pub(crate) use a::\n{self, b::{c, self}};",
+                "pub(crate)usea::",
+                "a c b",
+            ),
+            ("use a::b as c;", "usea::b", "c"),
+            ("use a::b as _;", "usea::b", ""),
+            ("use a::*;", "usea::*", ""),
+            ("use {a, b::c};", "use", "a c"),
+            ("use crate::a::B;", "usecrate::a::B", "B"),
+        ];
+        for (text, source, names) in cases {
+            assert_eq!(read(text), (source.to_owned(), names.to_owned()), "{text}");
+        }
+    }
+
+    #[test]
+    fn only_the_top_level_counts() {
+        let text =
+            "// use x::y;\nmod m { use a::b; }\nfn f() { use c::d; }\n#[cfg(t)]\nuse e::f;\n";
+        let all = use_declarations(text).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].names, ["f"]);
+    }
+}

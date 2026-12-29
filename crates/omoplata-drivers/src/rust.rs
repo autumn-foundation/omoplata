@@ -87,6 +87,13 @@
 //! next to the trivia written for that spot. The same order applies to container
 //! members during recursion.
 //!
+//! # `use` declarations
+//!
+//! `use` declarations are no items, so they are in the text before an item, and
+//! a line merge conflicts on two that are next to each other. Such a conflict is
+//! merged again one declaration at a time (`uses`, ADR-0041). Two edits of one
+//! list of names stay a conflict.
+//!
 //! # Parse fallback
 //!
 //! tree-sitter is error-tolerant: it recovers from malformed input and still
@@ -100,14 +107,16 @@
 //! erroring or guessing on a broken tree.
 
 use omoplata_algebra::{
-    merge3, Conflict, Doc, MergeCertificate, Segment, Unit, UnitBody, CONFLICT_END, CONFLICT_SEP,
-    CONFLICT_START,
+    certificate::merged_text, merge3, Conflict, Doc, MergeCertificate, Segment, Unit, UnitBody,
+    CONFLICT_END, CONFLICT_SEP, CONFLICT_START,
 };
 use omoplata_identity::{
     extract_definitions, match_definitions, parses_cleanly, Definition, DefinitionKind, MatchStatus,
 };
 
 use crate::{DriverError, DriverOutput, LineDriver, MergeDriver, MergeInput};
+
+mod uses;
 
 /// Maximum container-recursion depth (`mod` in `mod` in `impl` …). Rust
 /// nesting in practice is shallow; the guard only bounds pathological input.
@@ -660,7 +669,15 @@ fn resolve_base_item(
                         // merge its members at definition granularity.
                         return out;
                     } else {
-                        line_merge_unit(base, l, r)
+                        let res = line_merge_unit(base, l, r);
+                        if let Resolution::Conflict { .. } = res {
+                            let leads = [base, l, r].map(|u| u.lead);
+                            let items = [base, l, r].map(|u| u.item.text.as_str());
+                            if let Some(inner) = uses::merge(leads, items) {
+                                return (Resolution::Keep(merged_text(&inner)), unframed(inner));
+                            }
+                        }
+                        res
                     }
                 }
             }
@@ -675,6 +692,15 @@ fn resolve_base_item(
     };
     let body = res.flat_body();
     (res, body)
+}
+
+/// A unit that is nothing but its parts.
+fn unframed(inner: MergeCertificate) -> UnitBody {
+    UnitBody::Container {
+        prefix: String::new(),
+        inner: Box::new(inner),
+        suffix: String::new(),
+    }
 }
 
 /// Line-merge a unit both sides edited. When all three leads agree the lead
@@ -718,20 +744,30 @@ fn keep_or_carry(side: UnitRef<'_>) -> Resolution {
 
 /// Merge the text after the last item (the file's trailing comments and
 /// newline, or a container's text before its closing brace). One-sided and
-/// identical changes are taken as they are; otherwise a line merge.
-fn merge_trailing(base: &str, left: &str, right: &str) -> (String, Vec<Conflict>) {
+/// identical changes are taken as they are; otherwise a line merge, or one of the
+/// `use` declarations if that conflicts.
+fn merge_trailing(base: &str, left: &str, right: &str) -> (String, Vec<Conflict>, UnitBody) {
+    let flat = |text: String, conflicts| {
+        let merged = Some(text.clone());
+        (text, conflicts, UnitBody::Flat { merged })
+    };
     if left == right || right == base {
-        return (left.to_owned(), Vec::new());
+        return flat(left.to_owned(), Vec::new());
     }
     if left == base {
-        return (right.to_owned(), Vec::new());
+        return flat(right.to_owned(), Vec::new());
     }
     let m = merge3(
         &Doc::from_str(base),
         &Doc::from_str(left),
         &Doc::from_str(right),
     );
-    (m.merged.to_string(), m.conflicts)
+    if !m.is_clean() {
+        if let Some(inner) = uses::merge([base, left, right], [""; 3]) {
+            return (merged_text(&inner), Vec::new(), unframed(inner));
+        }
+    }
+    flat(m.merged.to_string(), m.conflicts)
 }
 
 // ---------------------------------------------------------------------------
@@ -1042,16 +1078,14 @@ fn structural_merge(
 
     // 4. The trailing text closes the document.
     let (bt, lt, rt) = (base.trailing(), left.trailing(), right.trailing());
-    let (trailing, mut tc) = merge_trailing(bt, lt, rt);
+    let (trailing, mut tc, body) = merge_trailing(bt, lt, rt);
     asm.merged.push_str(&trailing);
     asm.conflicts.append(&mut tc);
     asm.units.push(Unit {
         base: Some(Segment::new(base.items.len(), bt)),
         left: Some(Segment::new(left.items.len(), lt)),
         right: Some(Segment::new(right.items.len(), rt)),
-        body: UnitBody::Flat {
-            merged: Some(trailing),
-        },
+        body,
     });
 
     let cert = MergeCertificate { units: asm.units };

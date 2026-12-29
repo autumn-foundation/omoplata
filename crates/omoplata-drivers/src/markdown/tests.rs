@@ -463,6 +463,25 @@ fn an_entry_renamed_to_a_name_the_other_side_adds_conflicts() {
     assert!(out.contains("| n | one |") && !out.contains("| a |"));
 }
 
+#[test]
+fn a_name_added_twice_conflicts_under_headings_both_sides_renamed() {
+    let base = "# T\n\nintro\n\n## A\n\n**a** one\n\n**b** two\n";
+    let left = "# U\n\nintro\n\n## A\n\n**n** left\n\n**a** one\n\n**b** two\n\n**x** extra\n";
+    let right = "# T\n\nintro\n\n## C\n\n**a** one\n\n**b** two\n\n**n** right\n";
+    conflicts(base, left, right);
+    // The renames alone are no disagreement.
+    let out = merged(base, left, &right.replace("**n**", "**m**"));
+    assert!(out.contains("# U") && out.contains("## C"));
+    // Nor is a name that the section had twice before.
+    let twice = |text: &str| text.replace("**a** one", "**a** one\n\n**a** again");
+    let out = merged(
+        &twice(base),
+        &twice(left),
+        &twice(&right.replace("**n**", "**m**")),
+    );
+    assert_eq!(out.matches("**a**").count(), 2);
+}
+
 /// Insert, delete and replace lines, so that the versions stay alike.
 fn edited(base: Vec<String>) -> impl Strategy<Value = Vec<String>> {
     let edit = (

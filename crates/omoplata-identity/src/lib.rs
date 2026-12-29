@@ -39,6 +39,7 @@ mod change;
 mod definition;
 mod error;
 mod submission;
+mod uses;
 
 pub use attest::{
     ApprovalAttestation, ApprovalStatement, KeyError, PublicKey, SignatureHex, SigningKey,
@@ -51,3 +52,4 @@ pub use definition::{
 };
 pub use error::IdentityError;
 pub use submission::{Approval, ApprovalCertificate, Submission, SubmissionId};
+pub use uses::{use_declarations, UseDeclaration};
