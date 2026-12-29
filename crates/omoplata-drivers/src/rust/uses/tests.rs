@@ -51,6 +51,48 @@ fn declarations_added_at_one_place_are_kept_in_order() {
 }
 
 #[test]
+fn a_file_header_stays_above_the_declarations() {
+    for header in [
+        "#![allow(unused)]\n",
+        "#![cfg_attr(\n    test,\n    allow(unused)\n)]\n",
+        "//! Docs.\n",
+        "/*! Docs. */\n",
+        "#!/usr/bin/env run\n#![allow(unused)]\n",
+    ] {
+        for end in ENDS {
+            let with = |uses: &str| format!("{header}{uses}{end}");
+            let left = with("use a::A;\nuse z::Z;\n");
+            let right = with("use b::B;\nuse z::Z;\n");
+            let out = output(&with("use z::Z;\n"), &left, &right);
+            assert!(out.is_clean(), "{}", out.merged);
+            assert_eq!(out.merged, with("use a::A;\nuse b::B;\nuse z::Z;\n"));
+        }
+    }
+}
+
+#[test]
+fn a_comment_that_may_be_for_any_declaration_is_not_copied() {
+    conflicts(
+        "// Imports.\nuse z::Z;\n",
+        "// Imports.\nuse a::A;\nuse z::Z;\n",
+        "// Imports.\nuse b::B;\nuse z::Z;\n",
+    );
+    for end in ENDS {
+        let with = |uses: &str| format!("// Imports.\n{uses}{end}");
+        let left = with("use a::A;\nuse z::Z;\n");
+        let out = output(&with("use z::Z;\n"), &left, &with("use b::B;\nuse z::Z;\n"));
+        assert!(!out.conflicts.is_empty(), "{}", out.merged);
+    }
+    // Two new declarations can each have an attribute of their own.
+    merges(
+        "use z::Z;\n",
+        "#[cfg(test)]\nuse a::A;\nuse z::Z;\n",
+        "#[cfg(test)]\nuse b::B;\nuse z::Z;\n",
+        "#[cfg(test)]\nuse a::A;\n#[cfg(test)]\nuse b::B;\nuse z::Z;\n",
+    );
+}
+
+#[test]
 fn a_changed_list_is_an_edit_whatever_its_form() {
     merges(
         "use a::{A, X};\nuse b::B;\n",

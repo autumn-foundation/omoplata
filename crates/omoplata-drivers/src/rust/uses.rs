@@ -14,12 +14,14 @@ use omoplata_algebra::{
     certificate::merged_text, unit_admissible, verify_certificate, MergeCertificate, Segment, Unit,
     UnitBody,
 };
-use omoplata_identity::use_declarations;
+use omoplata_identity::{header_end, use_declarations};
+
+use crate::lines_add_up;
 
 /// One version of the text before an item, cut at its `use` declarations.
 struct Side<'a> {
-    /// The text up to the first declaration, such as a file's doc comment, if a
-    /// blank line ends it.
+    /// The text up to the first declaration, if a blank line ends it. A file's
+    /// inner attributes and doc comment are always in it.
     head: &'a str,
     /// What a declaration imports from, and its lines with those before it.
     uses: Vec<(String, &'a str)>,
@@ -54,6 +56,19 @@ impl<'a> Side<'a> {
                     Some(blank) => blank + 2,
                     None => usize::from(before.starts_with('\n')),
                 };
+                // Up to the end of its line; a line comment may include that.
+                let inner = header_end(text).ok()?;
+                if inner > head {
+                    let whole = text[..inner].ends_with('\n');
+                    head = if whole {
+                        inner
+                    } else {
+                        inner + text[inner..].find('\n')? + 1
+                    };
+                }
+                if head > line {
+                    return None;
+                }
                 at = head;
             }
             if uses.iter().any(|(source, _)| *source == declaration.source) {
@@ -107,6 +122,11 @@ pub(super) fn merge(leads: [&str; 3], items: [&str; 3]) -> Option<MergeCertifica
     let certificate = MergeCertificate { units };
     let merged = merged_text(&certificate);
     verify_certificate(&texts[0], &texts[1], &texts[2], &merged, &certificate).ok()?;
+    // A comment above the first declaration goes to whichever is first, so two
+    // additions above that one would each bring a copy.
+    if !lines_add_up(texts.each_ref().map(String::as_str), &merged) {
+        return None;
+    }
     (!imports_twice(&merged, &texts)?).then_some(certificate)
 }
 

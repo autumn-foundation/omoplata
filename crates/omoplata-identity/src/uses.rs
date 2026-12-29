@@ -1,7 +1,7 @@
 //! `use` declarations. They are no [definitions](crate::Definition): they have no
 //! body and no identity of their own, only the names they bring in.
 
-use tree_sitter::{Node, Parser};
+use tree_sitter::{Node, Parser, Tree};
 
 use crate::error::IdentityError;
 
@@ -23,12 +23,7 @@ pub struct UseDeclaration {
 ///
 /// [`IdentityError`] if the grammar cannot be loaded or nothing was parsed.
 pub fn use_declarations(source: &str) -> Result<Vec<UseDeclaration>, IdentityError> {
-    let mut parser = Parser::new();
-    let language: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
-    parser
-        .set_language(&language)
-        .map_err(|e| IdentityError::Grammar(e.to_string()))?;
-    let tree = parser.parse(source, None).ok_or(IdentityError::Parse)?;
+    let tree = parse(source)?;
     let root = tree.root_node();
     let mut cursor = root.walk();
     let out = root
@@ -37,6 +32,37 @@ pub fn use_declarations(source: &str) -> Result<Vec<UseDeclaration>, IdentityErr
         .filter_map(|node| declaration(node, source))
         .collect();
     Ok(out)
+}
+
+/// Where the text that is about the whole file or module ends: its `#!` line,
+/// inner attributes and inner doc comments. 0 if it has none.
+///
+/// # Errors
+///
+/// [`IdentityError`] if the grammar cannot be loaded or nothing was parsed.
+pub fn header_end(source: &str) -> Result<usize, IdentityError> {
+    let tree = parse(source)?;
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    let is_inner = |node: &Node| match node.kind() {
+        "shebang" | "inner_attribute_item" => true,
+        "line_comment" | "block_comment" => {
+            let text = source.get(node.byte_range()).unwrap_or_default();
+            text.starts_with("//!") || text.starts_with("/*!")
+        }
+        _ => false,
+    };
+    let inner = root.named_children(&mut cursor).filter(is_inner);
+    Ok(inner.last().map_or(0, |node| node.end_byte()))
+}
+
+fn parse(source: &str) -> Result<Tree, IdentityError> {
+    let mut parser = Parser::new();
+    let language: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
+    parser
+        .set_language(&language)
+        .map_err(|e| IdentityError::Grammar(e.to_string()))?;
+    parser.parse(source, None).ok_or(IdentityError::Parse)
 }
 
 fn declaration(node: Node, source: &str) -> Option<UseDeclaration> {
@@ -115,6 +141,17 @@ mod tests {
         for (text, source, names) in cases {
             assert_eq!(read(text), (source.to_owned(), names.to_owned()), "{text}");
         }
+    }
+
+    #[test]
+    fn the_header_ends_after_what_is_about_the_file() {
+        let end = |text: &str| text[..header_end(text).unwrap()].trim_end().to_owned();
+        for header in ["#![a]", "//! d", "/*! d */", "#!/bin/x\n#![a(\n  b\n)]"] {
+            let text = format!("{header}\n// c\n#[b]\nuse a::b;\n");
+            assert_eq!(end(&text), header);
+        }
+        assert_eq!(end("/// d\n// c\n#[b]\nuse a::b;\n"), "");
+        assert_eq!(end("mod m {\n    #![a]\n}\n"), "");
     }
 
     #[test]

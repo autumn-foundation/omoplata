@@ -15,7 +15,8 @@ conflict had no other conflict than this.
 1. Where the line merge of the text before an item, or at the end of a file,
    conflicts, the driver cuts that text at its `use` declarations
    (`crates/omoplata-drivers/src/rust/uses.rs`). A declaration with the comments and
-   attributes before it is one unit.
+   attributes before it is one unit. What is about the whole file (`#![..]`, `//!`)
+   stays above them all.
 
 2. **A declaration is known by its visibility and the module it imports from**, so
    `use a::B;` turned into `use a::{B, C};` is an edit. If a version has two for one
@@ -28,7 +29,8 @@ conflict had no other conflict than this.
 4. **These stay a conflict:** a declaration that both sides changed or added
    differently, one that both dropped while one of them wrote another for the same
    module, sides with different orders, and any merge that would import a name more
-   often than each version does.
+   often than each version does. A comment above the first declaration may be for
+   the whole list, so two declarations added under it conflict too.
 
 5. The units are a certificate inside the item's own (ADR-0013), so the kernel checks
    them. It needed no change, and C1-C5 cover this as they are. The item itself may

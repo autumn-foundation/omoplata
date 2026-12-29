@@ -31,7 +31,7 @@ use omoplata_algebra::{
 
 use pulldown_cmark::HeadingLevel;
 
-use crate::{DriverError, DriverOutput, LineDriver, MergeDriver, MergeInput};
+use crate::{lines_add_up, DriverError, DriverOutput, LineDriver, MergeDriver, MergeInput};
 use entries::{merge_blocks, Merged, Piece, Texts};
 use parse::{Kind, Name, Text};
 
@@ -235,26 +235,6 @@ fn settle_span(texts: &Texts, from: Cut, until: Cut) -> Option<Vec<Merged>> {
     let text: String = merged.iter().map(Merged::text).collect();
     verify_certificate(&base, &left, &right, &text, &certificate).ok()?;
     lines_add_up([&base, &left, &right], &text).then_some(merged)
-}
-
-/// Whether each line is in the result as often as both sides' changes make it.
-///
-/// One side can put a line in another kind of block, for example by opening a
-/// `<div>` above it. As blocks, that is a deletion and an addition, and what the
-/// other side did to the line is not seen to concern the addition.
-fn lines_add_up(versions: [&str; 3], merged: &str) -> bool {
-    let mut counts: HashMap<&str, [usize; 4]> = HashMap::new();
-    for (k, text) in versions.into_iter().chain([merged]).enumerate() {
-        for line in text.lines().filter(|line| !line.trim().is_empty()) {
-            counts.entry(line).or_default()[k] += 1;
-        }
-    }
-    counts.values().all(|[base, left, right, merged]| {
-        // Both sides' changes add up, unless both made the same one.
-        let sum = (left + right).saturating_sub(*base);
-        let same = *left.max(right);
-        (sum.min(same)..=sum.max(same)).contains(merged)
-    })
 }
 
 /// The claim that these pieces, in this order, are the merge.

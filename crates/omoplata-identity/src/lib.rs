@@ -52,4 +52,4 @@ pub use definition::{
 };
 pub use error::IdentityError;
 pub use submission::{Approval, ApprovalCertificate, Submission, SubmissionId};
-pub use uses::{use_declarations, UseDeclaration};
+pub use uses::{header_end, use_declarations, UseDeclaration};
