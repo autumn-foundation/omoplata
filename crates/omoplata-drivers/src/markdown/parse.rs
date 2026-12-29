@@ -5,6 +5,8 @@
 //! is cut further into its head and rows, and a list into its items. What these
 //! are is [`pulldown_cmark`]'s decision, so a `#` in a code block is not a heading.
 
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
@@ -31,7 +33,7 @@ pub(super) enum Kind {
 }
 
 /// How an entry shows its name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Style {
     /// A heading's text, or a row's first cell.
     Whole,
@@ -41,18 +43,38 @@ pub(super) enum Style {
     Link,
 }
 
-/// What an entry says it is about.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// What an entry says it is about. Names are equal if their texts are: `` `n` ``
+/// and `**n**` name one thing.
+#[derive(Debug, Clone)]
 pub(super) struct Name {
     pub style: Style,
     /// The visible text, in lower case, with single spaces.
     pub text: String,
 }
 
+impl PartialEq for Name {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+
+impl Eq for Name {}
+
+impl Hash for Name {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.text.hash(state);
+    }
+}
+
+/// Lower case, with single spaces.
+fn normal(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    words.join(" ").to_lowercase()
+}
+
 impl Name {
     fn new(style: Style, text: &str) -> Option<Self> {
-        let words: Vec<&str> = text.split_whitespace().collect();
-        let text = words.join(" ").to_lowercase();
+        let text = normal(text);
         (!text.is_empty()).then_some(Self { style, text })
     }
 }
@@ -75,6 +97,11 @@ pub(super) struct Entry {
 pub(super) struct Text<'a> {
     lines: Vec<&'a str>,
     pub blocks: Vec<Entry>,
+    /// Where each link label leads, and its title. A label counts in the whole
+    /// file, and the first definition of it is the one that is used.
+    pub links: HashMap<String, (String, Option<String>)>,
+    /// How often each footnote is defined.
+    pub footnotes: HashMap<String, usize>,
 }
 
 impl<'a> Text<'a> {
@@ -82,6 +109,8 @@ impl<'a> Text<'a> {
         let lines: Vec<&str> = text.split('\n').collect();
         let mut out = Self {
             blocks: Vec::new(),
+            links: HashMap::new(),
+            footnotes: HashMap::new(),
             lines,
         };
         let mut starts = vec![0];
@@ -92,10 +121,23 @@ impl<'a> Text<'a> {
             | Options::ENABLE_TASKLISTS
             | Options::ENABLE_FOOTNOTES
             | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
-        let events: Vec<(Event, Range<usize>)> = Parser::new_ext(text, options)
+        let parser = Parser::new_ext(text, options);
+        for (label, link) in parser.reference_definitions().iter() {
+            let target = (
+                link.dest.to_string(),
+                link.title.as_deref().map(str::to_owned),
+            );
+            out.links.insert(normal(label), target);
+        }
+        let events: Vec<(Event, Range<usize>)> = parser
             .into_offset_iter()
             .map(|(e, r)| (e, line_at(r.start)..line_at(r.end.max(r.start + 1) - 1) + 1))
             .collect();
+        for (event, _) in &events {
+            if let Event::Start(Tag::FootnoteDefinition(label)) = event {
+                *out.footnotes.entry(normal(label)).or_default() += 1;
+            }
+        }
 
         let mut at = 0;
         while at < events.len() {

@@ -387,6 +387,55 @@ fn document() -> impl Strategy<Value = Vec<String>> {
     prop::collection::vec(line(), 0..14)
 }
 
+#[test]
+fn one_link_label_with_two_targets_conflicts() {
+    let base = "# T\n\ntext\n";
+    let section = |name: &str, target: &str| {
+        format!("{base}\n## {name}\n\n[ref]: {target}\n\n[{name}][ref]\n")
+    };
+    conflicts(base, &section("L", "/left"), &section("R", "/right"));
+    conflicts(base, &section("L", "/a 'one'"), &section("R", "/a 'two'"));
+    // The label is the same in any case, and one target is no disagreement.
+    let upper = section("R", "/right").replace("[ref]:", "[REF]:");
+    conflicts(base, &section("L", "/left"), &upper);
+    let out = merged(base, &section("L", "/a"), &section("R", "/a"));
+    assert_eq!(out.matches("[ref]: /a").count(), 2);
+}
+
+#[test]
+fn a_link_retargeted_on_one_side_merges_with_a_new_section() {
+    let base = "# T\n\n[ref]: /old\n\ntext\n";
+    let left = "# T\n\n[ref]: /new\n\ntext\n\n## L\n\nl\n";
+    let right = "# T\n\n[ref]: /old\n\ntext\n\n## R\n\n[r][ref]\n";
+    assert!(merged(base, left, right).contains("[ref]: /new"));
+}
+
+#[test]
+fn one_footnote_defined_by_both_sides_conflicts() {
+    let base = "# T\n\ntext\n";
+    let section = |name: &str| format!("{base}\n## {name}\n\nsee[^1]\n\n[^1]: {name} note\n");
+    conflicts(base, &section("L"), &section("R"));
+    let other = section("R").replace("[^1]", "[^2]");
+    merged(base, &section("L"), &other);
+}
+
+#[test]
+fn a_name_is_the_same_name_in_any_style() {
+    let base = "- **a** 1\n- **b** 2\n";
+    conflicts(
+        base,
+        "- `n` left\n- **a** 1\n- **b** 2\n- **x** extra\n",
+        "- **a** 1\n- **b** 2\n- **n** right\n",
+    );
+    // Paragraphs of one section, too.
+    let base = "# T\n\n**a** one\n\n**b** two\n";
+    conflicts(
+        base,
+        "# T\n\n`n` left\n\n**a** one\n\n**b** two\n\n**x** extra\n",
+        "# T\n\n**a** one\n\n**b** two\n\n**n** right\n",
+    );
+}
+
 /// Insert, delete and replace lines, so that the versions stay alike.
 fn edited(base: Vec<String>) -> impl Strategy<Value = Vec<String>> {
     let edit = (

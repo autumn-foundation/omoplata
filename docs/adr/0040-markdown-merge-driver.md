@@ -52,7 +52,12 @@ there is worse than a conflict.
      end up under the last one;
    * additions where a side deleted or replaced the entry next to them;
    * rows for a table whose number of columns changed;
-   * a name that two sides added at two places of one table, list or section.
+   * a name that two sides added at two places of one table, list or section;
+   * a link label that the two sides give different targets, or a footnote they both
+     define. Labels count in the whole file, so one side's link would lead to the
+     other's target.
+
+   Names are compared by their text, so `` `n` `` and `**n**` are one name.
 
    Text that one side adds at the end of a section goes before a new section of the
    other side.

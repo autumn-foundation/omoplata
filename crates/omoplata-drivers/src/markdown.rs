@@ -379,7 +379,7 @@ fn assemble(texts: &Texts, parts: Vec<Part>) -> Option<DriverOutput> {
 
     let parsed = Text::parse(&plain);
     let read: Vec<Mark> = parsed.outline().into_iter().flatten().collect();
-    if read != marks || repeats_a_name(&parsed, texts) {
+    if read != marks || repeats_a_name(&parsed, texts) || !labels_hold(&parsed, texts) {
         return None;
     }
     let certificate = conflicts
@@ -409,6 +409,29 @@ fn repeats_a_name(merged: &Text, texts: &Texts) -> bool {
         let most = counts.iter().filter_map(|c| c.get(path)).max();
         most.is_some_and(|most| count > most)
     })
+}
+
+/// Whether each link label still leads where it was meant to, and no footnote is
+/// defined more often than in any version. Labels count in the whole file, so of
+/// two sections that each define `[ref]`, one would get the other's link.
+fn labels_hold(merged: &Text, texts: &Texts) -> bool {
+    let [base, left, right] = texts;
+    let links_hold = texts.iter().flat_map(|t| t.links.keys()).all(|label| {
+        let [b, l, r] = [base, left, right].map(|t| t.links.get(label));
+        let meant = if l == r || r == b {
+            l
+        } else if l == b {
+            r
+        } else {
+            return false;
+        };
+        merged.links.get(label) == meant
+    });
+    links_hold
+        && merged.footnotes.iter().all(|(label, count)| {
+            let counts = texts.iter().filter_map(|t| t.footnotes.get(label));
+            counts.max().is_some_and(|most| count <= most)
+        })
 }
 
 /// How often each name is used. A name is known with the headings above it, so
