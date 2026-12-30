@@ -2285,6 +2285,7 @@ dependencies = [
  "omoplata-identity",
  "omoplata-store",
  "proptest",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

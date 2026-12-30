@@ -15,6 +15,9 @@ omoplata-store = { workspace = true }
 omoplata-algebra = { workspace = true }
 ignore = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 tempfile = "3"
 proptest = "1"
